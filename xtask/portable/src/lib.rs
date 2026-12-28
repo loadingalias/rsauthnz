@@ -1,5 +1,5 @@
-//! The portable consumer of rsauthnz: the cases of the A0 core and of the local authority through the public API, with
-//! the entropy, the time, and the custody of a host.
+//! The portable consumer of rsauthnz: the cases of the core and of the local authority through the public API, with the
+//! entropy, the time, and the custody of a host.
 //!
 //! [`report`] runs each case and gives one line for each one: the CBOR vectors and limits, the COSE and CWT vectors, a
 //! stored receipt, the check of text shown to a person, a credential that one commit issues and its proof of possession,

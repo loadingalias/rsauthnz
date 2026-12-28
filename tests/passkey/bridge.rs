@@ -845,7 +845,7 @@ fn a_refresh_after_a_revocation_or_at_the_grant_deadline_refuses() {
     );
 }
 
-/// Contract: after the one stop of its owner (A447), a client agent refuses at its next request and at its next
+/// Contract: after the one stop of its owner, a client agent refuses at its next request and at its next
 /// refresh, as each agent of the owner does.
 #[test]
 fn the_one_stop_ends_each_client_agent_of_its_owner() {

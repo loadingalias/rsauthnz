@@ -317,7 +317,7 @@ fn passkey<'p>(page: &'p str, provider: &str) -> &'p str {
         .expect("a passkey of the provider")
 }
 
-/// Contract (A234): the account page names each passkey and each session apart with no name to type: a passkey by the
+/// Contract: the account page names each passkey and each session apart with no name to type: a passkey by the
 /// provider of its AAGUID, or by the browser of its registration when the AAGUID names no provider, and a session by the
 /// browser of its sign-in. A removal of the passkey of one provider removes that passkey. The activity of the account
 /// gives each of these changes with its time and its browser, the newest first. The AAGUIDs and the names are those of

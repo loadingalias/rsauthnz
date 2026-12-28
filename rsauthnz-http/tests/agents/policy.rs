@@ -1,4 +1,4 @@
-//! The stored policy of `rsauthnz-policy` on an `Auth`, and the evaluation endpoints of AuthZEN (A710). Each decision of
+//! The stored policy of `rsauthnz-policy` on an `Auth`, and the evaluation endpoints of AuthZEN. Each decision of
 //! a person runs two ways, which must agree: the check of the session of the person in this process, and the
 //! evaluation endpoint with the authentication of that session as the enforcement point states it.
 //!

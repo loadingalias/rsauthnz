@@ -1,4 +1,4 @@
-//! A policy that decides from records of the store (A722): alice holds the read of `repo-x` while the store holds its
+//! A policy that decides from records of the store: alice holds the read of `repo-x` while the store holds its
 //! tuple record ([`store::Kind::Tuple`]).
 
 use rsauthnz::authz::{Refusal, STEP_KEYS_MAX, STEPS_MAX, Undecided};

@@ -1,4 +1,4 @@
-//! The journeys of the web example through its HTTP API, with the responses of the A202 test authenticator: a sign-up,
+//! The journeys of the web example through its HTTP API, with the responses of the test authenticator: a sign-up,
 //! a sign-in, the rename, the addition, and the removal of a passkey, a second session and its end, an invitation and
 //! its activation, a recovery with a code, and a sign-out. Also the rename of an account, a lost response, a request
 //! of another site, a stale verification, and the same API over HTTP/1.1 and HTTP/2.

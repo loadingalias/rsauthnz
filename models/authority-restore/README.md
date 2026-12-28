@@ -1,6 +1,6 @@
 # authority-restore: design model of authority and restore
 
-Status (2026-12-23, A735): each of the 129 profiles passes at the current files ([Evidence record](#evidence-record)).
+Status (2026-12-23): each of the 129 profiles passes at the current files ([Evidence record](#evidence-record)).
 
 The [statecharts](statechart.md) show the shape of each protocol.
 The [shared recovery model](../replica-commit/README.md#shared-recovery) checks owner turns and journal writes across application servers.
@@ -96,18 +96,17 @@ stops it before a checker starts.
 
 ## Correspondence: authority and restore
 
-Each action is one atomic design step. The source is [AUTH Storage Contract and Bindings] unless
-the row names [AUTH Authority Transitions]. The code column names the A007 code of each action in
-`src/transition/mod.rs`, the A008 storage primitive in `src/store/mod.rs`, the A009 journal rule
-in `src/store/journal/` (`journal::` below), and the A017 driver transition in `src/store/driver/`
-(after "Driver:"), and the case of the conformance suite `rsauthnz_conformance::suite` (A011) that checks
-it (after "Case:").
+Each action is one atomic design step. The source is [AUTH Storage Contract and Bindings] unless the row
+names [AUTH Authority Transitions]. The code column names the code of each action in
+`src/transition/mod.rs`, the storage primitive in `src/store/mod.rs`, the journal rule in
+`src/store/journal/` (`journal::` below), the driver transition in `src/store/driver/` (after "Driver:"),
+and the case of the conformance suite `rsauthnz_conformance::suite` that checks it (after "Case:").
 
 | Action | Design rule | Atomicity | Crash point after it (`pc`) | Code |
 | --- | --- | --- | --- | --- |
-| `Start(o)`: `StartEnroll`, `StartUnlink`, `StartRecover`, `StartBoot`, `StartRenew`, `StartRevoke`, `StartIssue`, `StartErase` | The core checks the request and proposes a transition of one kind. A bootstrap takes a valid bootstrap value and binds a new administrator. `StartIssue` is the owner re-bootstrap ([AUTH Authority Transitions], selected on 2026-11-08): it plans to end the valid bootstrap value, if any. An unlink of an administrator binding keeps another administrator that the journal records as live ([AUTH Authority Transitions]). An anchor change takes its owner's turn. An unlink keeps an anchor that the journal records as live ("counts the journaled anchors that the change does not end"). A recovery binds its new anchor in the commit that consumes its value. An erasure (A735) needs a live sign-in method, and it plans to end each anchor of its account. It leaves no anchor, so it has no last-anchor check | Check and turn, one step | Before a journal write (`cChecked`) | `Proposal::new` binds the operation identity to the actor, the action, and the request. `Proposal::read` lists each read as a dependency (`Dependency`). `Proposal::change` admits a change only with a read that allows it. The check of each kind comes with its transition. `journal::keeps_anchor` is the last-anchor check (`Journaled`, `Protected`): it counts the anchors that the store holds or that a creation entry made, that no unvoided fact ends, and the sign-in methods that the same consuming commit creates. Driver: `Driver::submit` queues the operation. When it runs, it holds the turn of every owner, because the driver runs one operation at a time, and `CommitPhase::Check` runs `journal::overtaken` and `journal::keeps_anchor`. `journal::overtaken` gives a conflict when an entry of a peer ended the value, an anchor, or the account revision that the change read, so the check and the turn are one step. `account::Records::erase` proposes `StartErase`. Local authority (A105): `local::Authority::issue` proposes `StartIssue`. It reads the record of the authority (`Kind::Local`), whose log names the one value that can be valid, and that value at its version or its absence (`DepOK`). It ends that value and writes a value with a new random identity (`bnext`). `local::Authority::bootstrap` and `Pending::finish` propose `StartBoot`: the value at its version and the absence of the administrator binding, whose key ends with the serial of its credential, so each bootstrap binds an absent slot. The plan names it as an `Administrator` anchor. `local::Authority::unlink` proposes an unlink of an administrator binding, with each binding in `Plan::held`: one range read of the bindings of the authority (`Store::range`). It also reads, at its version, a binding that stays and whose CLI credential is valid (`keep`), so a concurrent unlink of that binding conflicts on a binding with no journal too. An administrator binding ends with its CLI credential, and expiry removes it outside the model: the driver keeps no rule for it, a start skips an anchor with an end (`Restored`), and the unlink counts no binding whose credential ended. Case: `RestoreAnchors` (an unlink keeps the enrolled anchor), `Bootstrap` (two concurrent unlinks of the last two administrators), `Rebootstrap` |
+| `Start(o)`: `StartEnroll`, `StartUnlink`, `StartRecover`, `StartBoot`, `StartRenew`, `StartRevoke`, `StartIssue`, `StartErase` | The core checks the request and proposes a transition of one kind. A bootstrap takes a valid bootstrap value and binds a new administrator. `StartIssue` is the owner re-bootstrap ([AUTH Authority Transitions], selected on 2026-11-08): it plans to end the valid bootstrap value, if any. An unlink of an administrator binding keeps another administrator that the journal records as live ([AUTH Authority Transitions]). An anchor change takes its owner's turn. An unlink keeps an anchor that the journal records as live ("counts the journaled anchors that the change does not end"). A recovery binds its new anchor in the commit that consumes its value. An erasure needs a live sign-in method, and it plans to end each anchor of its account. It leaves no anchor, so it has no last-anchor check | Check and turn, one step | Before a journal write (`cChecked`) | `Proposal::new` binds the operation identity to the actor, the action, and the request. `Proposal::read` lists each read as a dependency (`Dependency`). `Proposal::change` admits a change only with a read that allows it. The check of each kind comes with its transition. `journal::keeps_anchor` is the last-anchor check (`Journaled`, `Protected`): it counts the anchors that the store holds or that a creation entry made, that no unvoided fact ends, and the sign-in methods that the same consuming commit creates. Driver: `Driver::submit` queues the operation. When it runs, it holds the turn of every owner, because the driver runs one operation at a time, and `CommitPhase::Check` runs `journal::overtaken` and `journal::keeps_anchor`. `journal::overtaken` gives a conflict when an entry of a peer ended the value, an anchor, or the account revision that the change read, so the check and the turn are one step. `account::Records::erase` proposes `StartErase`. Local authority: `local::Authority::issue` proposes `StartIssue`. It reads the record of the authority (`Kind::Local`), whose log names the one value that can be valid, and that value at its version or its absence (`DepOK`). It ends that value and writes a value with a new random identity (`bnext`). `local::Authority::bootstrap` and `Pending::finish` propose `StartBoot`: the value at its version and the absence of the administrator binding, whose key ends with the serial of its credential, so each bootstrap binds an absent slot. The plan names it as an `Administrator` anchor. `local::Authority::unlink` proposes an unlink of an administrator binding, with each binding in `Plan::held`: one range read of the bindings of the authority (`Store::range`). It also reads, at its version, a binding that stays and whose CLI credential is valid (`keep`), so a concurrent unlink of that binding conflicts on a binding with no journal too. An administrator binding ends with its CLI credential, and expiry removes it outside the model: the driver keeps no rule for it, a start skips an anchor with an end (`Restored`), and the unlink counts no binding whose credential ended. Case: `RestoreAnchors` (an unlink keeps the enrolled anchor), `Bootstrap` (two concurrent unlinks of the last two administrators), `Rebootstrap` |
 | `JournalEnd(o)` | Write rule: the end entry is durable before its commit. A consumption entry records its transition. The entry of an erasure names its account, so it covers each anchor of the account. The model releases the turn of an unlink and of an erasure early, as the abstraction below explains | One journal append | Between a journal write and its commit (`cJournaled`) | `Journal::append`, then `Journal::sync`. `journal::entries` gives the end entry (`Body::End`, `PreWrite`): a fact for each end and each replaced version, and for a consumption (`Consumes`) its transition. `Mark::next` gives its stored form, with the link of the entry before it. Driver: `CommitPhase::Entries` appends the floor entries and the end entry (`Effect::Append`), then one `Effect::Sync`. Case: `CrashPoints` (`cChecked`, `cJournaled`), `RestoreJournal` |
-| `Commit(o)` | Serializable conditional commit of every dependency, the state change, and the outcome record ([AUTH Authority Transitions]). The record keeps the anchors of the owner that the commit leaves live (`left`): what the commit promises when it is acknowledged. An owner re-bootstrap depends on the valid bootstrap values that it checked; its commit adds a value with a new identity and ends the value that it checked. The outcome record and the audit stand for the authority's report of each issue and each consumption. Stamps (A731): each value is a stamp, the clock of the driver above the version that it replaces and the identity of its start | One step, because the storage contract makes the commit atomic | Between a commit and its creation entry, or before the acknowledgement (`cCommitted`) | The commit checks `Proposal::dependencies` and writes `Proposal::changes`, `Proposal::audit`, `Proposal::intents`, and the outcome record `Operation`. `Proposal::accept` gives the `Receipt`. `Store::commit` checks the instance number, each dependency, and the absence of an outcome record, and writes them together (`Commit::Accepted`). `Driver::allocate` and `Driver::allocate_after` give the stamp (`Tick`), with no I/O. Driver: `CommitPhase::Commit` gives `Effect::Commit` with the instance number of the latest start. The report of the local authority is the issue log of `Kind::Local`, which the commit of each issue writes, and the administrator bindings of one range read (`local::Authority::report`). Each binding holds the issue of its value, so a restore that keeps a binding keeps its issue in the report. Case: `Commit`, `DependencyConflict`, `ConcurrentConsumption`, `AbsenceRace`, `RestoreFloors`, `Bootstrap` |
+| `Commit(o)` | Serializable conditional commit of every dependency, the state change, and the outcome record ([AUTH Authority Transitions]). The record keeps the anchors of the owner that the commit leaves live (`left`): what the commit promises when it is acknowledged. An owner re-bootstrap depends on the valid bootstrap values that it checked; its commit adds a value with a new identity and ends the value that it checked. The outcome record and the audit stand for the authority's report of each issue and each consumption. Stamps: each value is a stamp, the clock of the driver above the version that it replaces and the identity of its start | One step, because the storage contract makes the commit atomic | Between a commit and its creation entry, or before the acknowledgement (`cCommitted`) | The commit checks `Proposal::dependencies` and writes `Proposal::changes`, `Proposal::audit`, `Proposal::intents`, and the outcome record `Operation`. `Proposal::accept` gives the `Receipt`. `Store::commit` checks the instance number, each dependency, and the absence of an outcome record, and writes them together (`Commit::Accepted`). `Driver::allocate` and `Driver::allocate_after` give the stamp (`Tick`), with no I/O. Driver: `CommitPhase::Commit` gives `Effect::Commit` with the instance number of the latest start. The report of the local authority is the issue log of `Kind::Local`, which the commit of each issue writes, and the administrator bindings of one range read (`local::Authority::report`). Each binding holds the issue of its value, so a restore that keeps a binding keeps its issue in the report. Case: `Commit`, `DependencyConflict`, `ConcurrentConsumption`, `AbsenceRace`, `RestoreFloors`, `Bootstrap` |
 | `Conflict(o)` | A changed dependency refuses the commit. An erasure can always refuse, because it also reads the name, the revision, and the session of its account, which the model does not have. Write rule: the refusal voids each entry of its operation before it returns | One step: a crash before the void is the crash at `journaled` | — | `Outcome::Conflict`, with the recovery `Recovery::Restart`. `Store::commit` gives `Commit::Conflict` and writes nothing. `Entry::void` gives the void (`Body::Void`) of the end entry. Driver: `CommitPhase::Void` appends the void of the end entry and syncs before the answer, also for `Commit::Recorded` of another request. Case: `DependencyConflict`, `RefusalVoid` |
 | `JournalCreate(o)` | The creation entry, after its commit and before its acknowledgement. It ends the turn | One journal append | Before an acknowledgement (`cCreated`) | `Journal::append`, then `Journal::sync`. `Entries::creation` gives the anchors of the creation entry (`Body::Creation`). Driver: `CommitPhase::Creation` appends the creation entry and syncs. `CommitPhase::Release` then ends the `Effect::Journal` intent of an anchor commit with no consumption. Case: `CrashPoints` (`cCommitted`, `cCreated`), `RestoreAnchors` |
 | `Ack(o)` | The response. Acknowledgement order (selected on 2026-11-08): an anchor change of an owner is acknowledged only after each other commit of that owner that created an anchor has its creation entry (`CreationPending`), so a restore keeps each anchor in the state that the acknowledged commit saw. The acknowledgement adds the anchor set of its outcome record to the promises (`promised`) | One step | — | `Outcome::Accepted`: `Receipt::artifact` releases the prepared artifact. `State::acknowledges` is the acknowledgement order (`CreationPending`). Driver: `Driver::take` gives the answer only after the creation entry is durable. One operation runs at a time, so no other anchor commit of the owner lacks its creation entry. Case: `CrashPoints` (`cCommitted`) |
@@ -125,7 +124,7 @@ This abstraction permits additional starts between the entry and the commit or r
 The implementation's eventual lock release maps to a model step that changes no state.
 The proof must cover those additional model behaviors. This abstraction does not change the design's lock rule.
 
-Turn release points of the driver (A017). The driver runs one operation at a time, so each
+Turn release points of the driver. The driver runs one operation at a time, so each
 operation holds the turn of every owner from its first effect to its last. An anchor creator
 holds it through its durable creation entry, and through the end of its journal intent. An
 unlink holds it through its commit result, and through its void when it refuses. A cancelled
@@ -135,7 +134,7 @@ unlink is after the model's release at its durable end entry, so it maps to a mo
 changes no state. The driver uses no earlier release, so it does not depend on the bounded TLC
 evidence of `Turn = "entry"`.
 
-The erasure of an account (A735) is one step of the model. In the code (`account::Records::erase`) it consumes the name
+The erasure of an account is one step of the model. In the code (`account::Records::erase`) it consumes the name
 of the account, which pays for two anchors. The first one is the last revision of the account. Each sign-in method,
 recovery code, and CLI credential is valid only under the revision that its record names, so the last revision ends them
 all. The second one names the records that later commits delete (`account::Records::purge`).
@@ -165,7 +164,7 @@ Merged rules, each with the same journal rule in the design:
   snapshot, and the agent enrolls again. A ceremony or a short-lived one-use value whose
   consumption pays for no anchor (a sign-in challenge, an operation approval) has no journal
   entry, and a restore ends it. Neither is in the model (selected on 2026-11-08). A browser session has no journal entry for
-  the same reason, so it is not in the model either (A772, 2026-12-26).
+  the same reason, so it is not in the model either (2026-12-26).
 - A bootstrap value is a random secret, so no identity repeats: `bnext` gives each issued value a
   new identity, and no restore changes it.
 - Enrollment and link are one action kind (`enroll`). Credential removal and unlink are one kind
@@ -183,9 +182,8 @@ Merged rules, each with the same journal rule in the design:
   methods share one journal entry and atomic commit, and `Ends` applies both effects. The
   same-commit creation pays the last-sign-in check, so every displaced method can retire.
   `AccountAfterDoubt_reach` requires a real recovery value and a nonempty retirement set.
-- The old recovery abstraction used one anchor identity for both the payment and the displaced
-  sign-in method. The revised `NoAgainAccount_bad` consumes a recovery value and retires the last
-  displaced method before its unresolved replacement; it fails `AccountKeepsAnchorP`.
+- `NoAgainAccount_bad` consumes a recovery value and retires the last displaced method before its
+  unresolved replacement; it fails `AccountKeepsAnchorP`.
   `NoAgainRecovery_bad` checks `NoDoubtServing` even when no method retires.
   `RestoreRetirement_bad` applies the payment's end but omits retirement; it fails
   `NothingEndedValid`. `RecoveryOnly` selects actual recovery requests;
@@ -230,7 +228,7 @@ Each assumption names its primary source and how the model represents it.
 | A write is durable only after its sync returns. A file's data and its directory entry need separate syncs. After a failed sync, the kernel can drop the dirty pages, so a later sync can return success for data that is lost: a binding must treat a failed sync as a crash, not retry it | [fsync(2)](https://man7.org/linux/man-pages/man2/fsync.2.html); PostgreSQL, [Fsync Errors](https://wiki.postgresql.org/wiki/Fsync_Errors) | Each journal append and each commit is one action whose end state is durable. Each crash point (`pc` values `cChecked` to `cCreated`) is between two durable steps. The binding's declaration of what a crash can lose owns the evidence that its syncs hold ([AUTH Storage Contract and Bindings], "Backend declaration") |
 | A crash stops every commit in flight at the model's atomic boundary. The binding drives each journaled commit to a commit or refusal; an uncertain completion or a failed sync counts as a crash | [AUTH Storage Contract and Bindings], "Fencing" (selected on 2026-11-08) | `Authority.Crash` stops each in-flight operation. `Fencing` separately checks the instance dependency that refuses a delayed old request after the new instance write; a completion before that write belongs before the abstract crash |
 | The journal is in its own failure domain, outside the domain of the snapshots that it protects. The loss of its newest entries is outside its declared domain | [AUTH Storage Contract and Bindings], "Restore journal" and "Refusal" | `Crash` and `Restore` change no journal variable. The loss of newest entries is not modeled: a limit |
-| The conditional commit is atomic over its complete dependency set: serializable isolation, or an equivalent atomic conditional commit. Snapshot isolation is not enough: it permits write skew on absence | [AUTH Storage Contract and Bindings], "Contract"; Berenson et al., [A Critique of ANSI SQL Isolation Levels](https://arxiv.org/abs/cs/0701157) (write skew, A5B) | `Commit` and `Conflict` are one step each, which read every dependency. A weaker isolation would split them; the A011 broken binding "write skew on absence" owns that failure, and this model has no variant for it |
+| The conditional commit is atomic over its complete dependency set: serializable isolation, or an equivalent atomic conditional commit. Snapshot isolation is not enough: it permits write skew on absence | [AUTH Storage Contract and Bindings], "Contract"; Berenson et al., [A Critique of ANSI SQL Isolation Levels](https://arxiv.org/abs/cs/0701157) (write skew, A5B) | `Commit` and `Conflict` are one step each, which read every dependency. A weaker isolation would split them; the broken binding "write skew on absence" of the suite owns that failure, and this model has no variant for it |
 | Each clock reading is within the uncertainty bound U of true time and is not monotonic: a system clock can step and slew | [clock_gettime(2)](https://man7.org/linux/man-pages/man2/clock_gettime.2.html) (`CLOCK_REALTIME` "is affected by discontinuous jumps"); [AUTH HTTP-Signature Replay], "Window" | `Reading(r)` takes any integer within `[now - U, now + U]`, independently for each reading. No variable keeps the last reading |
 | Time has no bound between two steps of one process: a verifier can stop between its window check and its insert for any time (scheduling, a stopped virtual machine) | [RFC 9421 section 7.2.2](https://www.rfc-editor.org/rfc/rfc9421.html#section-7.2.2) (a creation time limits validity; it does not prevent repetition) | `Tick` adds any positive amount, at any point. This is the cause of F2: no retention alone covers the time between `Check` and `Insert` |
 | A client can lose its state and its response at any point, and can come back later to look up its outcome | [AUTH Authority Transitions] ("A lost response can mean the transition committed"); [draft-ietf-httpapi-idempotency-key-header-08](https://datatracker.ietf.org/doc/draft-ietf-httpapi-idempotency-key-header/) | `Crash` stops each operation at its point; `Resolve` is the later lookup. A client that never looks up stays at its crash point. The client rule (a client stores an anchor's private part before it submits) has no variable: the model has no keys |
@@ -287,14 +285,14 @@ Design Models]):
 | Operations start in identity order (`Rank`); the identities are interchangeable | A race that needs a later identity to start first | `RefusalNoVoid_bad`, `RaceNoVoid_bad`, and `Unserialized_bad` need two or three concurrent operations |
 | Passkeys and provider links share `SignIns`; recovery values have separate `Recoveries` slots | A recovery value that incorrectly counts as a sign-in method | `CountRecovery_bad` removes the only sign-in method while a recovery value remains |
 | One driver, whose start takes the least identity above each identity that an artifact holds (`FreshNode`) | Several drivers, and an identity that no artifact holds | `replica-commit` `Stamps` checks several drivers and the journal comparison of identities; `KeepIdentity_bad` fails |
-| A grant revision as one versioned value, whose entry is the death of the replaced value | A grant change that journals the new value | `NoJournal_bad` fails on any end entry; a change that journals the new value is A009's wrong-implementation case |
+| A grant revision as one versioned value, whose entry is the death of the replaced value | A grant change that journals the new value | `NoJournal_bad` fails on any end entry; a change that journals the new value is a wrong implementation |
 | A lost response leaves the store state, and the client resolves it by lookup (`Resolve`) | A release through the lookup path. The first model had no lookup, and this hid F4 | The F4 trace released a value through `Resolve` |
 | The model keeps every journal entry; retention reaches each retained snapshot's low-water mark | A gap in the journal | `NoJournal_bad` fails; the refusal for a gapped journal is a conformance case |
-| One replay signature stands for each identity, and a restart loses every record | Interaction between records, and a kept record | Records of different identities share only the capacity bound (A409); `FloorNoSkew_bad` fails |
+| One replay signature stands for each identity, and a restart loses every record | Interaction between records, and a kept record | Records of different identities share only the capacity bound; `FloorNoSkew_bad` fails |
 | A bootstrap binds the first absent administrator slot | A failure that depends on which slot a bootstrap takes | The slots are interchangeable; `NoAgainAdmin_bad` fails, and `AdminReplaced_reach` reaches a new binding in the second slot |
 | At most one owner re-bootstrap in each run | A failure that needs two re-bootstraps | Each re-bootstrap ends the valid value and adds one, so a second one repeats the first one's step; `IssueNoEnd_bad` and `IssueNoJournal_bad` fail with one |
 
-## Properties for the conformance suite (A011)
+## Properties for the conformance suite
 
 | Property | Module | Conformance case | Suite case |
 | --- | --- | --- | --- |
@@ -317,7 +315,7 @@ Design Models]):
 
 ## Decisions
 
-The user selected each rule. The design text is in [AUTH Storage Contract and Bindings], [AUTH Authority Transitions],
+The design text of each rule is in [AUTH Storage Contract and Bindings], [AUTH Authority Transitions],
 and [AUTH HTTP-Signature Replay].
 
 - **F1, lockout after a restore: the restore completes the in-doubt transition** (2026-11-07). A bootstrap or a recovery
@@ -335,7 +333,7 @@ and [AUTH HTTP-Signature Replay].
   refuse.
 - **F3, a refused unlink applied at a restore: a refusal voids its entries before it returns** (2026-11-07). It is the
   abort record of presumed-commit logging. It costs one write, on the refusal path only.
-- **F4, a counter value released twice: each value is a stamp** (A731, 2026-12-14). It carries the identity of its
+- **F4, a counter value released twice: each value is a stamp** (2026-12-14). It carries the identity of its
   start, which the journal reserves at the start.
 - **Reconciliation voids by fact** (2026-11-07). It voids an end entry only when its fact does not hold in the store. It
   needs no outcome lookup and no restored flag, and the retention of outcome records does not affect it.
@@ -360,9 +358,9 @@ and [AUTH HTTP-Signature Replay].
 - **Two grouped raises** (2026-11-10). The raise of every domain at once did not fit the one-hour cap. Rule 4 of [FP
   Design Models] asks for each bound raised by one. `AuthorityIndAnchors` raises the anchor domains, and
   `AuthorityIndProcess` raises the process domains.
-- **An erased account keeps no anchor** (2026-12-23, A735). `AccountKeepsAnchor` counts only accounts that no erasure
+- **An erased account keeps no anchor** (2026-12-23). `AccountKeepsAnchor` counts only accounts that no erasure
   ended. `ErasedStays` is the promise for the others: no restore and no completion gives one of their anchors back.
-- **The entry of an erasure names the account** (2026-12-23, A735). An entry that lists only the anchors that the
+- **The entry of an erasure names the account** (2026-12-23). An entry that lists only the anchors that the
   erasure read misses an anchor of another commit. `EraseListed_bad` keeps that rule and fails.
 
 Rejected options:
@@ -618,7 +616,7 @@ re-bootstraps are state constraints of the search only.
 
 ## Evidence record
 
-Each of the 129 profiles passed on 2026-12-23 or 2026-12-24 UTC (A735). For the current files, the model command prints
+Each of the 129 profiles passed on 2026-12-23 or 2026-12-24 UTC. For the current files, the model command prints
 `sha256:0e005b6b9a2ba3b52e1f0d5cf3c4f20c9f1299719bd708deebf47299327de030 (150 files)`.
 
 - Hosts: two EC2 r8g.4xlarge (16 vCPUs, 128 GiB, Linux aarch64), one after the other, each deleted after its run.
@@ -665,9 +663,3 @@ Each of the 129 profiles passed on 2026-12-23 or 2026-12-24 UTC (A735). For the 
   The chain detects a change inside the history, not a new entry at its end.
 - Recovery progress needs crashes to stop, and enabled recovery work to be weakly fair. No liveness claim applies while
   crashes continue or the store cannot complete durable work.
-
-[AUTH Authority Transitions]: ../../docs/specs/authentication.md#authority-transitions
-[AUTH Storage Contract and Bindings]: ../../docs/specs/authentication.md#storage-contract-and-bindings
-[AUTH HTTP-Signature Replay]: ../../docs/specs/authentication.md#http-signature-replay
-[AUTH Passkey Profile]: ../../docs/specs/authentication.md#passkey-profile
-[FP Design Models]: ../../../rsasync/docs/specs/family-policy.md#design-models

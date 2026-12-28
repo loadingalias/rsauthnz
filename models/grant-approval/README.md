@@ -1,18 +1,12 @@
-# grant-approval: design model of task A400
+# Grants and operation approvals
 
-These models check the authority of agent grants, revocation, and one-use operation approval with
-the operation commit. They gate agent revocation and the grant checks (A404–A406), and then
-operation approval (A501–A503). Task A443 adds the budget of a permission and the approval
-threshold of a budget, which gate budgets in grants (A444) and the threshold of typed operations
-(A507). Task A739 adds the approval of a set of operations with one assertion, and task A740 adds
-the child grants of a parent agent. Task A751 lets an acknowledgement wait for the settlement of
-each hold, also after the deadline of the hold. Each gates its code. They check the design, not
-the Rust code.
+These models check the authority of agent grants, their budgets and holds, the end of access, and one-use operation
+approval with the operation commit. They check the design, not the Rust code.
 
 | Module | Concern |
 | --- | --- |
-| `GrantAccess.tla` | Owner authority, policy changes, agent revocation, grant issuance, change, and revocation, the deadline, and the request check and commit. The budget of each permission: the charge in the commit, the windows of the binding's clock, and a restore with its budget floor. The holds of a budget, and the acknowledgement of a change that waits for the open holds. The child grants of a parent agent (A740): the chain that each check reads, the budget of each grant of the chain, and the acknowledgement that waits for the holds below an ended grant |
-| `Approval.tla` | Approval instances, the passkey approval of one instance or of a set of instances (A739), atomic consumption with the operation commit, cancellation, lost responses and requests, restore, and the threshold of a budget |
+| `GrantAccess.tla` | Owner authority, policy changes, agent revocation, grant issuance, change, and revocation, the deadline, and the request check and commit. The budget of each permission: the charge in the commit, the windows of the binding's clock, and a restore with its budget floor. The holds of a budget, and the acknowledgement of a change that waits for the open holds. The child grants of a parent agent: the chain that each check reads, the budget of each grant of the chain, and the acknowledgement that waits for the holds below an ended grant |
+| `Approval.tla` | Approval instances, the passkey approval of one instance or of a set of instances, atomic consumption with the operation commit, cancellation, lost responses and requests, restore, and the threshold of a budget |
 | `ApprovalSnapshotNumber.tla` | A known-bad variant of `Approval.tla`: a restore raises the store instance number of its snapshot ([Bounds](#bounds), restores) |
 
 ## Promise
@@ -21,33 +15,32 @@ the Rust code.
   grant and before the grant deadline, and within the current authority of the human owner under
   the policy version that the grant binds. A concrete failure: an agent revocation lands between
   the request check and the commit, and the operation still commits.
-- **Approval** (`Approval.tla`). One human assertion pays for at most one effect for each
-  instance that its card lists (the user, 2026-12-19, A739): of the exact approved request of that
-  instance, through that instance, under the current grant revision. A lost response, a lost
-  request, a retry, or a restore gives no second effect, and a restore leaves no old approval
-  pending. A concrete failure: one passkey assertion approves an operation that its card did not
-  list, or one listed operation twice.
-- **Chain** (`GrantAccess.tla`, A740). An operation of a child grant commits only while each agent
+- **Approval** (`Approval.tla`). One human assertion pays for at most one effect for each instance that its
+  card lists: of the exact approved request of that instance, through that instance, under the current grant
+  revision. A lost response, a lost request, a retry, or a restore gives no second effect, and a restore
+  leaves no old approval pending. A concrete failure: one passkey assertion approves an operation that its
+  card did not list, or one listed operation twice.
+- **Chain** (`GrantAccess.tla`). An operation of a child grant commits only while each agent
   and each grant above it is live, within each grant above it, before each deadline above it, and
   under the current policy version. Each effect of a child counts in the budget of each grant
   above it. The acknowledgement of the end of a grant waits for the open holds of each agent below
   it. A concrete failure: a grandparent ends, and a grandchild whose check reads only its parent
   still acts.
-- **One stop** (`GrantAccess.tla`, A447). After the stop of the owner, no operation of any of its agents
+- **One stop** (`GrantAccess.tla`). After the stop of the owner, no operation of any of its agents
   commits. A concrete failure: an agent check that does not read the stop record lets an operation
   that it checked before the stop commit after it.
 - **Budget** (`GrantAccess.tla`). In each window of a budget, the committed charges never pass its
   limit, also with concurrent operations of one agent and a restore from an older snapshot. No
   commit charges a window that the binding's clock passed. A concrete failure: two concurrent
   operations each see room in one window, and both commit past its limit.
-- **Holds** (`GrantAccess.tla`, A726). An operation whose effect commits in a store of the
+- **Holds** (`GrantAccess.tla`). An operation whose effect commits in a store of the
   application takes a hold of its budget in place of a charge. In each window, the effects of the
   holds and the charges never pass the limit, also with concurrent holds, voids, and a restore. The
   transaction of each effect checks the deadline of its hold before the end of its window and
-  before the grant deadline, and it can commit later (A751). A capture makes a charge only of an
+  before the grant deadline, and it can commit later. A capture makes a charge only of an
   operation that the application did not refuse. A concrete failure: a void returns the amount of a
   hold whose operation still commits, and a second hold spends it.
-- **Acknowledgement** (`GrantAccess.tla`, A727, A751). After rsauthnz acknowledges a revocation, a
+- **Acknowledgement** (`GrantAccess.tla`). After rsauthnz acknowledges a revocation, a
   grant change, or a relevant policy change, no hold that the change covers opens, and the
   application commits the effect of none. The acknowledgement waits until the application settled
   each such hold, for as long as that takes. A concrete failure: a transaction of the application
@@ -57,7 +50,7 @@ the Rust code.
   commits only with a consumed approval of that exact operation. A concrete failure: an agent
   states a low cost for an operation over the threshold, and the operation commits with no
   approval.
-- **Denial** (`Approval.tla`, A514). No instance that its owner denied is approved, and its
+- **Denial** (`Approval.tla`). No instance that its owner denied is approved, and its
   assertion pays for no effect. A concrete failure: an approval that does not read the state of its
   instance approves an instance that its owner denied.
 
@@ -98,7 +91,7 @@ behavior of the model, and a property of the model holds for the design.
 
   The result is a behavior of the budget profile with the same charges of the violating record,
   and it violates the same property.
-- A740: a child charges the budget record of each grant of its chain in one commit. The chain
+- A child charges the budget record of each grant of its chain in one commit. The chain
   budget and chain hold profiles (`GrantAccess.ChainBudget.cfg`, `GrantAccess.ChainHolds.cfg`,
   `ChildCharge_bad`, and `AckChild_bad`) have one parent and one child, with the other bounds of
   the budget profile. `GrantAccess.Chain.cfg` checks the access properties with three agents and
@@ -108,7 +101,7 @@ behavior of the model, and a property of the model holds for the design.
 - A budget only adds a check to a commit. `Tick` and `Restore` change no variable that an access
   guard or an access property reads. So each access property holds with budgets when it holds
   with no budget, and the profiles with `Budget = FALSE` check it at every access bound.
-- An acknowledgement (A727) changes only `ackRev` and `ackPol`. No guard of another action reads an
+- An acknowledgement changes only `ackRev` and `ackPol`. No guard of another action reads an
   acknowledgement variable (`ended`, `ackRev`, `ackPol`, and `fence`) or the fields `rev` and `pol`
   of an operation. Only `AckHolds` and the witness `NotAckLate` read them. So each other property
   holds with acknowledgements when it holds with none. `GrantAccess.HoldsOps3.cfg` replaces `Acks`
@@ -125,7 +118,7 @@ behavior of the model, and a property of the model holds for the design.
   state counts. `Approval.Threshold.cfg` checks `ThresholdHolds` at the declared constants, with
   sets of one (`MaxSet` = 1). The fact of `ThresholdHolds` is the threshold check of one commit and
   the fact of `ApprovalBinding`. The declared profile checks that fact with sets, and the threshold
-  check reads no set (A739).
+  check reads no set.
 - `Approval.tla` takes the access check as an environment choice. Each approval and each commit
   can pass the check, and the environment can refuse each one (`CancelOp`, `EndInst`). The grant
   revision is an input that can change at each step (`GrantChange`). A submission names an
@@ -137,27 +130,27 @@ behavior of the model, and a property of the model holds for the design.
 
 ## Properties
 
-| Module | Property | Acceptance item of A400 or A443 |
+| Module | Property | Meaning |
 | --- | --- | --- |
-| `GrantAccess` | `RevokedNoAccess` | A revoked agent has no access: at each commit, the agent and each agent above it (A740) are active |
+| `GrantAccess` | `RevokedNoAccess` | A revoked agent has no access: at each commit, the agent and each agent above it are active |
 | `GrantAccess` | `EffectiveAccess` | At each commit, the owner holds the permission now, and each grant of the chain binds the current policy version |
-| `GrantAccess` | `WithinGrant` | At each commit, each grant of the chain is active and before its deadline, and it names the audience, resource, and action. A751: the application checks the deadline of a hold before the deadline of each grant of its chain |
+| `GrantAccess` | `WithinGrant` | At each commit, each grant of the chain is active and before its deadline, and it names the audience, resource, and action. The application checks the deadline of a hold before the deadline of each grant of its chain |
 | `Approval` | `ApprovalBinding` | Each consumed approval has an assertion whose card lists its own instance (identity, nonce, and request), its own request (agent and digest), and the current grant revision |
-| `Approval` | `ApprovalOnce` | Consumption and the operation commit together, at most once: one assertion pays for at most one effect through each instance that it lists (A739) |
+| `Approval` | `ApprovalOnce` | Consumption and the operation commit together, at most once: one assertion pays for at most one effect through each instance that it lists |
 | `Approval` | `RestoreRejects` | Restore rejects old pending approvals: no instance of an earlier store instance is pending or approved |
 | `Approval` | `OutcomeOnce` | A lost response permits an outcome lookup without a second effect: each identity has at most one effect, and an `ok` answer has one |
-| `GrantAccess` | `BudgetHolds` | A443: at each commit, the committed charges of its window plus its cost are within the limit, and the binding's clock has not passed the end of that window. A726: the effect of a hold is a charge of its window when the application commits it, and the application checks the deadline of the hold before the end of that window (A751). A740: the same in the budget of each grant of the chain |
-| `GrantAccess` | `CaptureHasEffect` | A726: no captured hold is of an operation that the application refused |
-| `GrantAccess` | `AckHolds` | A727: after rsauthnz acknowledges the end of a grant revision or a policy change, no hold whose check read that revision or an earlier policy version opens, and the application commits the effect of none, also not in a transaction that checked the deadline before (A751). A740: the same for the end of a child grant, and for each hold whose chain holds the ended grant |
-| `Approval` | `ThresholdHolds` | A443: each commit of an operation over the threshold consumed an approval whose request binds that operation, and so its cost |
-| `Approval` | `DenialFinal` | A514: no approval approves an instance that its owner denied, so a denied instance pays for no effect |
+| `GrantAccess` | `BudgetHolds` | At each commit, the committed charges of its window plus its cost are within the limit, and the binding's clock has not passed the end of that window. The effect of a hold is a charge of its window when the application commits it, and the application checks the deadline of the hold before the end of that window. The same holds in the budget of each grant of the chain |
+| `GrantAccess` | `CaptureHasEffect` | No captured hold is of an operation that the application refused |
+| `GrantAccess` | `AckHolds` | After rsauthnz acknowledges the end of a grant revision or a policy change, no hold whose check read that revision or an earlier policy version opens, and the application commits the effect of none, also not in a transaction that checked the deadline before. The same holds for the end of a child grant, and for each hold whose chain holds the ended grant |
+| `Approval` | `ThresholdHolds` | Each commit of an operation over the threshold consumed an approval whose request binds that operation, and so its cost |
+| `Approval` | `DenialFinal` | No approval approves an instance that its owner denied, so a denied instance pays for no effect |
 
 Each property of an effect reads the history variable `held`. Each commit records there whether
 the property held, from the facts of the current state. The commit's own check uses what the
 request check read. A known-bad variant changes the check, not the recorded facts. In
 `Approval.tla`, each approval also records in `held` whether its instance was denied: the fact of
 `DenialFinal`. `signed` holds each set as its card listed it, so `ApprovalBinding` compares what
-the human saw (A739). `done` (the identities that have an effect) and `paid` (each assertion with
+the human saw. `done` (the identities that have an effect) and `paid` (each assertion with
 the listed instance through which it paid for an effect) are the history of `OutcomeOnce` and
 `ApprovalOnce`. A restore does not change them. In `GrantAccess.tla`, `charged` (the committed
 charges of each window of each grant) is the history of `BudgetHolds`, and a restore does not
@@ -165,49 +158,49 @@ change it either.
 
 ## Correspondence
 
-| Model action | Design transition ([AUTH Authority Transitions], [AUTH Grants], [AUTH Operation Approval], [AUTH Budgets]) | Task |
+| Model action | Design transition ([AUTH Authority Transitions], [AUTH Grants], [AUTH Operation Approval], [AUTH Budgets]) | Code |
 | --- | --- | --- |
-| `GrantAccess!OwnerChange` | A change of the owner's resource authority (an application input) | A405, A406 |
-| `GrantAccess!PolicyChange` | A relevant new policy version (an application input) | A405, A406 |
-| `GrantAccess!AgentRevoke` | Revocation of an agent. It ends each grant below the agent | A404, A740 |
-| `GrantAccess!OwnerStop` | The one stop: one commit revokes each agent and each grant of the owner, also each child grant, and each agent check reads the stop record | A447, A740 |
-| `GrantAccess!GrantIssue`, `GrantChange` | Agent grant issuance or change: a new revision within the owner's current authority, with a finite deadline and the current policy version. The approval of a bridge client, a grant request, and the finish of an enrollment or a pairing issue through it: each commit reads the policy version and each record that the decision read. A change ends each child grant below it (A740, decision 14) | A405, A410, A738, A745, A740 |
-| `GrantAccess!GrantRevoke` | Revocation of a grant | A405 |
-| `GrantAccess!Deadline` | Time passes the grant deadline, and so the deadline of each child grant, which is no later | A405, A406, A740 |
-| `GrantAccess!KidIssue` | The enrollment of a child by its parent, signed by the parent: a new identity with its own key, and a grant within the grant of the parent, under the current policy version. The owner comes from the record of the parent. The enrollment reads the chain of the parent, and a chain past its depth refuses | A740 |
-| `GrantAccess!KidRevoke` | The revocation of one child grant: the child ends alone, with each grant below it | A740 |
-| `GrantAccess!KidDeadline` | Time passes the deadline of a child grant, and so of each grant below it | A740 |
-| `GrantAccess!Submit` | The agent request check, which reads its dependencies: each agent and each grant of its chain (A740). With a budget, it reads the record of the window that holds the earliest time of its reading in each budget of its chain, and a cost over the rest of one refuses before any effect | A406, A444, A740 |
-| `GrantAccess!Commit` | The operation's transition: the atomic comparison of each dependency that the check read, and the deadline. With a budget: the binding's clock against the end of the window, the budget floor, the version or absence of each budget record of the chain, and the write of each new sum | A406, A444, A740 |
-| `GrantAccess!Tick` | The binding's clock passes the end of a window, and the expiry pass removes the budget records of that window | A444 |
-| `GrantAccess!Restore` | A restore from an older snapshot: lower budget sums, an earlier state of each hold record, and the budget floor at the time of its reading plus twice its bound. Each hold whose effect can still commit joins `fence`: the restore can have lost its record | A444, A726, A727 (restore: A007) |
-| `GrantAccess!Commit` of a hold | The hold: the checks and the sum of a charge, and the write of the hold record, with no effect | A726 |
-| No action: a checked operation takes no further step | The void of an operation with no hold closes its identity, so no hold of it commits | A750 |
-| `GrantAccess!AppCheck`, `AppCommit` | One transaction of the application in its own store: the check of the deadline of the hold, and then the commit of the effect, at any later time | A726, A751 (the application) |
-| `GrantAccess!AppRefuse` | The application commits a refusal. It writes the record that the effect writes, so an open transaction of the effect then aborts | A726, A751 (the application) |
-| `GrantAccess!HoldLate` | The deadline that the application set passes. `Tick` and `Deadline` also pass it: it is at most the end of the window and the grant deadline | A726 |
-| `GrantAccess!Capture`, `Void` | The settlement of the application, at any time: a capture after its commit, or a void with its refusal, which returns the amount while the window record lives | A726, A751 |
-| `GrantAccess!AckEnd` | The acknowledgement of a revocation of a grant or of its agent, of the one stop, or of a grant change: the reply `Done`. It comes after the settlement of each hold of an ended revision, also each hold of an agent below it (A740). Until then, the reply is `Pending` with each open hold | A727, A740, A751 |
-| `GrantAccess!AckKid` | The acknowledgement of the revocation of a child grant or of its agent, after the settlement of each hold of the child and of each agent below it | A740, A751 |
-| `GrantAccess!AckPolicy` | The acknowledgement of a relevant policy change, after the settlement of each hold whose check read an earlier policy version | A727, A751 |
-| `Approval!GrantChange` | A human-approved grant change (environment) | A405 |
-| `Approval!Request` | The approval request: a pending instance with a fresh nonce | A501 |
-| `Approval!Sign` | The human's passkey assertion with user verification over the challenge of a set of pending instances of one agent, after the card lists each operation. A set of one instance is the approval of one operation | A502, A739 |
-| `Approval!Approve` | The approval transition: it consumes each instance of the set that is still pending and records its one-use approval under the current revision. An instance that ended or was denied gets none, and the others still do | A502, A739 |
-| `Approval!Deny` | The denial by the owner: one commit ends the pending instance and frees its slots. The cool-down of its agent is flood control, not authority, so the model leaves it out | A514 |
-| `Approval!EndInst` | Cancellation, the short expiry of an instance, or a refused approval | A501, A502 |
-| `Approval!Submit` | A submission under a new stable identity, with its approval | A503 |
-| `Approval!Commit` | The operation's transition: the identity check, the threshold check of the cost of the executed operation, and the approval consumption in one commit | A503, A507 |
-| `Approval!Retry` | A second submission of the same identity, answered from its outcome record | A503 |
-| `Approval!CancelOp` | The agent withdraws a checked operation, or the access check refuses it | A503 |
-| `Approval!LoseRequest` | A crash of the store process or a failed connection loses a checked request and its response | A503 |
-| `Approval!Restore` | The storage binding: a restore with the restore journal | A007 (model: `authority-restore`) |
+| `GrantAccess!OwnerChange` | A change of the owner's resource authority (an application input) | The `authz::Policy` of the application |
+| `GrantAccess!PolicyChange` | A relevant new policy version (an application input) | `Policy::version` |
+| `GrantAccess!AgentRevoke` | Revocation of an agent. It ends each grant below the agent | `Agents::revoke` |
+| `GrantAccess!OwnerStop` | The one stop: one commit revokes each agent and each grant of the owner, also each child grant, and each agent check reads the stop record | `Agents::stop` |
+| `GrantAccess!GrantIssue`, `GrantChange` | Agent grant issuance or change: a new revision within the owner's current authority, with a finite deadline and the current policy version. The approval of a bridge client, a grant request, and the finish of an enrollment or a pairing issue through it: each commit reads the policy version and each record that the decision read. A change ends each child grant below it (decision 14) | `Grants::issue`. `Grants::decide` for the first grant of an enrollment or a pairing |
+| `GrantAccess!GrantRevoke` | Revocation of a grant | `Grants::revoke` |
+| `GrantAccess!Deadline` | Time passes the grant deadline, and so the deadline of each child grant, which is no later | `Granted::deadline` |
+| `GrantAccess!KidIssue` | The enrollment of a child by its parent, signed by the parent: a new identity with its own key, and a grant within the grant of the parent, under the current policy version. The owner comes from the record of the parent. The enrollment reads the chain of the parent, and a chain past its depth refuses | `Agents::child` |
+| `GrantAccess!KidRevoke` | The revocation of one child grant: the child ends alone, with each grant below it | `Agents::end_child` for the parent, `Agents::revoke` for the owner |
+| `GrantAccess!KidDeadline` | Time passes the deadline of a child grant, and so of each grant below it | `Granted::deadline` |
+| `GrantAccess!Submit` | The agent request check, which reads its dependencies: each agent and each grant of its chain. With a budget, it reads the record of the window that holds the earliest time of its reading in each budget of its chain, and a cost over the rest of one refuses before any effect | `authz::check_agent`, `Granted::charge` |
+| `GrantAccess!Commit` | The operation's transition: the atomic comparison of each dependency that the check read, and the deadline. With a budget: the binding's clock against the end of the window, the budget floor, the version or absence of each budget record of the chain, and the write of each new sum | `Granted::propose` |
+| `GrantAccess!Tick` | The binding's clock passes the end of a window, and the expiry pass removes the budget records of that window | `store::expire` |
+| `GrantAccess!Restore` | A restore from an older snapshot: lower budget sums, an earlier state of each hold record, and the budget floor at the time of its reading plus twice its bound. Each hold whose effect can still commit joins `fence`: the restore can have lost its record | The replay floor of a start, which `Granted::charge` reads |
+| `GrantAccess!Commit` of a hold | The hold: the checks and the sum of a charge, and the write of the hold record, with no effect | `Granted::hold` |
+| No action: a checked operation takes no further step | The void of an operation with no hold closes its identity, so no hold of it commits | `hold::settle` with `Settle::Void` |
+| `GrantAccess!AppCheck`, `AppCommit` | One transaction of the application in its own store: the check of the deadline of the hold, and then the commit of the effect, at any later time | The application |
+| `GrantAccess!AppRefuse` | The application commits a refusal. It writes the record that the effect writes, so an open transaction of the effect then aborts | The application, with a `hold::Refusal` |
+| `GrantAccess!HoldLate` | The deadline that the application set passes. `Tick` and `Deadline` also pass it: it is at most the end of the window and the grant deadline | `Hold::deadline` |
+| `GrantAccess!Capture`, `Void` | The settlement of the application, at any time: a capture after its commit, or a void with its refusal, which returns the amount while the window record lives | `hold::settle` |
+| `GrantAccess!AckEnd` | The acknowledgement of a revocation of a grant or of its agent, of the one stop, or of a grant change: the reply `Done`. It comes after the settlement of each hold of an ended revision, also each hold of an agent below it. Until then, the reply is `Pending` with each open hold | `Grants::ack` |
+| `GrantAccess!AckKid` | The acknowledgement of the revocation of a child grant or of its agent, after the settlement of each hold of the child and of each agent below it | `Grants::ack` |
+| `GrantAccess!AckPolicy` | The acknowledgement of a relevant policy change, after the settlement of each hold whose check read an earlier policy version | `Auth::policy_pending` |
+| `Approval!GrantChange` | A human-approved grant change (environment) | `Grants::issue` |
+| `Approval!Request` | The approval request: a pending instance with a fresh nonce | `Approvals::request` |
+| `Approval!Sign` | The human's passkey assertion with user verification over the challenge of a set of pending instances of one agent, after the card lists each operation. A set of one instance is the approval of one operation | `approval::Set::challenge` |
+| `Approval!Approve` | The approval transition: it consumes each instance of the set that is still pending and records its one-use approval under the current revision. An instance that ended or was denied gets none, and the others still do | `Approvals::approve` |
+| `Approval!Deny` | The denial by the owner: one commit ends the pending instance and frees its slots. The cool-down of its agent is flood control, not authority, so the model leaves it out | `Approvals::deny` |
+| `Approval!EndInst` | Cancellation, the short expiry of an instance, or a refused approval | The end of the record of the instance |
+| `Approval!Submit` | A submission under a new stable identity, with its approval | `Approvals::consume` |
+| `Approval!Commit` | The operation's transition: the identity check, the threshold check of the cost of the executed operation, and the approval consumption in one commit | `Granted::propose` |
+| `Approval!Retry` | A second submission of the same identity, answered from its outcome record | `Store::outcome` |
+| `Approval!CancelOp` | The agent withdraws a checked operation, or the access check refuses it | A refusal of `authz::check_agent` |
+| `Approval!LoseRequest` | A crash of the store process or a failed connection loses a checked request and its response | None |
+| `Approval!Restore` | The storage binding: a restore with the restore journal | `journal::restore`, which [authority-restore](../authority-restore/README.md) checks |
 
 ## Assumptions
 
 - Cryptographic verification is correct. The digest of an instance is the tuple of its identity,
   its nonce, and its request. The challenge of a set is the set of the digests of its instances, in
-  a canonical order, so two different sets never collide (A739). A description stands for its
+  a canonical order, so two different sets never collide. A description stands for its
   digest. An assertion verifies only for the challenge that the human signed.
 - The model gives one instance the challenge of a set of one. The code can keep a separate
   challenge of one instance in another domain. The model then merges two challenges into one, so
@@ -230,7 +223,7 @@ change it either.
 - The receipt and the refusal of an operation have one key in the store of the application, so only
   one of them commits. After a restore of the store of the authority, the application commits a
   refusal for each operation that has no outcome, before rsauthnz acknowledges a change. So no
-  effect of a lost hold is in flight when the wait of `Fenced` ends (A751).
+  effect of a lost hold is in flight when the wait of `Fenced` ends.
 - The binding's clock never goes back, and an honest reading holds the true time within its bound.
   `store-clock` checks the clock record of a store with conditional writes. A restore reads a clock,
   so its budget floor is at or after the true time of the restore.
@@ -247,13 +240,13 @@ change it either.
 | `GrantAccess` | `MaxPerms` | 1 | Count | Raise: `GrantAccess.Perms2.cfg` |
 | `GrantAccess` | `MaxOwn` | 1 | Count | Raise: `GrantAccess.Own2.cfg` |
 | `Approval` | `Agents`, `Descs` | 1 and 2 with sets (`MaxSet` = 2); 2 each with sets of one | Symbols | Data independence, below: two requests are enough |
-| `Approval` | `Insts` | 2 | Symbols | Proved in writing (lead review 2026-11-15): projection, below. Sets of each size (A739): projection of sets, below (2026-12-20, not reviewed yet) |
-| `Approval` | `Ops` | 2 | Count | Proved in writing (lead review 2026-11-15): projection, below |
+| `Approval` | `Insts` | 2 | Symbols | Proved in writing (reviewed on 2026-11-15): projection, below. Sets of each size: projection of sets, below (2026-12-20, not reviewed yet) |
+| `Approval` | `Ops` | 2 | Count | Proved in writing (reviewed on 2026-11-15): projection, below |
 | `Approval` | `Nonces` | 4 | Count | Proved: one for each request, below |
 | `Approval` | `MaxRev` | 2 (one change) | Count | Data independence, below; raise: `Approval.Rev3.cfg` |
-| `Approval` | `MaxRestore` | 1 | Count | Proved in writing (lead review 2026-11-15): restores, below; `ApprovalSnapshotNumber.Restore2_bad` breaks its premise and fails |
+| `Approval` | `MaxRestore` | 1 | Count | Proved in writing (reviewed on 2026-11-15): restores, below; `ApprovalSnapshotNumber.Restore2_bad` breaks its premise and fails |
 | `Approval` | `Over` | `{}`; `{d2}` in `Approval.Threshold.cfg` and `Approval.ClaimCost_bad.cfg` | Symbols | One description under the threshold and one over it; [Split by concern](#split-by-concern) |
-| `Approval` | `MaxSet` | 2: each set of the two instances (A739); 1 in `Approval.Threshold.cfg`, `Approval.Rev3.cfg`, and `ApprovalSnapshotNumber.cfg` | Count | Projection of sets, below. With 1, the model is the model of one instance for each assertion, so those three profiles must give the state counts of the record of 2026-12-08 |
+| `Approval` | `MaxSet` | 2: each set of the two instances; 1 in `Approval.Threshold.cfg`, `Approval.Rev3.cfg`, and `ApprovalSnapshotNumber.cfg` | Count | Projection of sets, below. With 1, the model is the model of one instance for each assertion, so those three profiles must give the state counts of the record of 2026-12-08 |
 | `GrantAccess` budget | `Ops` | 2 (two concurrent operations of one agent) | Count | Raise: `GrantAccess.BudgetOps3.cfg` |
 | `GrantAccess` budget | `NWin` | 2 | Count | Raise: `GrantAccess.BudgetWin3.cfg` |
 | `GrantAccess` budget | `Limit`, `MaxCost` | 2 each | Count | Raise: `GrantAccess.BudgetLimit3.cfg` |
@@ -261,7 +254,7 @@ change it either.
 | `GrantAccess` budget | `MaxRev` | 2 (issuance and one change) | Count | Raise: `GrantAccess.BudgetRev3.cfg` |
 | `GrantAccess` budget | `Ress`, `MaxPerms` | 2 permissions, 1 in a revision | Count | Raise: `GrantAccess.BudgetPerms2.cfg` |
 | `GrantAccess` budget | `Agents`, `Auds`, `Acts`, `NPol`, `MaxOwn` | 1, 1, 1, 1, 0 | — | [Split by concern](#split-by-concern) |
-| `GrantAccess` holds | The bounds of the budget profile, with `Holds = TRUE` and `NPol` = 2 (one relevant change, A727) | As the budget row | Count | `GrantAccess.Holds.cfg`. Raises: `GrantAccess.HoldsWin3.cfg`, `GrantAccess.HoldsLimit3.cfg`, and `GrantAccess.HoldsRestore2.cfg` |
+| `GrantAccess` holds | The bounds of the budget profile, with `Holds = TRUE` and `NPol` = 2 (one relevant change) | As the budget row | Count | `GrantAccess.Holds.cfg`. Raises: `GrantAccess.HoldsWin3.cfg`, `GrantAccess.HoldsLimit3.cfg`, and `GrantAccess.HoldsRestore2.cfg` |
 | `GrantAccess` holds | `Ops` | 2 | Count | `AckHolds`: proved in writing (2026-12-13, not reviewed yet): projection of operations, below. Each other property: raise `GrantAccess.HoldsOps3.cfg`, with no acknowledgement ([Split by concern](#split-by-concern)) |
 | `GrantAccess` chain | `Agents`, `MaxDepth` | 3, 2: the agent of the grant of the owner, a child, and a grandchild | Count | Raise: `GrantAccess.Chain4.cfg` (four agents, three levels), with no owner change. A check reads the owner's authority once for each request, not at each link, and the chain profile checks its change |
 | `GrantAccess` chain | `Ops` | 1 | Count | Proved in writing (2026-12-20, not reviewed yet): projection of operations for access, below. Raise: `GrantAccess.ChainOps2.cfg` |
@@ -276,7 +269,7 @@ renaming that merges two pairs does not keep that step.
 
 **Three operations with holds.** With acknowledgements, the hold profile with three operations has
 no result within the one-hour cap. On EC2 c8g.4xlarge, a run of 10 minutes found 107,615,141
-distinct states, and its queue still grew. Two parts replace that raise (the user, 2026-12-13).
+distinct states, and its queue still grew. Two parts replace that raise.
 `GrantAccess.HoldsOps3.cfg` checks each property other than `AckHolds` with three operations and
 no acknowledgement ([Split by concern](#split-by-concern)). The projection below gives the bound
 of `Ops` for `AckHolds`.
@@ -298,11 +291,11 @@ it. Take the behavior up to the first such step, and remove every step of every 
 So the result is a behavior with one operation. It has the same acknowledgements and the same
 record of `o`, and its last step violates `AckHolds`. One operation is therefore enough, and each
 profile with acknowledgements has two, except `GrantAccess.ChainHolds.cfg`, which has one. With
-child grants (A740), the same steps hold: no step of a child grant reads an operation, and the
+child grants, the same steps hold: no step of a child grant reads an operation, and the
 guard of `AckKid` requires a condition of each operation and of each member of `fence`, as the
 guard of `AckEnd` does.
 
-**Projection of operations for access (`GrantAccess`, A740).** The chain profiles have no budget,
+**Projection of operations for access (`GrantAccess`).** The chain profiles have no budget,
 so a step of an operation changes only the record of that operation. A violation of
 `RevokedNoAccess`, `EffectiveAccess`, or `WithinGrant` is a fact of one commit of one operation
 `o`. Remove every step of every other operation. Each other step keeps its guard, because no guard
@@ -325,7 +318,7 @@ commit, and `CancelOp` makes the same state. A `Sign` whose challenge is already
 becomes a stutter. So the renamed behavior is a behavior of the two-value model, and it keeps the
 violating inequality. Two values for each set are therefore enough.
 
-With sets (A739), the guard of one agent compares agents on their own, so rename requests, not
+With sets, the guard of one agent compares agents on their own, so rename requests, not
 their parts. Map the request of the operation to the request of agent `g1` and description `d1`,
 and each other request to the request of `g1` and `d2`. A set of one agent stays a set of one
 agent. Each equality of requests in a guard stays true, and the violating inequality stays. A
@@ -339,7 +332,7 @@ revision to 1 when it is the revision of the violating approval, and to 2 otherw
 `GrantChange` from 2 to 2 becomes a stutter, and a refusal that becomes a pass is `CancelOp` as
 above. So one change is enough for the declared profile. An approval of a set writes the current
 revision for each instance, so the argument holds with sets, and `Approval.Rev3.cfg` raises the
-bound with sets of one (A739).
+bound with sets of one.
 
 **Projection of instances and operations (`Approval`).** A violation involves at most two
 instances (the consumed instance and the instance whose assertion it carries) and at most two
@@ -351,7 +344,7 @@ every step of every other instance and operation. A step that is left keeps its 
 requests leave more nonces free. So the projection is a behavior of the model with two instances
 and two operations, and it keeps the violation.
 
-**Projection of sets (`Approval`, A739).** A set lists at most `PENDING_MAX` (8) instances, and
+**Projection of sets (`Approval`).** A set lists at most `PENDING_MAX` (8) instances, and
 the declared profile has two. Take a behavior of the correct model that violates a property, and
 the set K of at most two instances that the projection above keeps. Map each set S to the set of
 its instances in K, and each challenge to the digests of the instances in K that it lists.
@@ -378,7 +371,7 @@ uses each read of the number:
   for equality only.
 - `Request` and `Submit` write the current number. `LoseRequest`, the lost branch of `Commit`,
   and a `Retry` that checks again keep the stored number. `Deny` keeps the number of its instance,
-  and `DenialFinal` reads no number (A514).
+  and `DenialFinal` reads no number.
 - `FreeInst`, `IdleOp`, and `Final` write 0 as a placeholder. No comparison reads it: each one
   reads a pending or approved instance, or a checked or lost operation.
 - `Restore` counts the restores with `ep < MaxRestore`, and it writes `ep + 1`. So the new number
@@ -451,14 +444,14 @@ every reduction, because each profile uses all of them.
   times inside one window. No guard reads a time inside a window.
 - **The expiry pass runs with the tick** (`GrantAccess`). The record of a window goes when the
   clock passes its end. After that, a commit reads it, and the clock refuses that commit first. A
-  void reads it too, and it returns nothing (A751). In the design, a void before the expiry pass
+  void reads it too, and it returns nothing. In the design, a void before the expiry pass
   lowers a sum that no charge can use. A restore leaves it at 0. This could hide a removal that
   lands while its window is open. The design removes a record only after its window ends.
-- **The deadline of a hold stops** (`GrantAccess`, A751). `HasDeadline` stops the time of a hold
+- **The deadline of a hold stops** (`GrantAccess`). `HasDeadline` stops the time of a hold
   that is not open, after the application started the effect or refused it. It could hide a step
   that reads the deadline after that. None exists: only `AppCheck` and `Fenced` read it, for an
   operation whose effect the application can still start.
-- **The record of a settled hold stays** (`GrantAccess`, A751). The design removes it after the
+- **The record of a settled hold stays** (`GrantAccess`). The design removes it after the
   outcome retention, at least 300 s. It could hide a second hold of the operation after that. A
   copy of the proposal of a hold commits only before the deadline of the hold, at most 300 s after
   its reading, so none commits after the removal.
@@ -478,7 +471,7 @@ every reduction, because each profile uses all of them.
   instance and commits after the approval. The commit reads the instance at the commit, so that
   behavior is in the search.
 - **Freshness flags in place of the values that a check read** (`GrantAccess`). The agent
-  lifecycle, the grant (state and revision), each child grant (A740), the policy version, and the
+  lifecycle, the grant (state and revision), each child grant, the policy version, and the
   owner's authority each change in one direction only. So a value equals the value that a check read exactly when no
   change came between, and the commit compares one flag for each group. It could hide a change
   that returns a value to the value that the check read. No action makes such a change.
@@ -487,29 +480,28 @@ every reduction, because each profile uses all of them.
   grant: each check needs the grant of its agent. So such a revocation commutes with each other
   action, and it can come first, while no grant exists. It could hide a failure that needs that
   revocation while a grant exists. No property reads it.
-- **A child issue is one step** (`GrantAccess`, A740). `KidIssue` reads the chain of the parent and
+- **A child issue is one step** (`GrantAccess`). `KidIssue` reads the chain of the parent and
   writes the child grant in one step. An issue that commits after a change of that chain only adds
   a child whose every check refuses, because each check reads the whole chain. It could hide a
   failure that needs a live child below an ended chain. No property reads a child that no check
   passes.
-- **The windows of a chain** (`GrantAccess`, A740). Each budget of a chain has its own window
-  (the user, 2026-12-20), and the model gives each budget the windows of one clock. `BudgetHolds`
-  is a fact of one budget record. Only a commit that charges that record changes it, and the guard
-  of that commit checks the record with its own window, floor, and clock. The other records of the
-  commit only refuse it. So for one record, the charge of a child is one more charge of that
-  budget, as a second operation of its own agent is, and the budget profiles check each such
-  interleaving. It could hide a failure that needs two budgets of one commit to interact. None
-  exists, because the commit checks each record on its own.
-- **The allowance of a grant is a check of one step** (`GrantAccess`, A740). The model has one
+- **The windows of a chain** (`GrantAccess`). Each budget of a chain has its own window, and the model gives
+  each budget the windows of one clock. `BudgetHolds` is a fact of one budget record. Only a commit that
+  charges that record changes it, and the guard of that commit checks the record with its own window, floor,
+  and clock. The other records of the commit only refuse it. So for one record, the charge of a child is one
+  more charge of that budget, as a second operation of its own agent is, and the budget profiles check each
+  such interleaving. It could hide a failure that needs two budgets of one commit to interact. None exists,
+  because the commit checks each record on its own.
+- **The allowance of a grant is a check of one step** (`GrantAccess`). The model has one
   depth bound for every grant, and no bound of children. The depth of a grant and the allowance that
   it names never change, so the check of a child against its parent reads values that no step
   changes. The most children is a bound of the identities that exist, and no property of an effect
   reads it. Approval inheritance is a mark of the grant, as the approval-required mark is (below).
-  The A740 tests own each of these checks, also two concurrent enrollments at one free place.
-- **The bound of a set is a check of one step** (`Approval`, A739). A set holds pending instances
+  The tests of child grants own each of these checks, also two concurrent enrollments at one free place.
+- **The bound of a set is a check of one step** (`Approval`). A set holds pending instances
   of one agent, so `PENDING_MAX` (8), the bound of the pending instances of one agent, bounds it.
   The model takes each such set. The refusal of a longer list reads only the list, before the
-  ceremony. It could hide a list that passes the bound. The A739 test owns that check.
+  ceremony. It could hide a list that passes the bound. A test of the approval owns that check.
 - **Request loss for each operation, with no bound** (`Approval`). A crash loses each checked
   request at once. A sequence of `LoseRequest` steps makes the same state, so the model has more
   behaviors than one with a bounded number of crashes.
@@ -551,14 +543,12 @@ every reduction, because each profile uses all of them.
      So no restore brings back a revision without the mark.
 
   The rest is the predicate of the check: a marked permission with no named approval refuses.
-  It reads the grant revision and the submission in one step, and by facts 1 and 4 no other step
-  changes them before the commit. So a test of that one check finds each defect of the rule, and
-  no interleaving adds one. A405 (the marks of each revision) and A503 (the consumption check)
-  own that test. The failure that this reduction could hide is a check that ignores the mark, and
-  only that test shows it.
+It reads the grant revision and the submission in one step, and by facts 1 and 4 no other step changes them
+before the commit. So a test of that one check finds each defect of the rule, and no interleaving adds one.
+The failure that this reduction could hide is a check that ignores the mark, and only that test shows it.
 
   The threshold of a budget is not such a mark: its need of an approval depends on the cost of the
-  executed operation, so `Approval!Commit` checks it (A443).
+  executed operation, so `Approval!Commit` checks it.
 
 Faults: the loss of a checked request (a crash or a failed connection), a restore, a lost
 response, the cancellation or expiry of an instance, and the withdrawal or refusal of a checked
@@ -574,11 +564,9 @@ that binds an earlier version, until a human-approved grant change binds the new
 
 ## Decisions
 
-These readings of the design are recorded for the design owner.
-
-1. A grant binds the policy version of its issuance or last change. Access needs that version to
-   equal the current version (the lead's ruling of 2026-11-14). The owner's authority is a separate
-   input, read at the time of each check, so a change of it needs no new policy version.
+1. A grant binds the policy version of its issuance or last change. Access needs that version to equal the
+   current version. The owner's authority is a separate input, read at the time of each check, so a change
+   of it needs no new policy version.
 2. An approval binds the grant revision of its approval. The commit consumes it only under that
    revision. A grant change therefore needs a new approval.
 3. After a restore, a missing outcome record of an identity from an earlier store instance is
@@ -591,52 +579,47 @@ These readings of the design are recorded for the design owner.
 5. Whether a permission needs approval is a grant fact: each grant revision binds its
    approval-required marks. The rule that a commit of a marked permission names an approval is a
    check of one step ([Reductions](#reductions), the approval-required mark).
-6. A proposal charges the window that holds the earliest time of its reading (founder,
-   2026-12-02). The model first checked the latest time. Its declared budget profile failed
-   `BudgetHolds`: at the clock of window 1, a reading with a large bound charged one unit to window
-   2. A restore lowered that record and floored only window 1. A second operation charged two
-   units, so window 2 held three units under a limit of two. With the earliest time, each charged
-   window started before its commit, so the floor of a later restore covers it.
+6. A proposal charges the window that holds the earliest time of its reading. A charge at the latest time
+   fails `BudgetHolds`: at the clock of window 1, a reading with a large bound charges one unit to window 2.
+   A restore lowers that record and floors only window 1. A second operation charges two units, so window 2
+   holds three units under a limit of two. With the earliest time, each charged window starts before its
+   commit, so the floor of a later restore covers it.
 7. A grant change can change the limit of a budget, and it keeps what each window spent. The change
    ends the revision that each checked operation read, so each later commit checks the new limit.
    The model keeps one limit, because no commit reads an earlier one.
 8. The route states the cost from the operation that it executes. The digest of an approval binds
    that cost, so an approval of one cost does not pay for another.
-9. The deadline of a hold is at most the end of its window and the grant deadline (A726). Else the
+9. The deadline of a hold is at most the end of its window and the grant deadline. Else the
    transaction of an effect starts after its window ended, or after the grant ended:
    `ClampWindow_bad` and `ClampGrant_bad` fail.
-10. A capture or a void settles a hold at any time: after its deadline (the user, 2026-12-12), and
-   after its window (A751, 2026-12-24). So the record of an open hold stays until its settlement,
-   and a settlement after a crash captures the hold of an effect that committed
-   (`LateCapture_reach`). A restore can return a hold record to an earlier state, and a void then
-   returns its amount again. The budget floor refuses each new charge of that window, so the
-   amount gives no room.
-11. An acknowledgement waits for the settlement of each hold that it covers (A751, 2026-12-24). The
-   application checks the deadline of a hold in the transaction of the effect, but no store bounds
-   the time from that check to the commit. So the deadline shows no outcome. `Pause_bad` takes a
-   hold past its deadline as settled, as A727 did, and it fails. A stopped application thus delays
-   the acknowledgement, and the reply names each open hold. A restore can lose the record of an
-   open hold, so rsauthnz cannot name that hold. After a restore, each acknowledgement also waits
-   until each hold that the restore can have lost passed its deadline, and the application excludes
-   an effect in flight ([Assumptions](#assumptions)). `RestoreWait_bad` has no such wait, and it
-   fails. [AUTH Budgets] states this wait as 300 s after the replay floor (the user, 2026-12-13).
-12. The approval of a set approves each instance of the set that is still pending, and refuses only
-   when none is (A739): an instance that ended or changed refuses its own operation and no other.
-   `SetPartial_reach` reaches such an approval.
-13. The wrong implementation of A739 is a challenge over the requests of a set alone, without the
-   identity and the nonce of each instance (the user, 2026-12-20). An identity is 16 random bytes,
-   so a challenge without only the nonce stays fresh, and no test can fail on it. `OtherInst_bad`
-   is that variant: it accepts the assertion of other instances whose requests are equal.
-14. A child of the agent that holds the grant of the owner binds the revision of that grant. So a
-   change of that grant ends each descendant, as a revocation does (the user, 2026-12-20).
-   `KidRevision_bad` has no such binding: a change that narrows the grant leaves the child beyond
-   it, and it fails `WithinGrant`.
-15. A child grant never changes. A parent ends a child and enrolls a new one (the user,
-   2026-12-20). So a child grant has no revision, and a grandchild binds only the life of its
-   parent.
-16. Each budget of a chain has its own window, in the unit of the budget of its parent (the user,
-   2026-12-20). The model holds for that choice and for the windows of the parent
-   ([Reductions](#reductions), the windows of a chain).
+10. A capture or a void settles a hold at any time: after its deadline, and after its window (2026-12-24).
+   So the record of an open hold stays until its settlement, and a settlement after a crash captures the
+   hold of an effect that committed (`LateCapture_reach`). A restore can return a hold record to an earlier
+   state, and a void then returns its amount again. The budget floor refuses each new charge of that window,
+   so the amount gives no room.
+11. An acknowledgement waits for the settlement of each hold that it covers (2026-12-24). The application
+   checks the deadline of a hold in the transaction of the effect, but no store bounds the time from that
+   check to the commit. So the deadline shows no outcome. `Pause_bad` takes a hold past its deadline as
+   settled, and it fails. A stopped application thus delays the acknowledgement, and the reply names each
+   open hold. A restore can lose the record of an open hold, so rsauthnz cannot name that hold. After a
+   restore, each acknowledgement also waits until each hold that the restore can have lost passed its
+   deadline, and the application excludes an effect in flight ([Assumptions](#assumptions)).
+   `RestoreWait_bad` has no such wait, and it fails. [AUTH Budgets] states this wait as 300 s after the
+   replay floor.
+12. The approval of a set approves each instance of the set that is still pending, and refuses only when
+   none is: an instance that ended or changed refuses its own operation and no other. `SetPartial_reach`
+   reaches such an approval.
+13. A challenge over the requests of a set alone, without the identity and the nonce of each instance, is a
+   wrong implementation. An identity is 16 random bytes, so a challenge without only the nonce stays fresh,
+   and no test can fail on it. `OtherInst_bad` is that variant: it accepts the assertion of other instances
+   whose requests are equal.
+14. A child of the agent that holds the grant of the owner binds the revision of that grant. So a change of
+   that grant ends each descendant, as a revocation does. `KidRevision_bad` has no such binding: a change
+   that narrows the grant leaves the child beyond it, and it fails `WithinGrant`.
+15. A child grant never changes. A parent ends a child and enrolls a new one. So a child grant has no
+   revision, and a grandchild binds only the life of its parent.
+16. Each budget of a chain has its own window, in the unit of the budget of its parent. The model holds for
+   that choice and for the windows of the parent ([Reductions](#reductions), the windows of a chain).
 
 ## Known-bad variants
 
@@ -650,8 +633,8 @@ Each variant changes one rule of the correct model and must violate its one prop
 | `GrantAccess.NoLifecycle_bad` | The commit does not compare the agent lifecycle | `RevokedNoAccess` |
 | `GrantAccess.NoRevision_bad` | The commit does not compare the grant revision | `WithinGrant` |
 | `GrantAccess.StopUnread_bad` | The agent check does not read the stop record of the owner | `RevokedNoAccess` |
-| `Approval.OtherInst_bad` | The approval compares the requests of a challenge alone, without the identity and the nonce of each instance (the wrong implementation of A739), so it accepts the assertion of other instances whose requests are equal | `ApprovalBinding` |
-| `Approval.SetMember_bad` | The consumption compares the operation with the request of any instance that the assertion lists, not of its own instance (A739) | `ApprovalBinding` |
+| `Approval.OtherInst_bad` | The approval compares the requests of a challenge alone, without the identity and the nonce of each instance, so it accepts the assertion of other instances whose requests are equal | `ApprovalBinding` |
+| `Approval.SetMember_bad` | The consumption compares the operation with the request of any instance that the assertion lists, not of its own instance | `ApprovalBinding` |
 | `Approval.StaleApproval_bad` | The commit does not compare the approval's grant revision | `ApprovalBinding` |
 | `Approval.Separate_bad` | A second commit, after the operation commit, consumes the approval | `ApprovalOnce` |
 | `Approval.RestoreKeeps_bad` | Restore keeps the pending instances and approvals of its snapshot | `RestoreRejects` |
@@ -668,10 +651,10 @@ Each variant changes one rule of the correct model and must violate its one prop
 | `GrantAccess.ClampGrant_bad` | A hold keeps the deadline that the application asked for, past the grant deadline | `WithinGrant` |
 | `GrantAccess.Ack_bad` | The acknowledgement of the end of a grant revision ignores the open holds | `AckHolds` |
 | `GrantAccess.Policy_bad` | The acknowledgement of a policy change ignores the open holds | `AckHolds` |
-| `GrantAccess.Pause_bad` | The acknowledgement of the end of a grant revision takes a hold past its deadline as settled (the wrong implementation of A751), so a paused transaction still commits its effect | `AckHolds` |
+| `GrantAccess.Pause_bad` | The acknowledgement of the end of a grant revision takes a hold past its deadline as settled, so a paused transaction still commits its effect | `AckHolds` |
 | `GrantAccess.RestoreWait_bad` | After a restore, an acknowledgement does not wait for the holds that the restore can have lost | `AckHolds` |
 | `GrantAccess.HoldsOps3Void_bad` | The change of `Void_bad`, with three operations and no acknowledgement: the known-bad variant under the replacement of `GrantAccess.HoldsOps3.cfg` | `BudgetHolds` |
-| `GrantAccess.ParentOnly_bad` | The check of a request reads only the grant of its agent and of its parent (the wrong implementation of A740), so a grandchild acts after its grandparent ends | `WithinGrant` |
+| `GrantAccess.ParentOnly_bad` | The check of a request reads only the grant of its agent and of its parent, so a grandchild acts after its grandparent ends | `WithinGrant` |
 | `GrantAccess.KidRevision_bad` | A child does not bind the revision of the grant of its parent, so it acts beyond a narrower change of that grant | `WithinGrant` |
 | `GrantAccess.ChildCharge_bad` | The charge of a child reads and writes only the budget of its own grant, not the budget of its parent | `BudgetHolds` |
 | `GrantAccess.AckChild_bad` | The acknowledgement of the end of a grant waits only for the holds of its own agent, not of its child | `AckHolds` |
@@ -682,7 +665,7 @@ constants of `Approval.cfg` with sets of one, and it must pass with the state co
 `Approval.cfg` with sets of one: the count of the record of 2026-12-08. One restore cannot repeat
 a number, so that profile shows that only the restore argument of [Bounds](#bounds) excludes the
 defect. A set changes no restore: the argument holds with sets, because each challenge holds the
-nonce of each instance that it lists (A739).
+nonce of each instance that it lists.
 
 ## Reachability
 
@@ -691,44 +674,47 @@ nonce of each instance that it lists (A739).
 | `GrantAccess.RevocationRace_reach` | A revocation of the agent or the grant lands between the check and the commit, and the commit refuses |
 | `GrantAccess.NarrowGrant_reach` | An operation commits under an active grant that is narrower than the owner's authority |
 | `Approval.ApprovedWork_reach` | An operation commits with the human's approval |
-| `Approval.Denied_reach` | The owner denies an instance (A514) |
+| `Approval.Denied_reach` | The owner denies an instance |
 | `GrantAccess.LastUnit_reach` | A commit spends the last unit of a window |
-| `GrantAccess.LateCapture_reach` | A capture after the deadline of its hold settles it (A726) |
-| `GrantAccess.VoidRoom_reach` | A void returns the amount of a hold, and a second hold of the same window takes it (A726) |
-| `Approval.SetWork_reach` | One assertion pays for the effects of two listed instances (A739) |
-| `Approval.SetPartial_reach` | An instance of a set is denied before the approval of the set, and another instance of the set pays for an effect (A739) |
-| `GrantAccess.GrandChild_reach` | An operation of a grandchild passes its check, and its commit would pass (A740) |
-| `GrantAccess.AckLate_reach` | rsauthnz acknowledges a revocation after a late capture of a hold that it covers: the settlement of an application after a crash (A727, A751) |
+| `GrantAccess.LateCapture_reach` | A capture after the deadline of its hold settles it |
+| `GrantAccess.VoidRoom_reach` | A void returns the amount of a hold, and a second hold of the same window takes it |
+| `Approval.SetWork_reach` | One assertion pays for the effects of two listed instances |
+| `Approval.SetPartial_reach` | An instance of a set is denied before the approval of the set, and another instance of the set pays for an effect |
+| `GrantAccess.GrandChild_reach` | An operation of a grandchild passes its check, and its commit would pass |
+| `GrantAccess.AckLate_reach` | rsauthnz acknowledges a revocation after a late capture of a hold that it covers: the settlement of an application after a crash |
 
 ## Evidence record
 
 Each row of the last table is the last run of its profile, and each profile gave its required verdict. The 38 main
 profiles passed with no state left on the queue. The 31 `_bad` profiles violated their property, and the 11 `_reach`
-profiles reached their target. The records before A751 are in `git show 4310e16:models/grant-approval/README.md`.
+profiles reached their target. The earlier records are in `git show 4310e16:models/grant-approval/README.md`.
 
 | Run | Profiles | Digest of the model files | tla2tools | Host |
 | --- | --- | --- | --- | --- |
-| A751, 2026-12-24 | The 63 `GrantAccess` profiles | `sha256:7a258600d2a49a40d5b853a6afdd428a25ddecd1245770b408eee1f302bf3b23 (83 files)` | 1.8.0+cc8aa015febd (TLC2 Version 2026.12.24.201134, rev cc8aa01) | EC2 m8g.4xlarge (64 GiB) for the 20 profiles with holds, and c8g.4xlarge (32 GiB) for the others |
-| A739 and A740, 2026-12-20 | The 17 `Approval` profiles | `sha256:d8973add1805c15146a58be7b62d836759236ef2adeee50f2e40d815a67e2491 (82 files)` | 1.8.0+7c00e6c4f31e (TLC2 Version 2026.12.16.022133, rev 7c00e6c) | EC2 m8g.4xlarge (64 GiB) |
+| 2026-12-24 | The 63 `GrantAccess` profiles | `sha256:7a258600d2a49a40d5b853a6afdd428a25ddecd1245770b408eee1f302bf3b23 (83 files)` | 1.8.0+cc8aa015febd (TLC2 Version 2026.12.24.201134, rev cc8aa01) | EC2 m8g.4xlarge (64 GiB) for the 20 profiles with holds, and c8g.4xlarge (32 GiB) for the others |
+| 2026-12-20 | The 17 `Approval` profiles | `sha256:d8973add1805c15146a58be7b62d836759236ef2adeee50f2e40d815a67e2491 (82 files)` | 1.8.0+7c00e6c4f31e (TLC2 Version 2026.12.16.022133, rev 7c00e6c) | EC2 m8g.4xlarge (64 GiB) |
 
-Each run used `cargo xtask model` with each profile file named, through `dev-machine`. Each host was a Graviton4 host
-with 16 vCPUs and Ubuntu 26.04, in us-east-2. TLC ran with one worker for each core. The other checkers were
-temurin-jre 21.0.13.1+2 (Linux aarch64) and apalache 0.63.0, which no profile here uses. Each download matched its
-published SHA-256. A751 changed no file that an `Approval` profile reads, so those profiles did not run again.
+Each run used `cargo xtask model` with each profile file named. Each host was a Graviton4 host with 16 vCPUs
+and Ubuntu 26.04, in us-east-2. TLC ran with one worker for each core. The other checkers were temurin-jre
+21.0.13.1+2 (Linux aarch64) and apalache 0.63.0, which no profile here uses. Each download matched its
+published SHA-256. No file that an `Approval` profile reads changed after 2026-12-20, so those profiles did
+not run again.
 
 Where a change adds no state, the counts agree with the earlier records:
 
-- A751 splits the commit of an effect, so only the 6 main profiles with holds have more states. Each of the 28 main
-  `GrantAccess` profiles with no hold has the distinct states and the depth of its run before A751.
+- The model of 2026-12-24 splits the commit of an effect, so only the 6 main profiles with holds have more
+  states. Each of the 28 main `GrantAccess` profiles with no hold has the distinct states and the depth of
+  its earlier run.
 - Each `Approval` profile with sets of one (`Approval.Rev3.cfg`, `Approval.Threshold.cfg`, and
   `ApprovalSnapshotNumber.cfg`) has the distinct states and the depth of the record of 2026-12-08, from before the
   sets. In that record, `Approval.cfg` has 17,223,996 states, the count of `ApprovalSnapshotNumber.cfg`.
 
-Three larger sizes did not finish, and they set the bounds of A739 and A740. `Approval.cfg` with two agents and sets of
-two had 34.2 million distinct states after 23 minutes, with 12.9 million on its queue. So each profile with sets has one
-agent ([Bounds](#bounds), data independence). `GrantAccess.ChainHolds.cfg` with two operations had 23.6 million after 10
-minutes, and its queue grew. So it has one operation ([Bounds](#bounds), projection of operations). `GrantAccess.Chain4.cfg`
-with an owner change had 24.0 million after 13 minutes, and its queue grew. So it has none.
+Three larger sizes did not finish, and they set the bounds of the sets and of the child grants.
+`Approval.cfg` with two agents and sets of two had 34.2 million distinct states after 23 minutes, with 12.9
+million on its queue. So each profile with sets has one agent ([Bounds](#bounds), data independence).
+`GrantAccess.ChainHolds.cfg` with two operations had 23.6 million after 10 minutes, and its queue grew. So
+it has one operation ([Bounds](#bounds), projection of operations). `GrantAccess.Chain4.cfg` with an owner
+change had 24.0 million after 13 minutes, and its queue grew. So it has none.
 
 These traces were read against the rule of their profile:
 

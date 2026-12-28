@@ -1,4 +1,4 @@
-// The receiver of the interop run of the security events (A711): SSFgo finds the endpoints in the metadata of the site,
+// The receiver of the interop run of the security events: SSFgo finds the endpoints in the metadata of the site,
 // makes a stream, gets each event of the journey of the test and its own verification event, and ends the stream.
 // Arguments: the port of the host of the route set, the audience and the secret of the receiver, the time of the site in
 // seconds since the Unix epoch, and the address of a push. It polls when the address is empty. Otherwise it first prints

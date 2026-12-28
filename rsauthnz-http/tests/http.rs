@@ -522,7 +522,7 @@ fn an_error_response_holds_only_its_recovery() {
     assert_eq!(busy().headers()["retry-after"], "1");
 }
 
-/// Contract (A732): each problem type resolves to its heading on the problems page, and each heading of the page names a
+/// Contract: each problem type resolves to its heading on the problems page, and each heading of the page names a
 /// type. A client reads the page from the type URI, so a type with no heading leaves it with no documentation.
 #[test]
 fn each_problem_type_has_its_heading_on_the_problems_page() {

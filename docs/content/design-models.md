@@ -14,7 +14,8 @@ check the design, not the Rust code. When you change a rule that a model checks,
 | [`store-clock`](../../models/store-clock/README.md) | Does a deadline hold at a store that reads no clock in its write? |
 | [`audit-order`](../../models/audit-order/README.md) | Does a reader of the audit log get each record, or a gap? |
 
-The README of each model gives its profiles, its bounds, its results, and what it does not check.
+The README of each model gives its profiles, its bounds, its results, and what it does not check. A name in brackets, such as
+[AUTH Budgets], is a section of the design, which is not in this repository.
 
 ## Install the checkers
 

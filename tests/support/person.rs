@@ -1,4 +1,4 @@
-//! The scan of a store for the data of a person (A735).
+//! The scan of a store for the data of a person.
 
 use core::num::NonZeroUsize;
 

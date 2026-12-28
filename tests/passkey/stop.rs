@@ -1,4 +1,4 @@
-//! The one stop of an owner (A447): one commit ends each agent and each grant of the owner, and the restore journal
+//! The one stop of an owner: one commit ends each agent and each grant of the owner, and the restore journal
 //! keeps it.
 
 use rsauthnz::agent::{Error as AgentError, Status};

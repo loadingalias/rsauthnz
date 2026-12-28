@@ -1,4 +1,4 @@
-// The AuthZEN client of the interop run (A710): go-authzen accepts the metadata of the decision point, then asks one
+// The AuthZEN client of the interop run: go-authzen accepts the metadata of the decision point, then asks one
 // evaluation for each case of its input, and one evaluations request for all of them.
 // Arguments: the port of the host of the route set, and the secret of the enforcement point.
 // Each input line is a case: the subject ID, user verified, the authentication time, the action name, the resource

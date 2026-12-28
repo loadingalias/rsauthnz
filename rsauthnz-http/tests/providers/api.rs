@@ -128,7 +128,7 @@ fn account(auth: &Auth<Memory>, opened: &Opened) -> (Access, Link) {
     (access, link)
 }
 
-/// Contract (A735): an erasure deletes the link, the sealed grant, and the provider session of the account, with the
+/// Contract: an erasure deletes the link, the sealed grant, and the provider session of the account, with the
 /// client labels in its sessions. Another person can then sign up with the provider identity.
 #[test]
 fn an_erasure_deletes_the_provider_identity_of_the_account_and_frees_it() {

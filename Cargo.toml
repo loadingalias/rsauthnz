@@ -53,7 +53,7 @@ members = [".", "rsauthnz-conformance", "rsauthnz-http", "rsauthnz-policy", "rsa
 edition = "2024"
 license = "Apache-2.0"
 rust-version = "1.101"
-# No crates.io release yet. The user releases an alpha when a consumer needs one.
+# Cargo refuses each publication until the first alpha.
 publish = false
 
 [workspace.lints.cargo]

@@ -1,4 +1,4 @@
-//! The security events of a site (A711): each committed change of access reaches each receiver, through the endpoints of
+//! The security events of a site: each committed change of access reaches each receiver, through the endpoints of
 //! the Shared Signals Framework or a push of the host.
 //!
 //! The interop run needs Go and SSFgo in a directory outside the repository:

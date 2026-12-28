@@ -161,8 +161,8 @@ fn evidence_reads_back_from_its_cbor_form() {
     }
 }
 
-/// A form that another version wrote does not read as this one: the form of A216 with no name, and a form of another
-/// name with the same items, such as the sixth form, which had no issuer key in its artifact.
+/// A form that another version wrote does not read as this one: a form with no name, and a form of another name with the
+/// same items, such as the sixth form, which had no issuer key in its artifact.
 #[test]
 fn a_stored_form_of_another_version_refuses() {
     let evidence = Evidence::new(human(), Method::Passkey, time(None), true, true, None, None);

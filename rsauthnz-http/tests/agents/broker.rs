@@ -257,7 +257,7 @@ fn seen(response: &Response<Vec<u8>>) -> (u16, &str) {
     (response.status().as_u16(), body)
 }
 
-/// Contract (A744): an agent with a grant that names the provider gets the answer of its API, with the connection of
+/// Contract: an agent with a grant that names the provider gets the answer of its API, with the connection of
 /// the owner. The token goes to the configured origin for each target that the agent sends, and no answer holds it.
 /// An answer past its bound is an unknown outcome. Another method, a dot segment and another origin reach no provider.
 /// An unlink ends the next call.
@@ -343,7 +343,7 @@ fn identifier(browser: &Browser) -> Identifier {
     SESSION.session(cookie.headers()).expect("a cookie").expect("a session")
 }
 
-/// Contract (A744): a call that reaches the provider charges the budget, also when its answer is lost, and the site
+/// Contract: a call that reaches the provider charges the budget, also when its answer is lost, and the site
 /// never repeats it. Two calls that wait for one driver both run. A call past the budget and a body past its bound reach
 /// no provider.
 #[test]
@@ -384,7 +384,7 @@ fn a_lost_answer_stays_charged_and_a_call_past_the_budget_reaches_no_provider() 
     assert!(broker.calls().is_empty());
 }
 
-/// Contract (A744): the first call after the end of the access token refreshes it one time. A call during the refresh
+/// Contract: the first call after the end of the access token refreshes it one time. A call during the refresh
 /// gets `503` and can come again. A call that waits for the API holds no commit driver, so another call runs.
 #[test]
 fn an_expired_token_refreshes_one_time_and_a_slow_api_blocks_no_other_call() {
@@ -415,7 +415,7 @@ fn an_expired_token_refreshes_one_time_and_a_slow_api_blocks_no_other_call() {
     assert_eq!(broker.host().refreshes, 1);
 }
 
-/// Contract (A749): an agent calls the GitHub API with the connection of its owner, also after the end of each access
+/// Contract: an agent calls the GitHub API with the connection of its owner, also after the end of each access
 /// token. GitHub gives no ID token. Its reply names the scopes in its own order, with commas, and a refresh ends the
 /// earlier refresh token. A link alone, and a reply that lacks a scope, connect nothing. Another person who connects the
 /// same identity gets neither the account nor another session.
@@ -449,7 +449,7 @@ fn an_agent_calls_github_with_a_connection_that_refreshes_both_tokens() {
     assert_eq!((refused, member(&session, "name")), (StatusCode::FORBIDDEN, "bob"));
 }
 
-/// Contract (A759): an outage of the token endpoint keeps the connection. An agent gets `503`, and its call after a
+/// Contract: an outage of the token endpoint keeps the connection. An agent gets `503`, and its call after a
 /// minute works. When GitHub ends the refresh token, the first call asks for a new consent.
 #[test]
 fn a_connection_survives_an_outage_and_ends_with_its_refresh_token() {
@@ -472,7 +472,7 @@ fn a_connection_survives_an_outage_and_ends_with_its_refresh_token() {
     assert!(broker.calls().is_empty());
 }
 
-/// Contract (A744): a call that needs an approval reaches no provider before its owner approves it. The owner sees the
+/// Contract: a call that needs an approval reaches no provider before its owner approves it. The owner sees the
 /// method, the address and the body. The approval serves that call one time, and no changed call. The owner gets no
 /// request for a body that is not text, a dot segment, or an ended connection.
 #[test]

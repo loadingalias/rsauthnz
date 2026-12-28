@@ -1,4 +1,4 @@
-// The MCP client of the interop run (A449): `@modelcontextprotocol/client` finds the bridge from the `401` of the
+// The MCP client of the interop run: `@modelcontextprotocol/client` finds the bridge from the `401` of the
 // resource, names its metadata document, and calls the resource with its token. A TLS server of this process ends
 // HTTPS with the test certificate and passes each connection to the host of the route set.
 // Arguments: the port of the host, the directory of `key.pem` and `cert.pem`, and the path of the metadata document.

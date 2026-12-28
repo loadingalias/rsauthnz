@@ -115,11 +115,11 @@ The length identifies a head in this append-only history. The binding compares t
 In the missing-fence trace, a server sends an end entry at head 0 in generation 0.
 The journal opens generation 1 at head 0. A head-only check accepts the delayed entry. The generation check refuses it.
 
-`Stamps` checks the versions of one record from several drivers (A731, 2026-12-14). A version is a stamp: a clock and the
+`Stamps` checks the versions of one record from several drivers (2026-12-14). A version is a stamp: a clock and the
 identity of the start of the driver, ordered by clock and then by identity. It starts with two servers, three starts, clocks
 up to 3, and one restore. Separate profiles raise each bound by one. A crash or a restore stops each driver, so no clock
 survives a start, and a restore can select any committed version or the initial one. The set of committed versions serves
-only as an observer. `NoRefusal` is the promise of A731: a driver never refuses a version because another driver wrote
+only as an observer. `NoRefusal` is the promise: a driver never refuses a version because another driver wrote
 the record last. `Switch_reach` reaches that case. `KeepIdentity_bad` (a start keeps its identity) violates `FreshValue`,
 `NoMerge_bad` (a version takes the clock of its driver only) violates `NoRefusal`, and `Overlap_bad` and
 `Predecessor_bad` violate `Disjoint` and `CurrentPredecessor`. The code keeps the clock of a driver across a start in one
@@ -210,7 +210,7 @@ The owner-turn checks added eight inputs. The digest of all nineteen was `7f80db
 
 On 2026-11-27 SANY parsed the three shared recovery modules. TLC completed their 43 profiles on the same Mac and checker versions.
 On 2026-12-15 TLC ran each of the 71 profiles of this directory again with the checkers of `cargo xtask model` on an EC2
-r8g.4xlarge (Linux aarch64). Each gave its required verdict. That run replaced `CounterBlocks` with `Stamps` (A731).
+r8g.4xlarge (Linux aarch64). Each gave its required verdict.
 Each full search exhausted its queue. Each witness reached its target. Each faulty design violated its named property.
 
 | Module | Complete searches in distinct states | Witnesses | Faulty designs |

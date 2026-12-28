@@ -1082,7 +1082,7 @@ mod stop;
 #[path = "stored.rs"]
 mod stored;
 
-/// Contract (A734): a replay of the audit stream gives the live grants at each time, through an issue, a change, a
+/// Contract: a replay of the audit stream gives the live grants at each time, through an issue, a change, a
 /// revocation, and the one stop of the owner, and a grant ends at its deadline. Before the start of the history, and after a gap of the stream, the
 /// answer is unknown.
 #[test]

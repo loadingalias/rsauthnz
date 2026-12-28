@@ -1,4 +1,4 @@
-//! The rotation of the issuer key (A448) with two servers on one store: a routine rotation serves each artifact until
+//! The rotation of the issuer key with two servers on one store: a routine rotation serves each artifact until
 //! its end, an emergency rotation refuses each artifact of the replaced key at the next check, and each server learns a
 //! new key at its next issuance or unknown `kid`.
 

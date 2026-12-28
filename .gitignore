@@ -4,7 +4,7 @@ target/
 .zed/
 AGENTS.md
 **/.agents/skills/
-**/.claude/skills/
+.claude/
 # The designs and the task plan are local. User documentation in
 # docs/content/ is versioned.
 /docs/*
@@ -13,11 +13,7 @@ AGENTS.md
 /fuzz/corpus/
 /fuzz/artifacts/
 /fuzz/coverage/
-# Local example keys, CLI credentials, and the certificate for localhost.
+# The key and the certificate of localhost, and the keys of the quickstart.
 *.key
 localhost.pem
 /secrets/
-/web-issuer/
-/provider-issuer/
-/laptop-cli/
-.claude/

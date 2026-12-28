@@ -1,4 +1,4 @@
-//! The erasure of an account against a change of another server (A735).
+//! The erasure of an account against a change of another server.
 
 use rsauthnz::account::{Fresh, Records};
 use rsauthnz::crypto::Algorithm;

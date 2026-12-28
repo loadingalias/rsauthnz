@@ -98,7 +98,7 @@ before a crash, the rename that frees a name, the restore, and the in-doubt sign
 
 ## Evidence record
 
-2026-11-29, this Mac (macOS 27.2.1, aarch64, 10 TLC workers), TLC2 Version 2026.11.15.002146 (rev: bc1b506), model
+2026-11-29, a Mac (macOS 27.2.1, aarch64, 10 TLC workers), TLC2 Version 2026.11.15.002146 (rev: bc1b506), model
 files `sha256:8c79eee893ced08280364615a70722b16529891223fa7a08d2f45d560eadadb4` (13 files). Each profile gave its
 required result: the four searches passed with 0 states left on the queue, each `_bad` profile violated its one
 property, and each `_reach` profile reached its target in less than 2 seconds.
@@ -110,7 +110,5 @@ property, and each `_reach` profile reached its target in less than 2 seconds.
 | `Directory.Owners3.cfg` | 39,236,566 | 33 min 9 s |
 | `Directory.Starts3.cfg` | 55,726,497 | 51 min 55 s |
 
-`Directory.Starts3.cfg` is the largest profile. It fits the budget of one hour on this Mac, which has fewer cores
+`Directory.Starts3.cfg` is the largest profile. It fits the budget of one hour on that Mac, which has fewer cores
 than the 16 vCPUs of the budget host.
-
-[AUTH Application API]: ../../docs/specs/authentication.md#application-api

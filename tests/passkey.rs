@@ -1106,7 +1106,7 @@ fn each_counter_case_gives_its_stored_value_and_signal() {
     }
 }
 
-/// Contract (A234): a sign-in writes the day of its last use into the credential record only when the day changes, so a
+/// Contract: a sign-in writes the day of its last use into the credential record only when the day changes, so a
 /// passkey costs at most one more write each day. [`START`] is 8 hours into its UTC day, which starts at 1,799,971,200;
 /// the next day starts 57,600 seconds after [`START`].
 #[test]

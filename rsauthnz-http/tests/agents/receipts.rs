@@ -1,4 +1,4 @@
-//! The receipts of the audit log (A736): an auditor checks, with the public keys of the site alone, that a commit is in
+//! The receipts of the audit log: an auditor checks, with the public keys of the site alone, that a commit is in
 //! its log and that the log only grows.
 
 use http::Response;

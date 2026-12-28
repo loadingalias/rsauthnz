@@ -21,7 +21,7 @@ a pause, or a queue can delay it.
 | `Send`, `Land` | The decision of a commit reads its clock and sees its deadline ahead. The commit lands later and refuses when the record is at or after its deadline |
 | `Verify`, `Insert` | A verifier checks the window of a copy of one signature. The insert lands later and refuses when the record is at or after the end of the signature, or when the signature has a record |
 | `Begin`, `Remove` | An expiry pass reads its clock and raises the record to it. Later it removes the record of the signature when its end is before the earliest time of the reading |
-| `Reclaim` | The insert of another signature finds its share or shard full. In its own step, it removes the record of the signature when its end is before the clock record (A512) |
+| `Reclaim` | The insert of another signature finds its share or shard full. In its own step, it removes the record of the signature when its end is before the clock record |
 | `Lose` | Each clock source loses its bound. Then no raise and no decision reads a clock |
 | `Tick` | Real time passes |
 
@@ -68,10 +68,10 @@ the rule of `Reclaim`, and the conformance case `ReplayReclaim` checks it, also 
 
 ## Evidence record
 
-2026-12-03, this Mac (macOS 27.2.1, aarch64), TLC2 Version 2026.12.01.201816 (rev: faafd17), `cargo xtask model
-store-clock`, model files `sha256:f6255e0eabd7b6ce9097b51ae3fa303b3a17eceba7f82e1e6fc41085637287d9` (14 files), with
-the `Reclaim` action of A512. Each profile gave its required result: the four main profiles passed with 0 states left
-on the queue, each `_bad` profile violated its one property, and each `_reach` profile reached its target.
+2026-12-03, a Mac (macOS 27.2.1, aarch64), TLC2 Version 2026.12.01.201816 (rev: faafd17), `cargo xtask model
+store-clock`, model files `sha256:f6255e0eabd7b6ce9097b51ae3fa303b3a17eceba7f82e1e6fc41085637287d9` (14
+files). Each profile gave its required result: the four main profiles passed with 0 states left on the
+queue, each `_bad` profile violated its one property, and each `_reach` profile reached its target.
 
 | Profile | Distinct states |
 | --- | --- |

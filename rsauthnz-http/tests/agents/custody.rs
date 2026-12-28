@@ -1,4 +1,4 @@
-//! A custody that does I/O, as a key service does (A723): a signature that waits holds no commit driver of the site, a
+//! A custody that does I/O, as a key service does: a signature that waits holds no commit driver of the site, a
 //! request that stops during the wait commits nothing, and a custody that cannot serve now answers `503`.
 
 use core::future::poll_fn;
@@ -185,7 +185,7 @@ fn a_custody_that_cannot_serve_now_answers_503_and_the_token_request_commits_not
 }
 
 /// Contract: two sites on one custody have their own site secret and their own issuer key, because each custody ID
-/// comes from the relying-party ID of its site (A724). A second server of one site opens the keys of that site.
+/// comes from the relying-party ID of its site. A second server of one site opens the keys of that site.
 ///
 /// Wrong implementation caught: an `Auth` with one fixed ID gives both sites one issuer key and one secret, and the
 /// custody then holds two items, not four.

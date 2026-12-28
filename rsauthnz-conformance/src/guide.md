@@ -322,10 +322,10 @@ the audit time of the proposal ([`Audit::time`], [`Reading::estimate`]) plus its
 [`Declaration::retention`], or to `Duration::MAX` past it. A store that keeps coarser times rounds the end up to its
 precision, by at most one second. The audit time is a
 [`Reading`] of the clock of the application, so [`store::expire`] compares like times, and the suite can check the
-end (selected on 2026-11-18).
+end.
 
 The retention starts at the decision, not at the commit, so the binding keeps the records for the retention minus the
-time from the decision to the commit (selected on 2026-11-18). Declare a retention that includes this time.
+time from the decision to the commit. Declare a retention that includes this time.
 
 [`Store::outcome`] is a provided method. It reads the outcome record with [`Store::read`], so you implement nothing
 for it. A lookup after the retention gives an unknown outcome.

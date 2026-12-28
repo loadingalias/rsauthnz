@@ -600,7 +600,7 @@ pub(super) fn run(
         Ok("the grant and disconnected window expire at their original ends, with a 14-second residual bound".into()),
     ));
 
-    // The one stop of the owner (A447): the next snapshot signs no member for the agent, so an offline check refuses.
+    // The one stop of the owner: the next snapshot signs no member for the agent, so an offline check refuses.
     tick.store(38, Ordering::Relaxed);
     site.grant(at(70).estimate(), &permits)?;
     let evidence = site.present(site.credential(random)?.as_bytes(), random)?;

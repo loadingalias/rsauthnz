@@ -27,7 +27,7 @@ const ORIGIN: &str = "https://app.example";
 const RP_ID: &str = "app.example";
 const START: u64 = 1_800_000_000;
 
-/// Contract (A735): an erasure leaves no record in the store that holds a name, a display name, the name of a passkey, a
+/// Contract: an erasure leaves no record in the store that holds a name, a display name, the name of a passkey, a
 /// credential ID, or a public key of the account. Its session ends, a sign-in with an erased passkey asks the provider
 /// to forget it, and another person can take the name. A restore from a snapshot before the erasure applies the
 /// erasure again from the journal. Then the operator can delete the journal entries that no kept snapshot needs, which

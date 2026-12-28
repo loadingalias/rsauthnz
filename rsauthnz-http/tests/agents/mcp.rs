@@ -1,4 +1,4 @@
-//! The interop run of the bearer bridge with the MCP TypeScript SDK (A449): the client of `mcp_client.mjs` finds the
+//! The interop run of the bearer bridge with the MCP TypeScript SDK: the client of `mcp_client.mjs` finds the
 //! bridge from the `401` of a minimal MCP resource, names its metadata document, gets a token after the approval of the
 //! owner with a test passkey, and calls the resource. Install the client in a directory outside the repository, then
 //! run the test:

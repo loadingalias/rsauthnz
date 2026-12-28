@@ -490,13 +490,13 @@ fn a_sign_in_on_one_server_advances_a_passkey_that_the_other_server_wrote_last()
     assert_eq!(version().compare(&written), Ok(core::cmp::Ordering::Greater));
 }
 
-/// Contract (A735): the memory binding keeps the promises of an erasure.
+/// Contract: the memory binding keeps the promises of an erasure.
 #[test]
 fn an_erasure_deletes_the_person_from_the_store_also_after_a_restore() {
     ready(erasure::journey(Memory::new(Schedule::None)));
 }
 
-/// Contract (A735): an erasure whose server stops at any commit leaves the account complete or erased. When it is
+/// Contract: an erasure whose server stops at any commit leaves the account complete or erased. When it is
 /// erased, the next request of another server deletes the rest of its records.
 #[test]
 fn another_server_completes_an_erasure_that_stopped_after_any_commit() {
@@ -540,7 +540,7 @@ fn another_server_completes_an_erasure_that_stopped_after_any_commit() {
     assert_ne!(completed, 0, "a stop between the end of the account and the deletion");
 }
 
-/// Contract (A735): a recovery ends each earlier passkey, and the next request of the site deletes its record.
+/// Contract: a recovery ends each earlier passkey, and the next request of the site deletes its record.
 #[test]
 fn a_recovery_deletes_the_passkeys_that_it_ends() {
     let clock = Clock::new();
