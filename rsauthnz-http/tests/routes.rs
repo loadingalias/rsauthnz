@@ -262,6 +262,23 @@ fn the_route_set_serves_the_journey_of_the_quickstart() {
     std::fs::remove_dir_all(&dir).expect("remove the directory");
 }
 
+/// Contract: a debug build serves a sign-up and a sign-in on a thread with a stack of 1 MiB, such as the main thread of a
+/// Windows program. An overflow of the stack stops the whole server.
+#[test]
+fn a_debug_build_serves_a_sign_in_on_a_stack_of_one_mebibyte() {
+    let dir = std::env::temp_dir().join(format!("rsauthnz-http-stack-{}", std::process::id()));
+    std::fs::create_dir(&dir).expect("a directory");
+    let secrets = dir.clone();
+    let served = std::thread::Builder::new().stack_size(1 << 20).spawn(move || {
+        let site = Site::new(&secrets);
+        let (mut browser, passkey) = (Browser::default(), Passkey::new(Algorithm::Ed25519, -8, 1));
+        let handle = site.register(&mut browser, &passkey);
+        site.sign_in(&mut browser, &passkey, handle);
+    });
+    served.expect("a thread").join().expect("a sign-in");
+    std::fs::remove_dir_all(&dir).expect("remove the directory");
+}
+
 /// Contract: on an invitation-only site with no policy, a visitor makes no account, and the invitation of the operator
 /// makes the first one, one time.
 #[test]
