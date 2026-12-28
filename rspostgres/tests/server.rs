@@ -9,13 +9,20 @@
 
 use core::alloc::Layout;
 use core::assert_matches;
-use core::num::NonZeroU32;
+use core::num::{NonZeroU32, NonZeroUsize};
+use core::pin::{Pin, pin};
+use core::sync::atomic::{AtomicBool, Ordering};
+use core::task::{Context, Poll, Waker};
+use std::sync::Arc;
+use std::task::Wake;
 
 use rsasync::driver::TcpOptions;
 use rsasync::runtime::{ReceiveBuffers, Runtime};
 use rscrypto::ChaCha20Rng;
 use rsnetwork::tls;
-use rspostgres::{Bound, ChannelBinding, Entry, Error, Isolation, Limits, Options, Param, Password, SqlState, Tls};
+use rspostgres::{
+    Bound, ChannelBinding, Connect, Entry, Error, Isolation, Limits, Options, Param, Password, Pool, SqlState, Tls,
+};
 
 mod cluster;
 
@@ -374,15 +381,15 @@ fn a_pool_waits_at_its_bound_and_drops_a_closed_connection() {
         limits: Limits::default(),
         random: std::sync::Mutex::new(ChaCha20Rng::from_seed([3; 32])),
     };
-    let pool = rspostgres::Pool::new(connect, core::num::NonZeroUsize::MIN);
+    let pool = Pool::new(connect, NonZeroUsize::MIN);
     run(async {
         let pid = "SELECT pg_backend_pid()::int8";
         let mut first = pool.get().await.expect("a connection");
         let first_pid = single(&mut first, pid)
             .await
             .expect("the process of the first connection");
-        let mut waiting = core::pin::pin!(pool.get());
-        let mut context = core::task::Context::from_waker(core::task::Waker::noop());
+        let mut waiting = pin!(pool.get());
+        let mut context = Context::from_waker(Waker::noop());
         assert!(
             waiting.as_mut().poll(&mut context).is_pending(),
             "a second connection opened past the bound"
@@ -398,4 +405,50 @@ fn a_pool_waits_at_its_bound_and_drops_a_closed_connection() {
         let mut third = pool.get().await.expect("a new connection");
         assert_ne!(single(&mut third, pid).await, Ok(first_pid));
     });
+}
+
+/// Contract: a dropped call leaves nothing in the pool. A server drops the call of a request when its browser goes away.
+/// A call that waits leaves no waker, because a waker holds the memory of its task. A call that opens a connection gives
+/// its place to a waiting call, or the pool gets smaller with each such browser.
+#[test]
+fn a_dropped_call_leaves_nothing_in_the_pool() {
+    /// A database that never answers its first connection, and refuses each later one.
+    struct Slow(AtomicBool);
+
+    impl Connect for Slow {
+        type Transport = <rspostgres::tokio::Connector as Connect>::Transport;
+
+        async fn connect(&self) -> Result<rspostgres::tokio::Client, Error> {
+            if !self.0.swap(true, Ordering::Relaxed) {
+                core::future::pending::<()>().await;
+            }
+            Err(Error::Closed)
+        }
+    }
+
+    /// A task, and whether a call woke it.
+    #[derive(Default)]
+    struct Task(AtomicBool);
+
+    impl Wake for Task {
+        fn wake(self: Arc<Self>) {
+            self.0.store(true, Ordering::Relaxed);
+        }
+    }
+
+    let pool = Pool::new(Slow(AtomicBool::new(false)), NonZeroUsize::MIN);
+    let [gone, next] = [(); 2].map(|()| Arc::new(Task::default()));
+    let poll = |call: Pin<&mut _>, task: &Arc<Task>| {
+        let waker = Waker::from(Arc::clone(task));
+        Future::poll(call, &mut Context::from_waker(&waker))
+    };
+    let [mut opening, mut dropped, mut waiting] = [(); 3].map(|()| Box::pin(pool.get()));
+    assert!(poll(opening.as_mut(), &gone).is_pending());
+    assert!(poll(dropped.as_mut(), &gone).is_pending());
+    assert!(poll(waiting.as_mut(), &next).is_pending());
+    drop(dropped);
+    assert_eq!(Arc::strong_count(&gone), 1, "the pool holds the task of a dropped call");
+    drop(opening);
+    assert!(next.0.load(Ordering::Relaxed), "the place of a dropped call is lost");
+    assert_matches!(poll(waiting.as_mut(), &next), Poll::Ready(Err(Error::Closed)));
 }

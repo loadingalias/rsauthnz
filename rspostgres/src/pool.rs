@@ -2,9 +2,11 @@
 
 use core::fmt;
 use core::future::poll_fn;
+use core::mem::{self, DropGuard};
 use core::num::NonZeroUsize;
 use core::ops::{Deref, DerefMut};
 use core::task::{Poll, Waker};
+use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use rsnetwork::bind::Transport;
@@ -33,7 +35,10 @@ pub struct Pool<C: Connect> {
 struct State<B: Transport<Connection = tls::Stream>> {
     idle: Vec<Client<B>>,
     open: usize,
-    waiting: Vec<Waker>,
+    /// The waker of each waiting call, by the number of the call.
+    waiting: BTreeMap<u64, Waker>,
+    /// The number of the last call that waited.
+    waited: u64,
 }
 
 impl<C: Connect> Pool<C> {
@@ -43,7 +48,8 @@ impl<C: Connect> Pool<C> {
         let state = State {
             idle: Vec::new(),
             open: 0,
-            waiting: Vec::new(),
+            waiting: BTreeMap::new(),
+            waited: 0,
         };
         Arc::new(Self {
             connect,
@@ -52,13 +58,20 @@ impl<C: Connect> Pool<C> {
         })
     }
 
-    /// An idle connection, or a new one under the bound. At the bound, it waits until a connection returns.
+    /// An idle connection, or a new one under the bound. At the bound, it waits until a connection returns. A dropped call
+    /// leaves nothing in the pool.
     ///
     /// # Errors
     ///
     /// Each error of [`Connect::connect`].
     pub async fn get(self: &Arc<Self>) -> Result<Pooled<C>, Error> {
-        let idle = poll_fn(|context| {
+        // The number of this call, when it waits. The end of the call takes its waker out of the pool.
+        let mut number = DropGuard::new(None, |number| {
+            if let Some(number) = number {
+                self.lock().waiting.remove(&number);
+            }
+        });
+        let client = poll_fn(|context| {
             let mut state = self.lock();
             if let Some(client) = state.idle.pop() {
                 return Poll::Ready(Some(client));
@@ -67,20 +80,25 @@ impl<C: Connect> Pool<C> {
                 state.open += 1;
                 return Poll::Ready(None);
             }
-            if !state.waiting.iter().any(|waker| waker.will_wake(context.waker())) {
-                state.waiting.push(context.waker().clone());
-            }
+            let number = *number.get_or_insert_with(|| {
+                state.waited += 1;
+                state.waited
+            });
+            state.waiting.insert(number, context.waker().clone());
             Poll::Pending
         })
         .await;
-        let client = match idle {
-            Some(client) => client,
-            None => self.connect.connect().await.inspect_err(|_| self.give(None))?,
-        };
-        Ok(Pooled {
+        // From here, the drop of `pooled` frees the place: after an error, and when the call drops.
+        let mut pooled = Pooled {
             pool: Arc::clone(self),
-            client: Some(client),
-        })
+            client,
+        };
+        if pooled.client.is_none() {
+            // The future of a new connection has 15 KiB. In an allocation of its own, it adds nothing to the future of
+            // each call that finds an idle connection.
+            pooled.client = Some(Box::pin(self.connect.connect()).await?);
+        }
+        Ok(pooled)
     }
 
     /// Returns `client` to the pool, or frees its place for `None` and a closed client. Each waiting call polls again,
@@ -91,7 +109,7 @@ impl<C: Connect> Pool<C> {
             Some(client) => state.idle.push(client),
             None => state.open -= 1,
         }
-        state.waiting.drain(..).for_each(Waker::wake);
+        mem::take(&mut state.waiting).into_values().for_each(Waker::wake);
     }
 
     fn lock(&self) -> MutexGuard<'_, State<C::Transport>> {
