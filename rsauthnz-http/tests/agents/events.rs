@@ -316,7 +316,8 @@ fn a_receiver_gets_each_event_of_a_journey_and_none_of_a_refused_commit() {
     let (status, enrolled) = site.machine(
         "/agents/child",
         json,
-        site.child_body(&key, agent, &worker, 2).as_bytes(),
+        site.child_body(&key, agent, &worker, grant::Approval::NotRequired, 2)
+            .as_bytes(),
     );
     assert_eq!(status, StatusCode::OK, "{enrolled}");
     let child = member(&enrolled, "agent");

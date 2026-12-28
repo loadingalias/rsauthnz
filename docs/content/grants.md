@@ -24,7 +24,8 @@ A resource and an action are identifiers of your application, each with a namesp
 
 - **A grant never exceeds its owner.** It keeps only the permissions that the owner holds now, and the answer names them.
   Each request of the agent also asks your policy again. So a permission that the owner loses refuses at the next request.
-- **An agent has one grant.** A new grant replaces the earlier one, and the agent then asks for a new credential.
+- **An agent has one grant.** A new grant replaces the earlier one. The agent then asks for a new credential, and again
+  for each [approval](operation-approval.md#when-a-request-refuses) that it did not use.
 - **A new version of your policy ends each grant** until the owner gives it again.
 - **A new key of the agent keeps the grant.**
 
@@ -147,8 +148,8 @@ An enrolled agent can ask for its first grant, for more access, or for more time
 5. The agent reads `{"status":"pending"}`, `"granted"`, or `"denied"` from `POST /grant-requests/status` with
    `{"request":"…"}`. After `granted`, it gets a credential.
 
-A request ends after 24 hours. After a denial, each new request of the agent refuses for 5 minutes. Grant requests and
-[operation approvals](operation-approval.md) share these limits, so an agent cannot fill the page of its owner.
+A request ends after 24 hours, or with its agent. After a denial, each new request of the agent refuses for 5 minutes. Grant
+requests and [operation approvals](operation-approval.md) share these limits, so an agent cannot fill the page of its owner.
 
 ## Let an agent enroll child agents
 

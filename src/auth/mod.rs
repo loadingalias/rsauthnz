@@ -113,12 +113,13 @@ pub use providers::{
 };
 
 use crate::account::{self, Account, FRESH_MAX, Fresh, Name};
+use crate::approval::OWNER_PENDING_MAX;
 use crate::cbor::{self, Value};
 use crate::clear::cleared;
 use crate::crypto::Algorithm;
 use crate::custody::{self, Custody, KeyId};
-use crate::event::Receiver;
-use crate::id::{Authority, AuthorityVersion, Id, Principal};
+use crate::event::{Receiver, Type};
+use crate::id::{Authority, AuthorityVersion, Human, Id, Principal};
 use crate::limits::Limits;
 use crate::passkey::{self, Assertion, Decision, RelyingParty, User, UserHandle};
 use crate::session::{self, Access, Check, Identifier, Issued, Opened, Page, Policy, Revoker, Sessions, Use};
@@ -1764,6 +1765,21 @@ impl<S: Store + Journal + Clone> Slot<'_, S> {
         Ok(true)
     }
 
+    /// Ends the requests of `owner` that serve nothing after a change of its agents or their grants
+    /// ([`Approvals::prune`](crate::approval::Approvals::prune)). It takes nothing of [`Admission::budget`].
+    async fn prune(&mut self, owner: &Id<Human>, now: Reading) -> Result<(), Error<<S as Store>::Error>> {
+        let approvals = self.auth.approvals();
+        // Each commit ends a request, or it conflicts with a decision of the owner that ended one.
+        for _ in 0..OWNER_PENDING_MAX {
+            let (store, _, random) = self.parts();
+            let Some((proposal, plan)) = approvals.prune(store, owner, now, random).await? else {
+                break;
+            };
+            self.submit(proposal, plan, now).await?;
+        }
+        Ok(())
+    }
+
     /// Commits `proposal` with `plan` at `now` through the driver of the slot ([`Driver::commit`]).
     async fn submit(
         &mut self,
@@ -1785,7 +1801,13 @@ impl<S: Store + Journal + Clone> Slot<'_, S> {
     /// The commit also writes the [activity](account::Activity) of its account. A commit over the budget of
     /// [`Admission::budget`] refuses before the store does work for it.
     ///
+    /// After the end of an agent, and after a change or the end of a grant, one more commit ends the requests that serve
+    /// nothing now ([`Approvals::prune`](crate::approval::Approvals::prune)). Its failure changes no receipt: each such
+    /// request then refuses until its own end, or until the next such change of the owner ends it.
+    ///
     /// Cost class: [`Mutate`](crate::limits::Class::Mutate). The commit, and after a lost reply a start and a recovery.
+    /// After such an end or change, also the reads of [`Approvals::prune`](crate::approval::Approvals::prune), and its
+    /// commit when a request serves nothing.
     ///
     /// # Errors
     ///
@@ -1802,13 +1824,33 @@ impl<S: Store + Journal + Clone> Slot<'_, S> {
         let pool = &self.auth.inner.pool;
         pool.charge(now.estimate()).map_err(|_| Error::Overload)?;
         account::note(&mut proposal)?;
+        let owner = narrowed(&proposal);
         match self.submit(proposal, plan, now).await? {
-            Outcome::Accepted(receipt) => Ok(receipt),
+            Outcome::Accepted(receipt) => {
+                if let Some(owner) = owner {
+                    // The commit already took the access, so a failure here changes no answer.
+                    let _pruned = Box::pin(self.prune(&owner, now)).await;
+                }
+                Ok(receipt)
+            }
             Outcome::Refused(transition::Error::Full) => Err(Error::Overload),
             Outcome::Refused(error) => Err(Error::Transition(error)),
             outcome => Err(Error::Outcome(outcome.recovery().unwrap_or(Recovery::Restart))),
         }
     }
+}
+
+/// The owner of the agents that `proposal` ends, or of the agent whose grant it changes or ends.
+fn narrowed(proposal: &Proposal) -> Option<Id<Human>> {
+    let kinds = [
+        Type::AgentRevoked,
+        Type::AgentsStopped,
+        Type::GrantChanged,
+        Type::GrantRevoked,
+    ];
+    let mut events = proposal.events.iter();
+    let event = events.find(|event| kinds.iter().any(|kind| event.is(*kind)))?;
+    event.member("user")?.parse().ok()
 }
 
 /// The cause of a refusal of an [`Auth`]. No error holds a secret.

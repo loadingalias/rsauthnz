@@ -1640,9 +1640,9 @@ impl Agents {
     /// Proposes the revocation of `agent` by the signed-in human of `access`, who must be its owner. The commit ends
     /// the identity, its grant ([`crate::grant`]), and its entry under the owner at the versions that the proposal
     /// read, so the restore journal keeps each end, and each later check of the agent refuses with
-    /// [`Error::NotEnrolled`]. The proposal reads the
-    /// session, so a revocation from a session that ended refuses. To change the owner, revoke the agent, and enroll it
-    /// again: the new enrollment gives a new agent identifier.
+    /// [`Error::NotEnrolled`]. After it, [`Approvals::prune`](crate::approval::Approvals::prune) ends the requests of the
+    /// agent. The proposal reads the session, so a revocation from a session that ended refuses. To change the owner,
+    /// revoke the agent, and enroll it again: the new enrollment gives a new agent identifier.
     ///
     /// Cost class: [`Verify`](crate::limits::Class::Verify). Three keyed lookups, and the commit.
     ///
@@ -1984,10 +1984,11 @@ impl Agents {
 
     /// Proposes the one stop of the signed-in human of `access`: the end of the anchor record of its agents. From the
     /// commit on, each identity of an agent of the owner refuses with [`Error::NotEnrolled`] at its next check, each
-    /// grant of those agents serves nothing, and each pending approval of them refuses. The commit ends one record for
-    /// any number of agents, and the restore journal keeps the end, as it keeps each revocation. The owner enrolls and
-    /// grants again after it: the next enrollment writes a new anchor record. Its audit names the owner as the actor
-    /// and the action `rsauthnz:agent.stop`.
+    /// grant of those agents serves nothing, and each pending approval of them refuses, until
+    /// [`Approvals::prune`](crate::approval::Approvals::prune) ends it. The commit ends one record for any number of
+    /// agents, and the restore journal keeps the end, as it keeps each revocation. The owner enrolls and grants again
+    /// after it: the next enrollment writes a new anchor record. Its audit names the owner as the actor and the action
+    /// `rsauthnz:agent.stop`.
     ///
     /// Cost class: [`Mutate`](crate::limits::Class::Mutate). One keyed read and one commit.
     ///

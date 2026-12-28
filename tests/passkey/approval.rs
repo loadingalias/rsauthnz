@@ -20,6 +20,7 @@ use rscodec::base64::Profile::Url;
 use super::super::authenticator::{BACKUP_ELIGIBLE, BACKUP_STATE, Get, Passkey, USER_PRESENT};
 use super::super::session::BOB;
 use super::super::{HANDLE, ORIGIN, RP_ID};
+use super::child::allowance;
 use super::*;
 
 /// The type `acme:deploy` at `version` that the application declares, whose environment field has the label
@@ -704,6 +705,32 @@ fn a_revoked_grant_or_a_restore_refuses_a_pending_instance() {
         grantor.approval(&approved.id, 36).err(),
         Some(approval::Error::Approval)
     );
+}
+
+/// Contract: an owner cannot approve an operation of a child that can no longer execute it. A change of the grant of the
+/// parent refuses the approval of the pending instance of the child, also between the check of the approval and its
+/// commit, and so does the end of that grant.
+#[test]
+fn a_change_or_the_end_of_the_grant_of_a_parent_refuses_an_approval_for_its_child() {
+    let mut grantor = Grantor::deployer();
+    let parent = grantor.agent.started.agent.clone();
+    let (access, fresh) = grantor.world.session();
+    grantor.delegate(&fresh, &[deploy()], allowance(1, 1), 31);
+    let child = grantor.child(&parent, 2, 5, &[deploy()], None, 1, 32).expect("a child");
+    grantor.act(&child, 5);
+    let scope = grantor.check(API, "repo-x", "repo.deploy", 33).expect("a use");
+    let instance = grantor.committed(&scope, 33);
+    let signed = grantor.alice(one(&instance).challenge());
+    let (approval, plan, _) = grantor.approve(&one(&instance), &signed, 34).expect("an approval");
+
+    grantor.act(&parent, 2);
+    grantor.delegate(&fresh, &[deploy()], allowance(1, 1), 35);
+    assert!(matches!(grantor.world.commit((approval, plan)), Outcome::Conflict));
+    let refused = |grantor: &mut Grantor, seconds| grantor.approve(&one(&instance), &signed, seconds).err();
+    assert_eq!(refused(&mut grantor, 36), Some(approval::Error::Grant(Error::Revision)));
+    let revocation = grantor.revocation(&access, 37).expect("a revocation");
+    assert!(matches!(grantor.world.commit(revocation), Outcome::Accepted(_)));
+    assert_eq!(refused(&mut grantor, 38), Some(approval::Error::Grant(Error::NoGrant)));
 }
 
 /// Contract: an approval checks the policy of its grant at the approval: after a new version of the policy, the pending

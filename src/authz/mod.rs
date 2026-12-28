@@ -150,6 +150,7 @@
 use core::fmt;
 use core::time::Duration;
 
+pub(crate) use self::agent::{Ancestor, ancestors};
 pub use self::agent::{Granted, check_agent};
 pub(crate) use self::step::{Decision, Reads, decide, dependencies, unread};
 pub use self::step::{Records, STEP_KEYS_MAX, STEPS_MAX, Step, Undecided};

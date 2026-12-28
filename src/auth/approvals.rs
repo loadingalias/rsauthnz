@@ -21,7 +21,7 @@ use crate::transition::{self, OperationId, Receipt};
 
 impl<S: Store + Journal + Clone> Auth<S> {
     /// The approvals of the grants of the `Auth`.
-    fn approvals(&self) -> Approvals {
+    pub(super) fn approvals(&self) -> Approvals {
         Approvals::new(self.inner.grants.clone())
     }
 

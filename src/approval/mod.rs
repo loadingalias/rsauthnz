@@ -56,6 +56,12 @@
 //! across each of its agents, have the limit [`OWNER_PENDING_MAX`] too. Thus a flood of requests stops at two limits, and
 //! a denied agent cannot ask again at once.
 //!
+//! An instance and its approval serve only under the grant revision that they bind, and a grant request only while its
+//! agent does. After the end of an agent, and after a change or the end of a grant, one more commit ends each request
+//! that serves nothing now, also of a child agent, and frees its slots ([`Approvals::prune`]). The first commit does not
+//! read the requests, so an agent that asks without a pause cannot delay its own end.
+//! [`Slot::commit`](crate::auth::Slot::commit) does both.
+//!
 //! A pending instance and an approval are not authority anchors: their consumption writes no journal entry, and a
 //! restore ends each pending instance and each approval. A restore ends each cool-down too: a cool-down is flood
 //! control, not authority.
@@ -84,7 +90,7 @@ use crate::authz::{self, Granted, Policy};
 use crate::cbor::{self, Value};
 use crate::crypto::{self, Algorithm, Primitive};
 use crate::event;
-use crate::grant::{self, Grant, Grants};
+use crate::grant::{self, Grant, Grants, budget};
 use crate::id::{Action, Agent, Audience, Authority, AuthorityVersion, Human, Id, Principal, Resource};
 use crate::limits::Limits;
 use crate::passkey::{self, Assertion, RelyingParty};
@@ -157,11 +163,13 @@ const COOL_DOWN_FORM: &str = "rsauthnz.approval.cool-down.1";
 /// The domain of the operation identity of an approval.
 const OPERATION_FORM: &str = "rsauthnz.approval.operation.2";
 
-/// The actions of the audit records of a request, of an approval, and of an approval with the possible-clone signal.
+/// The actions of the audit records of a request, of an approval, of an approval with the possible-clone signal, of a
+/// denial, and of the end of the requests that serve nothing.
 const REQUEST_ACTION: &str = "approval.request";
 const APPROVE_ACTION: &str = "approval.approve";
 const APPROVE_CLONE_ACTION: &str = "approval.approve.possible-clone";
 const DENY_ACTION: &str = "approval.deny";
+const END_ACTION: &str = "approval.end";
 
 /// The identity of an approval instance.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -529,14 +537,48 @@ type Holder<'a> = (&'a Id<Agent>, &'a Id<Human>, u8, u8, Duration);
 /// A new record: its key, its version, and its data.
 type New = (Key, AuthorityVersion, Box<[u8]>);
 
-/// A pending instance or grant request as its denial reads it: its identity, the version of its record, its agent, its
-/// slot records, and its end.
-struct Held {
-    id: InstanceId,
-    version: AuthorityVersion,
-    agent: Id<Agent>,
-    slots: [New; 2],
-    expires: Duration,
+/// A request that holds a slot of its agent and a slot of its owner.
+enum Placed {
+    Asked(Asked),
+    Pending(Instance),
+    /// An approved instance keeps its slots until its consumption.
+    Approved(Instance),
+}
+
+impl Placed {
+    /// The request of `record`. [`Error::Denied`] after its denial, and [`Error::Instance`] after the approval of a grant
+    /// request: neither holds a slot.
+    fn parse(record: &Record, limits: Limits) -> Result<Self, Error> {
+        if let Some(asked) = Asked::parse(&record.data, limits) {
+            return Ok(Self::Asked(asked));
+        }
+        match Approved::parse(&record.data) {
+            Some(approved) => Ok(Self::Approved(approved.instance)),
+            None => pending(record).map(Self::Pending),
+        }
+    }
+
+    const fn id(&self) -> &InstanceId {
+        match self {
+            Self::Asked(asked) => &asked.id,
+            Self::Pending(instance) | Self::Approved(instance) => &instance.id,
+        }
+    }
+
+    const fn holder(&self) -> Holder<'_> {
+        match self {
+            Self::Asked(asked) => asked.holder(),
+            Self::Pending(instance) | Self::Approved(instance) => instance.holder(),
+        }
+    }
+
+    /// The request of an instance, or `None` for a grant request.
+    const fn request(&self) -> Option<&Request> {
+        match self {
+            Self::Asked(_) => None,
+            Self::Pending(instance) | Self::Approved(instance) => Some(&instance.request),
+        }
+    }
 }
 
 /// The digest of the instance `id` with the nonce `nonce` for the canonical request `request` ([`Request::form`]): the
@@ -899,54 +941,172 @@ impl Approvals {
         now: Reading,
     ) -> Result<(Vec<Instance>, Vec<Asked>), Failure<S::Error>> {
         let latest = now.latest()?;
+        let (mut instances, mut requests) = (Vec::new(), Vec::new());
+        for (placed, _) in self.placed(store, owner).await? {
+            match placed {
+                Placed::Asked(asked) if latest < asked.expires => requests.push(asked),
+                Placed::Pending(instance) if latest < instance.request.expires => instances.push(instance),
+                _ => {}
+            }
+        }
+        instances.sort_by_key(|instance| instance.request.expires);
+        requests.sort_by_key(|asked| asked.expires);
+        Ok((instances, requests))
+    }
+
+    /// Each request that holds a slot of `owner`, with the version of its record.
+    async fn placed<S: Store>(
+        &self,
+        store: &mut S,
+        owner: &Id<Human>,
+    ) -> Result<Vec<(Placed, AuthorityVersion)>, Failure<S::Error>> {
         let slots = store.read_keys(self.owner_slots(owner).each_ref()).await;
         let slots = slots.map_err(Failure::Store)?;
         let named = slots.iter().flatten().map(|slot| slotted(&slot.data));
         let keys = named.map(|id| Some(self.key(&id?))).collect::<Option<Vec<Key>>>();
         let keys = keys.ok_or(Error::Record)?;
         let records = store::read_many(store, &keys.iter().collect::<Vec<_>>()).await;
-        let (mut instances, mut requests) = (Vec::new(), Vec::new());
-        for record in records.map_err(Failure::Store)?.iter().flatten() {
-            if let Some(asked) = Asked::parse(&record.data, self.grants.limits) {
-                requests.push(asked);
-                continue;
-            }
-            match pending(record) {
-                Ok(instance) => instances.push(instance),
-                // An approved instance keeps its slots until its consumption.
+        let mut placed = Vec::new();
+        for record in records.map_err(Failure::Store)?.into_iter().flatten() {
+            match Placed::parse(&record, self.grants.limits) {
+                Ok(request) => placed.push((request, record.version)),
+                // Another commit ended the slot after its read.
                 Err(Error::Instance | Error::Denied) => {}
                 Err(error) => return Err(error.into()),
             }
         }
-        instances.retain(|instance| latest < instance.request.expires);
-        instances.sort_by_key(|instance| instance.request.expires);
-        requests.retain(|asked| latest < asked.expires);
-        requests.sort_by_key(|asked| asked.expires);
-        Ok((instances, requests))
+        Ok(placed)
+    }
+
+    /// Proposes the end of the requests of `owner` that serve nothing now, or gives `None` when there is none: each
+    /// request of an agent that ended, and each instance and each approval of a grant that changed or ended, also of a
+    /// grant above a child. The commit ends the record and the slots of each one. It ends at most a third of
+    /// [`Limits::dependencies`] requests, so repeat the call until it gives `None`, also after a conflict. Its audit names
+    /// the owner and the action `rsauthnz:approval.end`.
+    ///
+    /// Call it after the commit of a revocation, a stop, or a change of a grant, never in that commit: a request that
+    /// takes a slot at the same time would make the revocation conflict. [`Slot::commit`](crate::auth::Slot::commit) does
+    /// this. Until the call, each such request refuses its approval and its consumption, and it holds its slots.
+    ///
+    /// Cost class: [`Verify`](crate::limits::Class::Verify). One read of the [`OWNER_PENDING_MAX`] slots of the owner. When
+    /// a request holds one: one read of the requests, one or two reads of the identities and the grants of their agents,
+    /// one read for each instance of a child, and the commit.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Record`] for a record with no valid form, [`Error::Transition`] for the proposal, and [`Failure::Store`]
+    /// if a read fails.
+    pub async fn prune<S: Store>(
+        &self,
+        store: &mut S,
+        owner: &Id<Human>,
+        now: Reading,
+        random: &mut ChaCha20Rng,
+    ) -> Result<Option<(Proposal, Plan)>, Failure<S::Error>> {
+        let Grants {
+            agents,
+            authority,
+            limits,
+            ..
+        } = &self.grants;
+        // A request names a grant that was current at its commit. So the reads of the grants come after the read of the
+        // requests: an earlier read would end a request of a later grant.
+        let placed = self.placed(store, owner).await?;
+        if placed.is_empty() {
+            return Ok(None);
+        }
+        let mut keys = vec![agents.anchor_key(owner)];
+        for (placed, _) in &placed {
+            let (agent, ..) = placed.holder();
+            keys.extend([agents.agent_key(agent), grant::key(authority, owner, agent)]);
+        }
+        let mut records = budget::records(store, &keys).await?.into_iter();
+        let anchor = records.next().flatten();
+        let mut ended = Vec::new();
+        for (placed, version) in placed {
+            let (identity, grant) = (records.next().flatten(), records.next().flatten());
+            let serves = self.serves(store, &placed, anchor.as_ref(), identity.as_ref(), grant.as_ref());
+            if !serves.await? {
+                ended.push((placed, version));
+            }
+        }
+        // The commit reads the record and the two slots of each request.
+        ended.truncate(limits.dependencies / 3);
+        if ended.is_empty() {
+            return Ok(None);
+        }
+        let audit = Audit::of(Principal::Human(owner.clone()), END_ACTION, now);
+        let ids = ended.iter().map(|(placed, _)| Value::Bytes(placed.id().as_bytes()));
+        let mut proposal = Proposal::new(
+            OperationId::random(random),
+            audit,
+            &Value::Array(ids.collect()),
+            *limits,
+        )?;
+        for (placed, version) in &ended {
+            proposal.end(self.key(placed.id()), version.clone())?;
+            for (slot, version, _) in self.slots(placed.id(), placed.holder()) {
+                proposal.end(slot, version)?;
+            }
+        }
+        Ok(Some((proposal, Plan::default())))
+    }
+
+    /// Whether an approval of `placed` can still take effect: the identity `identity` of its agent is of the anchor
+    /// `anchor`, and for an instance, `grant` and the grant of each ancestor have the revision that the instance binds.
+    async fn serves<S: Store>(
+        &self,
+        store: &mut S,
+        placed: &Placed,
+        anchor: Option<&Record>,
+        identity: Option<&Record>,
+        grant: Option<&Record>,
+    ) -> Result<bool, Failure<S::Error>> {
+        let limits = self.grants.limits;
+        let Some(identity) = identity else { return Ok(false) };
+        let identity = Identity::parse(placed.holder().0, identity, limits).ok_or(Error::Record)?;
+        if !identity.anchored(anchor) {
+            return Ok(false);
+        }
+        let Some(request) = placed.request() else {
+            return Ok(true);
+        };
+        let Some(grant) = grant else { return Ok(false) };
+        let grant = Grant::parse(grant, limits).ok_or(Error::Record)?;
+        if grant.revision != request.revision {
+            return Ok(false);
+        }
+        match authz::ancestors(&self.grants, store, &grant, &request.action, &request.resource).await {
+            Ok(_) => Ok(true),
+            Err(grant::Failure::Refused(grant::Error::NoGrant | grant::Error::Revision)) => Ok(false),
+            Err(failure) => Err(failure.into()),
+        }
     }
 
     /// Proposes the approval of the set `set` of pending instances of one agent by its owner, with the passkey assertion
     /// `assertion` of the relying party `rp`, at `now`. In order: each instance that is still pending has the digest
     /// that the set names. The assertion is over the challenge of the set, of the origin of `rp`, by a passkey of the
-    /// owner with user verification, and its algorithm is not retired. The agent and its grant are current. For each
-    /// pending instance: the grant has the revision of its request, its deadline did not pass, it names the audience
-    /// and the permission with the approval mark, and `policy` is at the version of the grant and permits the owner the
-    /// action on the resource now.
+    /// owner with user verification, and its algorithm is not retired. The agent, its grant, and each grant above a child
+    /// are current. For each pending instance: the grant has the revision of its request, its deadline did not pass, it
+    /// names the audience and the permission with the approval mark, and `policy` is at the version of the grant and
+    /// permits the owner the action on the resource now.
     ///
     /// One commit consumes each pending instance that passes its checks and records the one-use approval of its digest,
     /// at the key of the instance, until the end of the instance. An instance that ended, or that fails its own checks,
     /// gets no approval, and the others still do. Its proposal reads each approved instance, the identity of the agent,
-    /// the grant, the policy version, the account revision of the owner, the credential record, and the retired set, so
-    /// a change of each before the commit refuses it. It writes the credential record when its counter advances. Its
-    /// operation identity is a digest of the challenge, so two approvals of one set commit at most once, and a server
-    /// looks up a lost reply by it. Two sets that hold one instance read it at one version, so it gets one approval.
+    /// the grant and each grant above a child, the policy version, the account revision of the owner, the credential
+    /// record, and the retired set, so a change of each before the commit refuses it. It writes the credential record when
+    /// its counter advances. Its operation identity is a digest of the challenge, so two approvals of one set commit at
+    /// most once, and a server looks up a lost reply by it. Two sets that hold one instance read it at one version, so it
+    /// gets one approval.
     /// Its audit names the owner and the request `[challenge, [[id, nonce, digest], …]]` of the approved instances, with
     /// the action `rsauthnz:approval.approve`, or `rsauthnz:approval.approve.possible-clone` when the signature counter
     /// of the passkey did not advance. The receipts ([`Approved`]) are valid only after the accepted commit.
     ///
     /// Cost class: [`Verify`](crate::limits::Class::Verify). One signature check of the passkey, the read of each
     /// instance, the reads of the account revision, of the credential and the retired set, of the identity and the
-    /// grant, one policy decision for each action on a resource of the set, and the commit.
+    /// grant, and of the grants above a child, one policy decision for each action on a resource of the set, and the
+    /// commit.
     ///
     /// # Errors
     ///
@@ -966,7 +1126,8 @@ impl Approvals {
     /// - [`Error::Passkey`] for each refusal of the assertion: [`passkey::Error::Challenge`] for an assertion over
     ///   another challenge, also of another set with identical operations, and [`passkey::Error::UserVerification`] with
     ///   no user verification. [`Error::Owner`] for a passkey of another account.
-    /// - [`Error::Grant`] with [`grant::Error::NotEnrolled`] or [`grant::Error::NoGrant`] after a revocation.
+    /// - [`Error::Grant`] with [`grant::Error::NotEnrolled`] or [`grant::Error::NoGrant`] after a revocation. For a child,
+    ///   [`grant::Error::NoGrant`] or [`grant::Error::Revision`] after the end or a change of a grant above it.
     /// - [`Error::Record`] for a record with no valid form, [`Error::Time`] for a reading with no bound,
     ///   [`Error::Transition`] for the proposal, and [`Failure::Store`] if a read fails.
     #[expect(
@@ -1030,6 +1191,8 @@ impl Approvals {
         let grant = Grant::parse(&record, limits)
             .filter(|grant| grant.agent == agent && grant.owner == owner)
             .ok_or(Error::Record)?;
+        let (action, resource) = (&head.request.action, &head.request.resource);
+        let ancestors = authz::ancestors(&self.grants, store, &grant, action, resource).await?;
         // One decision for each action on a resource of the set.
         let mut decisions = vec![(head.request.action.clone(), head.request.resource.clone(), decision)];
         let mut approved = Vec::with_capacity(open.len());
@@ -1094,6 +1257,7 @@ impl Approvals {
             Dependency::Policy(grant.policy.clone()),
         ]
         .into_iter()
+        .chain(ancestors.iter().map(authz::Ancestor::dependency))
         .chain(decided)
         .try_for_each(|read| proposal.read(read))?;
         asserted.propose(rp, &mut proposal, driver)?;
@@ -1150,17 +1314,18 @@ impl Approvals {
                 Err(failure) => return Err(failure),
             }
         }
-        let Some(Held {
-            agent, id: first_id, ..
-        }) = held.first()
-        else {
+        let Some((head, _)) = held.first() else {
             return Err(first.unwrap_or(Failure::Refused(Error::Instance)));
         };
-        held.iter().all(|pending| pending.agent == *agent).ok_or(Error::Set)?;
+        let (agent, first_id) = (head.holder().0, head.id());
+        held.iter()
+            .all(|(placed, _)| placed.holder().0 == agent)
+            .ok_or(Error::Set)?;
         let cool_key = self.cool_down_key(agent);
         let cooling = store.read(&cool_key).await.map_err(Failure::Store)?;
         let audit = Audit::of(Principal::Human(owner.clone()), DENY_ACTION, now);
-        let value = Value::Array(held.iter().map(|pending| Value::Bytes(pending.id.as_bytes())).collect());
+        let denied = held.iter().map(|(placed, _)| Value::Bytes(placed.id().as_bytes()));
+        let value = Value::Array(denied.collect());
         let mut proposal = Proposal::new(self.denial(ids), audit, &value, self.grants.limits)?;
         proposal.decided = Some(agent.clone());
         // A denial in a live cool-down writes a later version of its record: the count of the read version, plus one.
@@ -1175,54 +1340,40 @@ impl Approvals {
         ]);
         proposal.write(cool_key, previous, self.version(count, &cool), Some(until), cool)?;
         let mut ends = Duration::MAX;
-        for pending in held {
-            let denied = cbor::form([Value::Text(DENIED_FORM), Value::Bytes(pending.id.as_bytes())]);
-            proposal.write(
-                self.key(&pending.id),
-                Some(&pending.version),
-                self.version(3, &denied),
-                Some(pending.expires),
-                denied,
-            )?;
-            for (slot, version, _) in pending.slots {
+        for (placed, version) in &held {
+            let (id, holder) = (placed.id(), placed.holder());
+            let (.., expires) = holder;
+            let denied = cbor::form([Value::Text(DENIED_FORM), Value::Bytes(id.as_bytes())]);
+            let next = self.version(3, &denied);
+            proposal.write(self.key(id), Some(version), next, Some(expires), denied)?;
+            for (slot, version, _) in self.slots(id, holder) {
                 proposal.end(slot, version)?;
             }
-            ends = ends.min(pending.expires);
+            ends = ends.min(expires);
         }
         proposal.until(ends);
         Ok((proposal, Plan::default()))
     }
 
-    /// The pending instance or grant request `id` of `owner` at `latest`, as its denial reads it.
+    /// The pending instance or grant request `id` of `owner` at `latest`, with the version of its record.
     async fn held<S: Store>(
         &self,
         store: &mut S,
         owner: &Id<Human>,
         id: &InstanceId,
         latest: Duration,
-    ) -> Result<Held, Failure<S::Error>> {
+    ) -> Result<(Placed, AuthorityVersion), Failure<S::Error>> {
         let record = store.read(&self.key(id)).await.map_err(Failure::Store)?;
         let record = record.ok_or(Error::Instance)?;
-        let instance;
-        let asked = Asked::parse(&record.data, self.grants.limits);
-        let holder = match &asked {
-            Some(asked) => (asked.id == *id).then(|| asked.holder()).ok_or(Error::Record)?,
-            None => {
-                instance = pending(&record)?;
-                (instance.id == *id && instance.request.authority == self.grants.authority).ok_or(Error::Record)?;
-                instance.holder()
-            }
-        };
-        let (agent, pending_owner, .., expires) = holder;
+        let placed = Placed::parse(&record, self.grants.limits)?;
+        (!matches!(placed, Placed::Approved(_))).ok_or(Error::Instance)?;
+        let request = placed.request();
+        let own = request.is_none_or(|request| request.authority == self.grants.authority);
+        (placed.id() == id && own).ok_or(Error::Record)?;
+        let (_, pending_owner, .., expires) = placed.holder();
         (pending_owner == owner).ok_or(Error::Owner)?;
         (latest < expires).ok_or(Error::Expired)?;
-        Ok(Held {
-            id: *id,
-            version: record.version,
-            agent: agent.clone(),
-            slots: self.slots(id, holder),
-            expires,
-        })
+        Ok((placed, record.version))
     }
 
     /// The approval of the instance `id` at `now`, for its consumption with the operation. The check reads the retired

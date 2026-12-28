@@ -3,20 +3,27 @@
 #[path = "passkey/authenticator.rs"]
 #[expect(dead_code, reason = "the short path uses a part of the test authenticator")]
 mod authenticator;
+#[path = "support/clock.rs"]
+mod clock;
+#[path = "support/credential.rs"]
+#[expect(dead_code, reason = "the short path uses the keys of the credential helpers")]
+mod credential;
 #[path = "support/erasure.rs"]
 mod erasure;
+#[path = "support/held.rs"]
+mod held;
 #[path = "support/person.rs"]
 mod person;
+#[path = "support/revocation.rs"]
+mod revocation;
 #[path = "support/vault.rs"]
 mod vault;
 
-use core::future::poll_fn;
 use core::num::NonZeroUsize;
 use core::pin::{Pin, pin};
-use core::sync::atomic::{AtomicU64, Ordering};
 use core::task::{Context, Poll, Waker};
 use core::time::Duration;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use rsauthnz::account::Name;
 use rsauthnz::auth::{Admission, Auth, Error};
@@ -25,23 +32,19 @@ use rsauthnz::custody::Custody;
 use rsauthnz::passkey::{Assertion, Response};
 use rsauthnz::recovery::Code;
 use rsauthnz::session::{IDENTIFIER_CHARS, Identifier, Opened};
-use rsauthnz::store::journal::Append;
-use rsauthnz::store::{
-    Commit, Declaration, Entry, Expiry, Insert, Inserted, Instance, Journal, JournalWrite, Kind, Raise, Record,
-    Sequence, Store,
-};
+use rsauthnz::store::{Journal, Store};
 use rsauthnz::time::{Reading, ReadingSource};
-use rsauthnz::transition::{Key, OperationId, Proposal};
-use rsauthnz_conformance::memory::{self, Memory, Schedule};
+use rsauthnz_conformance::memory::{Memory, Schedule};
 use rsauthnz_conformance::suite::Fault;
 use rscrypto::ChaCha20Rng;
 
 use authenticator::{Get, Passkey, Registration};
+use clock::{Clock, START};
+use held::Held;
 use vault::Vault;
 
 const ORIGIN: &str = "https://app.example";
 const RP_ID: &str = "app.example";
-const START: u64 = 1_800_000_000;
 
 /// The output of a future that is ready at its first poll.
 fn ready<T>(future: impl Future<Output = T>) -> T {
@@ -56,176 +59,6 @@ fn poll<T>(future: &mut Pin<Box<dyn Future<Output = T> + '_>>) -> Option<T> {
     match future.as_mut().poll(&mut Context::from_waker(Waker::noop())) {
         Poll::Ready(output) => Some(output),
         Poll::Pending => None,
-    }
-}
-
-/// The memory binding, whose commits wait at a gate. Each other call answers at once.
-#[derive(Clone)]
-struct Held {
-    memory: Memory,
-    gate: Arc<Mutex<Gate>>,
-}
-
-#[derive(Default)]
-struct Gate {
-    /// The commits that pass before each later one waits, or `None` while the gate is open.
-    passes: Option<usize>,
-    /// The commits that reached the gate since [`Held::pass`].
-    arrived: usize,
-    /// The operation of each commit that reached the gate.
-    sent: Vec<OperationId>,
-    waiting: Vec<Waker>,
-}
-
-impl Held {
-    fn new(memory: Memory) -> Self {
-        Self {
-            memory,
-            gate: Arc::default(),
-        }
-    }
-
-    /// Closes the gate after the next `commits` commits, and counts the commits from zero.
-    fn pass(&self, commits: usize) {
-        let mut gate = self.gate.lock().expect("the gate");
-        gate.passes = Some(commits);
-        gate.arrived = 0;
-    }
-
-    fn open(&self) {
-        let waiting = {
-            let mut gate = self.gate.lock().expect("the gate");
-            gate.passes = None;
-            core::mem::take(&mut gate.waiting)
-        };
-        waiting.into_iter().for_each(Waker::wake);
-    }
-
-    fn arrived(&self) -> usize {
-        self.gate.lock().expect("the gate").arrived
-    }
-
-    fn sent(&self) -> Vec<OperationId> {
-        self.gate.lock().expect("the gate").sent.clone()
-    }
-}
-
-impl Store for Held {
-    type Error = memory::Error;
-
-    fn declaration(&self) -> Declaration {
-        self.memory.declaration()
-    }
-
-    async fn start(&mut self, after: Instance) -> Result<Instance, memory::Error> {
-        self.memory.start(after).await
-    }
-
-    async fn instance(&mut self) -> Result<Instance, memory::Error> {
-        self.memory.instance().await
-    }
-
-    async fn read(&mut self, key: &Key) -> Result<Option<Record>, memory::Error> {
-        Store::read(&mut self.memory, key).await
-    }
-
-    async fn read_keys<const N: usize>(&mut self, keys: [&Key; N]) -> Result<[Option<Record>; N], memory::Error> {
-        self.memory.read_keys(keys).await
-    }
-
-    async fn commit(&mut self, proposal: &Proposal, instance: Instance) -> Result<Commit, memory::Error> {
-        let mut number = None;
-        poll_fn(|context| {
-            let mut gate = self.gate.lock().expect("the gate");
-            let number = *number.get_or_insert_with(|| {
-                gate.arrived += 1;
-                gate.sent.push(proposal.operation().id.clone());
-                gate.arrived
-            });
-            if gate.passes.is_some_and(|passes| number > passes) {
-                gate.waiting.push(context.waker().clone());
-                Poll::Pending
-            } else {
-                Poll::Ready(())
-            }
-        })
-        .await;
-        self.memory.commit(proposal, instance).await
-    }
-
-    async fn insert_replay(&mut self, insert: &Insert) -> Result<Inserted, memory::Error> {
-        self.memory.insert_replay(insert).await
-    }
-
-    async fn candidates(
-        &mut self,
-        kind: Kind,
-        before: Duration,
-        limit: NonZeroUsize,
-    ) -> Result<Vec<Key>, memory::Error> {
-        self.memory.candidates(kind, before, limit).await
-    }
-
-    async fn remove(&mut self, keys: &[Key], before: Duration, instance: Instance) -> Result<Expiry, memory::Error> {
-        self.memory.remove(keys, before, instance).await
-    }
-
-    async fn settle(&mut self, after: Option<&Key>) -> Result<Option<Key>, memory::Error> {
-        self.memory.settle(after).await
-    }
-
-    async fn raise_clock(&mut self, latest: Duration) -> Result<Raise, memory::Error> {
-        self.memory.raise_clock(latest).await
-    }
-
-    async fn range(
-        &mut self,
-        prefix: &Key,
-        after: Option<&Key>,
-        limit: NonZeroUsize,
-    ) -> Result<Vec<(Key, Record)>, memory::Error> {
-        self.memory.range(prefix, after, limit).await
-    }
-}
-
-impl Journal for Held {
-    type Error = memory::Error;
-
-    async fn append(&mut self, append: &Append, instance: Instance) -> Result<JournalWrite, memory::Error> {
-        self.memory.append(append, instance).await
-    }
-
-    async fn sync(&mut self, instance: Instance) -> Result<JournalWrite, memory::Error> {
-        self.memory.sync(instance).await
-    }
-
-    async fn read(&mut self, after: Sequence, limit: NonZeroUsize) -> Result<Vec<Entry>, memory::Error> {
-        Journal::read(&mut self.memory, after, limit).await
-    }
-}
-
-/// The clock of a test: whole seconds that the test moves, with a bound of one second.
-#[derive(Clone)]
-struct Clock(Arc<AtomicU64>);
-
-impl Clock {
-    fn new() -> Self {
-        Self(Arc::new(AtomicU64::new(START)))
-    }
-
-    fn advance(&self, seconds: u64) {
-        self.0.fetch_add(seconds, Ordering::SeqCst);
-    }
-
-    fn reading(&self) -> impl Fn() -> Reading + Send + Sync + 'static {
-        let seconds = Arc::clone(&self.0);
-        move || {
-            Reading::new(
-                Duration::from_secs(seconds.load(Ordering::SeqCst)),
-                Some(Duration::from_secs(1)),
-                ReadingSource::Caller,
-            )
-        }
     }
 }
 
@@ -356,10 +189,10 @@ fn each_request_with_a_new_cookie_serves_at_one_time_and_after_a_failed_commit()
     }
 
     let third = renewed(second.identifier());
-    store.memory.inject_application(Fault::CrashBeforeCommit);
+    store.inner.inject_application(Fault::CrashBeforeCommit);
     ready(auth.session(third.identifier())).unwrap();
     clock.advance(60);
-    store.memory.inject_application(Fault::CrashBeforeCommit);
+    store.inner.inject_application(Fault::CrashBeforeCommit);
     for ended in [&second, &third] {
         assert_eq!(ready(auth.session(ended.identifier())).err(), Some(Error::SignedOut));
     }
@@ -546,6 +379,12 @@ fn an_erasure_deletes_the_person_from_the_store_also_after_a_restore() {
     ready(erasure::journey(Memory::new(Schedule::None)));
 }
 
+/// Contract: the memory binding keeps the promise of the revocation of an agent that asks.
+#[test]
+fn an_agent_that_asks_cannot_delay_its_own_end() {
+    ready(revocation::journey(Memory::new(Schedule::None)));
+}
+
 /// Contract: an erasure whose server stops at any commit leaves the account complete or erased. When it is
 /// erased, the next request of another server deletes the rest of its records.
 #[test]
@@ -555,7 +394,7 @@ fn another_server_completes_an_erasure_that_stopped_after_any_commit() {
         let (clock, vault) = (Clock::new(), Vault::default());
         let store = Held::new(memory(&clock));
         let auth = build(store.clone(), &vault, &clock, 1, rsauthnz::auth::ADMISSION, 1).expect("a server");
-        let other = build(store.memory.clone(), &vault, &clock, 1, rsauthnz::auth::ADMISSION, 2).expect("a server");
+        let other = build(store.inner.clone(), &vault, &clock, 1, rsauthnz::auth::ADMISSION, 2).expect("a server");
         clock.advance(10);
         let passkey = Passkey::new(Algorithm::Ed25519, -8, 0xa1);
         ready(erasure::sign_up(&auth, &Name::new("alice").expect("a name"), &passkey));
@@ -571,7 +410,7 @@ fn another_server_completes_an_erasure_that_stopped_after_any_commit() {
         let answered = poll(&mut erase).is_some();
         drop(erase);
         clock.advance(60);
-        let left = ready(person::held(&store.memory, &person));
+        let left = ready(person::held(&store.inner, &person));
         if ready(other.session(opened.session.identifier())).is_ok() {
             assert_eq!(
                 left.len(),
@@ -580,7 +419,7 @@ fn another_server_completes_an_erasure_that_stopped_after_any_commit() {
             );
         } else {
             assert!(ready(sign_up(&other, "bob")));
-            assert_eq!(ready(person::held(&store.memory, &person)), [""; 0]);
+            assert_eq!(ready(person::held(&store.inner, &person)), [""; 0]);
             completed += usize::from(!left.is_empty());
         }
         if answered {

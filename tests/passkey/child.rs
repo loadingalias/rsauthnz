@@ -16,7 +16,7 @@ use super::budgets::pay;
 use super::*;
 
 /// An allowance of `children` live children and `depth` levels, with no approval mark of its own.
-const fn allowance(children: u8, depth: u8) -> Allowance {
+pub(super) const fn allowance(children: u8, depth: u8) -> Allowance {
     Allowance {
         children,
         depth,
@@ -40,7 +40,7 @@ fn agent_refused(failure: agent::Failure<rsauthnz_conformance::memory::Error>) -
 impl Grantor {
     /// Commits the grant of `permissions` with `allowance` to the current agent by the human of `fresh` at `seconds`,
     /// until an hour after [`START`].
-    fn delegate(&mut self, fresh: &Fresh, permissions: &[Permission], allowance: Allowance, seconds: u64) {
+    pub(super) fn delegate(&mut self, fresh: &Fresh, permissions: &[Permission], allowance: Allowance, seconds: u64) {
         let draft = Draft {
             audiences: &[audience(API)],
             permissions,
@@ -57,7 +57,7 @@ impl Grantor {
         clippy::too_many_arguments,
         reason = "the parent, both keys, the grant, the allowance, the nonce, and the time are each one input of one enrollment"
     )]
-    fn child(
+    pub(super) fn child(
         &mut self,
         parent: &Id<id::Agent>,
         seed: u8,
@@ -110,7 +110,7 @@ impl Grantor {
     }
 
     /// Acts as `agent`, with the key of `holder`.
-    fn act(&mut self, agent: &Id<id::Agent>, holder: u8) {
+    pub(super) fn act(&mut self, agent: &Id<id::Agent>, holder: u8) {
         self.agent.started.agent = agent.clone();
         self.holder = holder;
     }

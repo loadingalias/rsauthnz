@@ -152,7 +152,7 @@ pub async fn check_agent<S: Store>(
 
 /// The grant of each ancestor of the child grant `grant`, from one store state, each at the revision that `grant`
 /// binds, with its budget of `action` on `resource`. A grant of the owner has no ancestor, and the call reads nothing.
-async fn ancestors<S: Store>(
+pub(crate) async fn ancestors<S: Store>(
     grants: &Grants,
     store: &mut S,
     grant: &Grant,
@@ -234,11 +234,18 @@ impl Grant {
 /// The grant of an ancestor of a child, as the check read it: the key and the version of its record, its deadline, and
 /// its budget of the permission of the scope.
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct Ancestor {
+pub(crate) struct Ancestor {
     grant: (Key, AuthorityVersion),
     revision: Stamp,
     ends: Duration,
     budget: Option<Budget>,
+}
+
+impl Ancestor {
+    /// The read of the grant.
+    pub(crate) fn dependency(&self) -> Dependency {
+        Dependency::Version(self.grant.0.clone(), self.grant.1.clone())
+    }
 }
 
 /// The scope of one request of an agent, which [`check_agent`] gave: the agent, its human owner, the grant revision,
@@ -556,10 +563,7 @@ impl Granted {
             self.retired.1.clone(),
             Dependency::Policy(self.policy.clone()),
         ];
-        let chain = self
-            .chain
-            .iter()
-            .map(|ancestor| Dependency::Version(ancestor.grant.0.clone(), ancestor.grant.1.clone()));
+        let chain = self.chain.iter().map(Ancestor::dependency);
         for read in reads.into_iter().chain(chain).chain(step::dependencies(&self.reads)) {
             proposal.read(read)?;
         }

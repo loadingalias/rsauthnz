@@ -131,7 +131,15 @@ as `routes.ask_owner`. Each value is a string, also a number:
 | `409` | The instance ended, or another operation used it | Ask again |
 | `409` | Too many requests wait: 8 of one agent, or 16 for one owner | Ask again after one of them ends |
 
-A restore ends each request and each approval. The agent asks again.
+An instance ends 5 minutes after the request. These events end it earlier, also after its approval:
+
+| Event | What ends |
+| --- | --- |
+| The [grant](grants.md#give-a-grant) of the agent changes or ends | Each instance of the agent and of its child agents |
+| The agent ends | The same, and each [grant request](grants.md#let-an-agent-ask-for-a-grant) of the agent |
+| A restore of the store | Each instance and each grant request |
+
+The owner then no longer finds these requests in the list, and other agents can ask in their places.
 
 ## What an approval proves
 

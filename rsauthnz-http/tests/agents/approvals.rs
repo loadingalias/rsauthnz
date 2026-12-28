@@ -314,6 +314,79 @@ fn an_owner_finds_each_decision_that_waits_and_only_those() {
     assert_eq!(list(&mut alice), nothing);
 }
 
+/// Contract: a request that serves nothing keeps no place of its owner. An agent and its child hold each of the 16
+/// places, also with an approved operation, so another agent of the owner cannot ask. The end of the child, the end or a
+/// change of the grant, the end of the agent, and the one stop each end the requests that they cover: the list of the
+/// owner has none of them, and other agents ask at once in each freed place. A grant request serves while its agent does.
+#[test]
+fn the_end_of_an_agent_or_a_change_of_its_grant_frees_the_places_of_its_requests() {
+    const JSON: &str = "application/json";
+    // The requests that the agent with `key` and `credential` places until one refuses.
+    let ask = |site: &Site, key: &AgentKey, credential: &[u8]| -> Vec<String> {
+        let asked = (1..).map(|nonce| site.ask(key, credential, publish("1", 0), nonce));
+        let placed = asked.map_while(|(status, asked)| (status == StatusCode::ACCEPTED).then_some(asked));
+        placed.collect()
+    };
+    let others = |site: &Site, owner: &mut Browser, seeds: [u8; 2]| {
+        let asked = seeds.map(|seed| {
+            let key = AgentKey::new(seed);
+            let (_, credential) = site.granted(owner, &key, PERMISSIONS);
+            ask(site, &key, &credential).len()
+        });
+        asked.iter().sum::<usize>()
+    };
+    for (name, path, waits, freed) in [
+        ("end-child", "/agents/child/end", [6, 1], 8),
+        ("end-grant", "/grants/revoke", [0, 1], 15),
+        ("change-grant", "/grants", [0, 1], 15),
+        ("end-agent", "/agents/revoke", [0, 0], 16),
+        ("end-agents", "/agents/stop", [0, 0], 16),
+    ] {
+        let site = publishing(name);
+        let passkey = Passkey::new(Algorithm::Ed25519, -8, 1);
+        let (mut alice, handle) = site.signed_in("alice", &passkey);
+        let (key, worker) = (AgentKey::new(9), AgentKey::new(10));
+        let (agent, _) = site.granted(&mut alice, &key, PERMISSIONS);
+        let grant = format!(
+            r#"{{"agent":"{agent}","deadline":{},"permissions":[{PERMISSIONS}],"allowance":{{"children":1,"depth":1,"approval":false}}}}"#,
+            START + 3_600
+        );
+        site.post(&mut alice, "/grants", grant.as_bytes());
+        let child = site.child_body(&key, &agent, &worker, grant::Approval::Required, 6);
+        let (_, child) = site.machine("/agents/child", JSON, child.as_bytes());
+        let child = member(&child, "agent");
+        let [parent, worked] = [(&key, agent.as_str()), (&worker, child)]
+            .map(|(key, agent)| decoded(member(&site.credential(key, agent, 7).1, "credential")));
+        // The memory binding refuses each signature from before its start plus the skew of an agent and twice the bound.
+        site.advance(60);
+        let (status, _) = site.machine("/grant-requests", JSON, site.ask_body(&key, &agent, 8).as_bytes());
+        assert_eq!(status, StatusCode::OK);
+        let asked = ask(&site, &key, &parent);
+        assert_eq!((asked.len(), ask(&site, &worker, &worked).len()), (7, 8));
+        assert_eq!(others(&site, &mut alice, [20, 21]), 0, "each place has a request");
+        let review = format!(r#"{{"query":"?instance={}"}}"#, member(&asked[0], "instance"));
+        let (approve, challenge) = approval(&site.post(&mut alice, "/approvals/review", review.as_bytes()));
+        let assertion = Get::new(&passkey, RP_ID, ORIGIN, challenge, handle).json();
+        site.post(&mut alice, &approve, &assertion);
+
+        if path == "/agents/child/end" {
+            let (status, _) = site.machine(path, JSON, site.end_body(&key, &agent, child, 9).as_bytes());
+            assert_eq!(status, StatusCode::OK);
+        } else {
+            let body = match path {
+                "/grants" => grant,
+                "/agents/stop" => "{}".to_owned(),
+                _ => format!(r#"{{"agent":"{agent}"}}"#),
+            };
+            site.revoke(&mut alice, path, body.as_bytes());
+        }
+        let (_, list) = site.send(&mut alice, "GET", "/approvals", b"");
+        let listed = [r#""title":"#, r#""reason":"#].map(|member| list.matches(member).count());
+        assert_eq!(listed, waits, "{name}: {list}");
+        assert_eq!(others(&site, &mut alice, [22, 23]), freed, "{name}");
+    }
+}
+
 /// Contract: an approval page with no `/` at the start of its path would be on another host, and a query or a fragment in
 /// the path would hide the identity of the request. The site refuses each such path at its build.
 #[test]

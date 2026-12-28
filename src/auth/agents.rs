@@ -293,10 +293,10 @@ impl<S: Store + Journal + Clone> Auth<S> {
     }
 
     /// The end of the child of `end` by its parent ([`Agents::end_child`](crate::agent::Agents::end_child)), after its
-    /// commit. Each child of the child ends with it.
+    /// commit. Each child of the child ends with it, and so do the requests of these children for their owner.
     ///
     /// Cost class: [`Mutate`](crate::limits::Class::Mutate). The reads of
-    /// [`Agents::end_child`](crate::agent::Agents::end_child), and one commit.
+    /// [`Agents::end_child`](crate::agent::Agents::end_child), and [`Slot::commit`](super::Slot::commit).
     ///
     /// # Errors
     ///
@@ -413,10 +413,11 @@ impl<S: Store + Journal + Clone> Auth<S> {
     }
 
     /// The end of the agent `agent` by its owner, the account of `access`. Its key refuses at once, and each of its
-    /// grants with it. It gives the acknowledgement of the end ([`Auth::pending`]).
+    /// grants with it. Then each request of the agent and of its children for the owner ends. It gives the
+    /// acknowledgement of the end ([`Auth::pending`]).
     ///
-    /// Cost class: [`Mutate`](crate::limits::Class::Mutate). The read of the identity, one commit, and the reads of
-    /// [`Auth::pending`].
+    /// Cost class: [`Mutate`](crate::limits::Class::Mutate). The read of the identity,
+    /// [`Slot::commit`](super::Slot::commit), and the reads of [`Auth::pending`].
     ///
     /// # Errors
     ///
@@ -441,8 +442,8 @@ impl<S: Store + Journal + Clone> Auth<S> {
     /// commit ([`Agents::stop`](crate::agent::Agents::stop)). The owner enrolls and grants again after it. It gives the
     /// acknowledgement of the stop ([`Auth::pending`] with `None`).
     ///
-    /// Cost class: [`Mutate`](crate::limits::Class::Mutate). One keyed read and one commit, for any number of agents,
-    /// and the reads of [`Auth::pending`].
+    /// Cost class: [`Mutate`](crate::limits::Class::Mutate). One keyed read and [`Slot::commit`](super::Slot::commit), for
+    /// any number of agents, and the reads of [`Auth::pending`].
     ///
     /// # Errors
     ///
@@ -460,10 +461,11 @@ impl<S: Store + Journal + Clone> Auth<S> {
 
     /// The grant of `draft` to the agent `agent` by its owner, the account of `access`, with a fresh user verification,
     /// or a change of its grant. The grant keeps only the permissions that the authorization policy permits the owner
-    /// now. It gives the grant after its commit.
+    /// now. It gives the grant after its commit. A change ends each approval request of the earlier grant, and of each
+    /// child of the agent.
     ///
     /// Cost class: [`Mutate`](crate::limits::Class::Mutate). The reads of [`Grants::issue`](grant::Grants::issue), one
-    /// policy decision for each permission, and one commit.
+    /// policy decision for each permission, and [`Slot::commit`](super::Slot::commit).
     ///
     /// # Errors
     ///
@@ -508,10 +510,11 @@ impl<S: Store + Journal + Clone> Auth<S> {
     }
 
     /// The end of the grant of the agent `agent` by its owner, the account of `access`. The next check of the agent
-    /// refuses. It gives the acknowledgement of the end ([`Auth::pending`]).
+    /// refuses. Then each approval request of the agent and of its children ends. It gives the acknowledgement of the end
+    /// ([`Auth::pending`]).
     ///
-    /// Cost class: [`Mutate`](crate::limits::Class::Mutate). The read of the grant, one commit, and the reads of
-    /// [`Auth::pending`].
+    /// Cost class: [`Mutate`](crate::limits::Class::Mutate). The read of the grant, [`Slot::commit`](super::Slot::commit),
+    /// and the reads of [`Auth::pending`].
     ///
     /// # Errors
     ///

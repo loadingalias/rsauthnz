@@ -2,10 +2,7 @@
 //! binding, the file binding, and the PostgreSQL binding run [`journey`].
 
 use core::num::NonZeroUsize;
-use core::sync::atomic::{AtomicU64, Ordering};
-use core::time::Duration;
 use std::assert_matches;
-use std::sync::Arc;
 
 use rsauthnz::account::Name;
 use rsauthnz::auth::{Auth, Error};
@@ -15,17 +12,16 @@ use rsauthnz::limits::Limits;
 use rsauthnz::passkey::{self, Assertion, Response};
 use rsauthnz::session::Opened;
 use rsauthnz::store::{Journal, Kind, Sequence, Store};
-use rsauthnz::time::{Reading, ReadingSource};
 use rsauthnz_conformance::suite::Subject;
 use rscrypto::ChaCha20Rng;
 
 use super::authenticator::{self, Get, Passkey, Registration};
+use super::clock::Clock;
 use super::person::{held, present};
 use super::vault::Vault;
 
 const ORIGIN: &str = "https://app.example";
 const RP_ID: &str = "app.example";
-const START: u64 = 1_800_000_000;
 
 /// Contract: an erasure leaves no record in the store that holds a name, a display name, the name of a passkey, a
 /// credential ID, or a public key of the account. Its session ends, a sign-in with an erased passkey asks the provider
@@ -33,25 +29,14 @@ const START: u64 = 1_800_000_000;
 /// erasure again from the journal. Then the operator can delete the journal entries that no kept snapshot needs, which
 /// hold data of the account too, and the site still serves.
 pub(crate) async fn journey<S: Subject>(store: S) {
-    let custody = Vault::default();
-    let seconds = Arc::new(AtomicU64::new(START));
-    let clock = {
-        let seconds = Arc::clone(&seconds);
-        move || {
-            Reading::new(
-                Duration::from_secs(seconds.load(Ordering::SeqCst)),
-                Some(Duration::from_secs(1)),
-                ReadingSource::Caller,
-            )
-        }
-    };
-    let advance = |time: u64| {
-        seconds.fetch_add(time, Ordering::SeqCst);
-        store.set_clock(clock());
+    let (custody, clock) = (Vault::default(), Clock::new());
+    let advance = |seconds: u64| {
+        clock.advance(seconds);
+        store.set_clock(clock.now());
     };
     let builder = |seed: u8| Auth::builder(ORIGIN, "Example").random(ChaCha20Rng::from_seed([seed; 32]));
     let server = async |seed: u8| {
-        let build = builder(seed).build(store.clone(), &custody, clock.clone());
+        let build = builder(seed).build(store.clone(), &custody, clock.reading());
         build.await.expect("a server")
     };
     advance(0);
@@ -110,7 +95,7 @@ pub(crate) async fn journey<S: Subject>(store: S) {
         person.len(),
         "the snapshot has the person"
     );
-    let activation = builder(2).restore(&mut store.clone(), clock()).await;
+    let activation = builder(2).restore(&mut store.clone(), clock.now()).await;
     activation.expect("the journal repeats each end after the snapshot");
     let auth = server(3).await;
     assert_eq!(held(&store, &person).await, [""; 0], "the journal repeats the erasure");
@@ -174,7 +159,7 @@ pub(crate) async fn sign_up<S: Store + Journal + Clone>(auth: &Auth<S>, name: &N
 }
 
 /// The sign-in with `passkey` of the account with the user handle `handle`.
-async fn sign_in<S: Store + Journal + Clone>(
+pub(crate) async fn sign_in<S: Store + Journal + Clone>(
     auth: &Auth<S>,
     passkey: &Passkey,
     handle: [u8; 32],

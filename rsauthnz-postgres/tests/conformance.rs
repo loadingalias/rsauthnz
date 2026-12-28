@@ -33,15 +33,26 @@ use tokio::time::timeout;
 #[path = "../../tests/passkey/authenticator.rs"]
 #[expect(dead_code, reason = "the erasure uses a part of the test authenticator of the core")]
 mod authenticator;
+#[path = "../../tests/support/clock.rs"]
+mod clock;
 #[path = "../../rspostgres/tests/cluster/mod.rs"]
 mod cluster;
+#[path = "../../tests/support/credential.rs"]
+#[expect(dead_code, reason = "the revocation uses the keys of the credential helpers")]
+mod credential;
 #[path = "durability/mod.rs"]
 mod durability;
 #[cfg(test)]
 #[path = "../../tests/support/erasure.rs"]
 mod erasure;
+#[path = "../../tests/support/held.rs"]
+#[expect(dead_code, reason = "the revocation reads no operation of the gate")]
+mod held;
 #[path = "../../tests/support/person.rs"]
 mod person;
+#[cfg(test)]
+#[path = "../../tests/support/revocation.rs"]
+mod revocation;
 #[path = "../../bench/tenant.rs"]
 mod tenant;
 #[path = "tenants/mod.rs"]
@@ -479,6 +490,12 @@ fn servers_that_start_together_get_the_store_and_a_later_role_needs_no_right_to_
 #[test]
 fn postgresql_19_keeps_an_erasure_also_after_a_restore() {
     with_bindings(19, async |make| erasure::journey(make()).await);
+}
+
+/// Contract: the PostgreSQL binding keeps the promise of the revocation of an agent that asks.
+#[test]
+fn postgresql_19_ends_an_agent_that_asks_during_its_revocation() {
+    with_bindings(19, async |make| revocation::journey(make()).await);
 }
 
 /// Contract: a commit on one server that took its position in the audit log and has not landed holds back a reader. No

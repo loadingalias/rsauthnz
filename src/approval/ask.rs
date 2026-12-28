@@ -9,8 +9,9 @@
 //!
 //! The owner reviews the request ([`Approvals::asked`]) and approves it, or a narrower grant, as each grant is issued:
 //! with a fresh user verification ([`Approvals::grant_asked`]). The grant keeps only what the owner holds now, and the
-//! allowance of the grant that it replaces. The commit of the approval issues the grant and ends the request and its slots. The owner can deny the request as an
-//! approval instance ([`Approvals::deny`]). The agent reads the outcome with [`Approvals::ask_status`].
+//! allowance of the grant that it replaces. The commit of the approval issues the grant and ends the request and its
+//! slots. The owner can deny the request as an approval instance ([`Approvals::deny`]), and the end of the agent ends it
+//! ([`Approvals::prune`]). The agent reads the outcome with [`Approvals::ask_status`].
 
 use alloc::boxed::Box;
 use alloc::string::String;

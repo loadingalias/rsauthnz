@@ -8,6 +8,8 @@
 #[path = "../../../tests/passkey/authenticator.rs"]
 #[expect(dead_code, reason = "the erasure uses a part of the test authenticator of the core")]
 mod authenticator;
+#[path = "../../../tests/support/clock.rs"]
+mod clock;
 #[cfg(test)]
 #[path = "../../../tests/support/erasure.rs"]
 mod erasure;

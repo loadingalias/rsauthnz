@@ -214,7 +214,7 @@ with `request` in place of `instance`. The request waits for at most 24 hours.
 - The end of a session, a grant, or a credential at its own time, and a renewal.
 - A new name of an account, a passkey, or an agent.
 - An invitation, and an agent or a CLI that waits for its enrollment.
-- The denial of a request.
+- The denial of a request, and its end with its agent or its grant.
 
 ## Push the events
 

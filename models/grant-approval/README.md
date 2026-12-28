@@ -188,7 +188,7 @@ change it either.
 | `Approval!Sign` | The human's passkey assertion with user verification over the challenge of a set of pending instances of one agent, after the card lists each operation. A set of one instance is the approval of one operation | `approval::Set::challenge` |
 | `Approval!Approve` | The approval transition: it consumes each instance of the set that is still pending and records its one-use approval under the current revision. An instance that ended or was denied gets none, and the others still do | `Approvals::approve` |
 | `Approval!Deny` | The denial by the owner: one commit ends the pending instance and frees its slots. The cool-down of its agent is flood control, not authority, so the model leaves it out | `Approvals::deny` |
-| `Approval!EndInst` | Cancellation, the short expiry of an instance, or a refused approval | The end of the record of the instance |
+| `Approval!EndInst` | Cancellation, the short expiry of an instance, a refused approval, or the commit after the end of its agent or of its grant revision | The end of the record of the instance, and `Approvals::prune` |
 | `Approval!Submit` | A submission under a new stable identity, with its approval | `Approvals::consume` |
 | `Approval!Commit` | The operation's transition: the identity check, the threshold check of the cost of the executed operation, and the approval consumption in one commit | `Granted::propose` |
 | `Approval!Retry` | A second submission of the same identity, answered from its outcome record | `Store::outcome` |

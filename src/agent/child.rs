@@ -254,8 +254,9 @@ impl Agents {
     /// Proposes the end of the child of `end` by its parent at `now`: the proof is of the current key of the parent, and
     /// the grant of the child names the parent last. One commit ends the identity of the child, its grant and its slot,
     /// and its entry, as a revocation by the owner does ([`Agents::revoke`]). Each child of the child ends with it,
-    /// because each check of a child reads the grant of each ancestor. Its audit names the parent as the actor, and the
-    /// owner.
+    /// because each check of a child reads the grant of each ancestor. After it,
+    /// [`Approvals::prune`](crate::approval::Approvals::prune) ends the requests of these children. Its audit names the
+    /// parent as the actor, and the owner.
     ///
     /// Cost class: [`Verify`](crate::limits::Class::Verify). One signature check of the proof, the reads of the
     /// identities of both agents and of the grant and the entry of the child, and the commit.

@@ -690,8 +690,10 @@ impl Grants {
     /// call writes a new revision with a number from `driver`. The grant keeps only the permissions of `draft` that
     /// `policy` permits the owner now, and binds the policy version. The commit reads the session of the verification,
     /// the agent identity, the policy version, each record that a decision of a kept permission read, and the current
-    /// grant, or its absence, so two changes of one grant, or a change and a revocation, commit at most once. A change replaces the revision that it read: the restore journal
-    /// ends it. Show the [`Grant`] after the accepted commit: it holds the permissions that the grant keeps.
+    /// grant, or its absence, so two changes of one grant, or a change and a revocation, commit at most once. A change
+    /// replaces the revision that it read: the restore journal ends it. After a change,
+    /// [`Approvals::prune`](crate::approval::Approvals::prune) ends the approval requests of that revision. Show the
+    /// [`Grant`] after the accepted commit: it holds the permissions that the grant keeps.
     ///
     /// A change of a grant that did not end keeps each budget with the same unit and window on the same permission:
     /// its windows and what each one spent. Each other budget is new, and its windows start at the earliest time of
@@ -1016,7 +1018,8 @@ impl Grants {
 
     /// Proposes the revocation of the grant of `agent` by its owner, the signed-in human of `access`. The commit ends
     /// the grant at the revision that the proposal read, so the restore journal keeps the end, and a change that
-    /// read the same revision conflicts. The proposal reads the session, so a revocation from a session that ended
+    /// read the same revision conflicts. After it, [`Approvals::prune`](crate::approval::Approvals::prune) ends the
+    /// approval requests of that revision. The proposal reads the session, so a revocation from a session that ended
     /// refuses.
     ///
     /// Cost class: [`Verify`](crate::limits::Class::Verify). One keyed lookup, and its commit.

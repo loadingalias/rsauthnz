@@ -458,13 +458,20 @@ impl Site {
         (base64url(&nonce), base64url(&proof))
     }
 
-    /// The body of the enrollment of a child with `child` and the read of `test:doc-1` by the agent `parent` of `key`,
-    /// with a nonce of the byte `nonce`.
-    fn child_body(&self, key: &AgentKey, parent: &str, child: &AgentKey, nonce: u8) -> String {
+    /// The body of the enrollment of a child with `child` and the read of `test:doc-1`, with the mark `approval`, by the
+    /// agent `parent` of `key`, with a nonce of the byte `nonce`.
+    fn child_body(
+        &self,
+        key: &AgentKey,
+        parent: &str,
+        child: &AgentKey,
+        approval: grant::Approval,
+        nonce: u8,
+    ) -> String {
         let permissions = [grant::Permission {
             resource: id("test:doc-1"),
             action: id("test:doc.read"),
-            approval: grant::Approval::NotRequired,
+            approval,
             budget: None,
         }];
         let (audiences, deadline) = ([auth::audience()], START + 3_600);
@@ -477,9 +484,10 @@ impl Site {
         let statement = agent::child_statement(&auth::authority(), &id(parent), &child.public, "worker", &draft);
         let (nonce, proof) = self.proved(key, &statement, nonce);
         format!(
-            r#"{{"agent":"{parent}","key":"{}","child_key":"{}","name":"worker","deadline":{deadline},"permissions":[{{"resource":"test:doc-1","action":"test:doc.read"}}],"nonce":"{nonce}","proof":"{proof}"}}"#,
+            r#"{{"agent":"{parent}","key":"{}","child_key":"{}","name":"worker","deadline":{deadline},"permissions":[{{"resource":"test:doc-1","action":"test:doc.read","approval":{}}}],"nonce":"{nonce}","proof":"{proof}"}}"#,
             base64url(&key.public),
-            base64url(&child.public)
+            base64url(&child.public),
+            approval == grant::Approval::Required
         )
     }
 
@@ -1001,7 +1009,7 @@ fn a_parent_enrolls_a_child_through_the_routes_and_ends_it() {
     site.post(&mut browser, "/grants", draft.as_bytes());
 
     let worker = AgentKey::new(10);
-    let body = site.child_body(&key, parent, &worker, 1);
+    let body = site.child_body(&key, parent, &worker, grant::Approval::NotRequired, 1);
     let (status, enrolled) = site.machine("/agents/child", "application/json", body.as_bytes());
     assert_eq!(status, StatusCode::OK, "{enrolled}");
     let child = member(&enrolled, "agent").to_owned();
@@ -1019,7 +1027,7 @@ fn a_parent_enrolls_a_child_through_the_routes_and_ends_it() {
         below.contains(&parent_of) && below.contains(r#""allowance":null"#),
         "{below}"
     );
-    let second = site.child_body(&key, parent, &AgentKey::new(11), 3);
+    let second = site.child_body(&key, parent, &AgentKey::new(11), grant::Approval::NotRequired, 3);
     let (status, full) = site.machine("/agents/child", "application/json", second.as_bytes());
     assert_eq!(
         (status, full.as_str()),
@@ -1039,7 +1047,7 @@ fn a_parent_enrolls_a_child_through_the_routes_and_ends_it() {
     let review = site.post(&mut browser, "/grant-requests/review", request.as_bytes());
     assert!(review.contains(allowance), "{review}");
     site.post(&mut browser, "/grant-requests/approve", request.as_bytes());
-    let third = site.child_body(&key, parent, &AgentKey::new(12), 7);
+    let third = site.child_body(&key, parent, &AgentKey::new(12), grant::Approval::NotRequired, 7);
     let (status, kept) = site.machine("/agents/child", "application/json", third.as_bytes());
     assert_eq!(status, StatusCode::OK, "{kept}");
 }
