@@ -2,6 +2,7 @@
 //! the replacement of the site keys that are lost ([`Builder::replace_lost_keys`]).
 
 use alloc::boxed::Box;
+use alloc::vec;
 use alloc::vec::Vec;
 use core::fmt;
 use core::num::NonZeroUsize;
@@ -101,16 +102,19 @@ impl<S: Store + Journal + Clone> Auth<S> {
     ) -> Result<Export<'a, S>, Error<<S as Store>::Error>> {
         let issuer = self.issuer()?;
         let now = self.now();
-        let signer = self.signing(now).await?.signer.clone();
+        let loaded = self.signing(now).await?;
+        let signer = loaded.signer.clone();
         let mut random = self.random()?;
         let rp = &self.inner.rp;
-        let key = Item::Key(signer.algorithm());
         let names = Sealed::seal(names_key(rp.id()), Item::Secret, rp.names.as_bytes(), to, &mut random)?;
-        let keys = [
+        let mut keys = vec![
             Carried::new(custody, site_secret(rp.id()), Item::Secret, to, &mut random).await?,
             Carried::Sealed(names),
-            Carried::new(&*issuer.custody, signer.id(), key, to, &mut random).await?,
         ];
+        for key in loaded.keys.signing(now) {
+            let item = Item::Key(key.algorithm());
+            keys.push(Carried::new(&*issuer.custody, key.id(), item, to, &mut random).await?);
+        }
         let exporter =
             Exporter::new(self.authority().clone(), &self.inner.rp, &signer, self.limits()).map_err(Error::Export)?;
         let mut slot = self.take(None, now).await?;
@@ -167,7 +171,7 @@ pub struct Export<'a, S: Store + Journal + Clone> {
     signer: Handle,
     /// The export, until the last part.
     exporter: Option<Exporter>,
-    keys: [Carried; 3],
+    keys: Vec<Carried>,
     report: Option<Report>,
 }
 
@@ -284,8 +288,9 @@ impl Builder {
     /// secret, the custody makes a new one, and the build writes its check value. The build also keeps the key of the
     /// names of the stream, under the seal of the new secret, so each account keeps its name. Each session and each
     /// recovery code needs no site key, so each one serves. For an issuer key, the custody of the issuer makes a new one,
-    /// and the build rotates to it. The key of the stream then verifies each CLI and agent credential that it signed,
-    /// until that credential ends. A custody that both sites share, such as a key service, keeps its issuer key.
+    /// and the build rotates to it. The key of the stream then verifies each CLI credential that it signed, until that
+    /// credential ends, and each agent gets a new credential with its own key. A custody that both sites share, such as a
+    /// key service, keeps its issuer key.
     ///
     /// Cost class: [`Parse`](crate::limits::Class::Parse).
     #[must_use]

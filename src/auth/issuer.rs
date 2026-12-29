@@ -8,8 +8,11 @@
 //!   the time. The protected `kid` of each artifact names its key.
 //! - **Check.** A check reads no record. A server that meets an unknown `kid` reads the record again, at most once in
 //!   each [`RELOAD_INTERVAL`], and checks once more.
+//! - **Trust.** A replaced key verifies an agent credential or a token only until the last one that it signed ends. It
+//!   verifies a CLI credential longer, because the CLI binding holds its exact bytes. Thus a replaced key that leaks later
+//!   signs nothing that verifies.
 //! - **Rotation.** A routine rotation makes a new key sign after a lead, and an emergency rotation makes it sign at
-//!   once and adds the replaced key to the retired set ([`Rotation`]). One audited commit writes both records.
+//!   once and adds each earlier key to the retired set ([`Rotation`]). One audited commit writes both records.
 //! - **Events.** The key signs the security events of a receiver of the composite ([`crate::event`]). For a receiver of
 //!   another algorithm, the custody makes one more key, whose custody ID comes from the ID of the issuer key and the
 //!   algorithm. Thus each event key starts, rotates, and ends with its issuer key, and no record names it.
@@ -30,11 +33,11 @@ use super::{Auth, Error, invite_resource, nanos};
 use crate::account::{FRESH_MAX, Fresh};
 use crate::authz;
 use crate::cbor::{self, Value};
-use crate::cose::TrustedKey;
 use crate::credential;
 use crate::crypto::Algorithm;
 use crate::custody::{Custody, Handle, KeyId};
 use crate::event::Type;
+use crate::grant::LIFETIME_MAX;
 use crate::id::{Action, Authority, AuthorityVersion, Id};
 use crate::jose;
 use crate::limits::Limits;
@@ -75,18 +78,18 @@ pub enum Rotation {
         /// The time before the new key signs.
         lead: Duration,
     },
-    /// The new key signs at once, and the retired set names the replaced key with the time of compromise
-    /// `compromise`, as the time since the Unix epoch in whole seconds. Each artifact of the replaced key then refuses at
-    /// its next check, except a credential that a record pins and that the key signed before `compromise`, such as the
-    /// credential of a CLI binding. An agent gets a new credential, and a client of the bridge a new token, with no
-    /// person.
+    /// The new key signs at once, and the retired set names each earlier key of the record with the time of compromise
+    /// `compromise`, as the time since the Unix epoch in whole seconds: one custody holds the keys, so a thief of one can
+    /// have each one. Each artifact of them then refuses at its next check, except a CLI credential from before
+    /// `compromise`, because the CLI binding holds its exact bytes. An agent gets a new credential, and a client of the
+    /// bridge a new token, with no person.
     Emergency {
         /// The time of compromise, at or before now.
         compromise: Duration,
     },
 }
 
-/// One key of the issuer record ([`Auth::issuer_keys`]).
+/// One issuer key of a site ([`Auth::issuer_keys`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Entry {
     id: KeyId,
@@ -95,8 +98,8 @@ pub struct Entry {
     from: Duration,
     /// The time from which no artifact of the key is valid, in whole seconds, or `None` while it signs or can sign.
     until: Option<Duration>,
-    /// The key is lost, or it stayed behind in a move: it verifies only a credential that a record pins, the credential
-    /// of a CLI binding or of an agent identity, and no bearer token.
+    /// The key was in a custody that is lost, that stayed behind in a move, or that a thief can have: it verifies only a
+    /// CLI credential, whose exact bytes the CLI binding holds.
     pinned: bool,
 }
 
@@ -114,8 +117,8 @@ impl Entry {
         self.from
     }
 
-    /// The time from which no artifact of the key is valid, as the time since the Unix epoch, or `None` while it signs
-    /// or can sign.
+    /// The time from which no agent credential and no token of the key is valid, as the time since the Unix epoch, or
+    /// `None` for the newest key. Give it to [`credential::Profile::with_key`].
     #[must_use]
     pub const fn until(&self) -> Option<Duration> {
         self.until
@@ -162,8 +165,8 @@ impl Keys {
     }
 
     /// The keys of the record `record`, `["rsauthnz.site.issuer.2", [[id, public, from, until, pinned], ...]]` with
-    /// each time in whole seconds, `until` null while the key signs or can sign, and `pinned` true for a key that is lost
-    /// or that stayed behind in a move, or an empty record for no record. `None` for another form within `limits`.
+    /// each time in whole seconds, `until` null while the key signs or can sign, and `pinned` true for a key that verifies
+    /// only CLI credentials, or an empty record for no record. `None` for another form within `limits`.
     pub(super) fn read(record: Option<&Record>, limits: Limits) -> Option<Self> {
         let Some(record) = record else {
             return Some(Self::default());
@@ -232,27 +235,32 @@ impl Keys {
         self.entries.iter().rfind(|entry| entry.from <= estimate)
     }
 
-    /// The handle of the key that signs at `now`, or `None` for an empty record.
-    pub(super) fn signing(&self, now: Reading) -> Option<Handle> {
-        self.signer(now)?.handle()
+    /// The handle of the key that signs at `now`, and then of the next key. An empty record has none.
+    pub(super) fn signing(&self, now: Reading) -> impl Iterator<Item = Handle> {
+        let signer = self.signer(now).map(|entry| entry.id);
+        let keys = self.entries.iter().skip_while(move |entry| Some(entry.id) != signer);
+        keys.filter_map(Entry::handle)
     }
 
-    /// The key that signs at `now`, the key before it, and the next key. A key signs nothing more after a key with the
-    /// same start replaced it, so it is not one of them.
-    pub(super) fn near(&self, now: Reading) -> impl Iterator<Item = &Entry> {
-        let kept = |at: usize| {
-            self.entries
-                .get(at + 1)
-                .is_none_or(|next| next.from != self.entries[at].from)
-        };
-        let kept: Vec<&Entry> = (0..self.entries.len())
-            .filter(|at| kept(*at))
-            .map(|at| &self.entries[at])
-            .collect();
-        let started = kept.iter().filter(|entry| entry.from <= now.estimate()).count();
-        kept.into_iter()
-            .skip(started.saturating_sub(2))
-            .take(started.min(2) + 1)
+    /// Each key that verifies an agent credential or a token, with the end of that trust: the longest lifetime of one
+    /// after the start of the next key, or `None` for the newest key.
+    fn unpinned(&self) -> impl Iterator<Item = (&Entry, Option<Duration>)> {
+        let ends = self
+            .entries
+            .iter()
+            .skip(1)
+            .map(|next| Some(next.from.saturating_add(LIFETIME_MAX)));
+        let keys = self.entries.iter().zip(ends.chain([None]));
+        keys.filter(|(entry, _)| !entry.pinned)
+    }
+
+    /// The key that signs at `now`, the key before it, and the next key, each with its end ([`Self::unpinned`]).
+    pub(super) fn near(&self, now: Reading) -> impl Iterator<Item = (&Entry, Option<Duration>)> {
+        let started = self
+            .unpinned()
+            .filter(|(entry, _)| entry.from <= now.estimate())
+            .count();
+        self.unpinned().skip(started.saturating_sub(2))
     }
 
     /// The custody ID of the key of the next rotation: the ID of the newest key with its last byte one higher, or `None`
@@ -263,20 +271,14 @@ impl Keys {
         Some(KeyId::from_bytes(bytes))
     }
 
-    /// The record after `rotation` to the key `new` at `now`. A key leaves at the end of its trust, and an emergency
-    /// rotation also drops a next key that did not sign.
-    fn rotate<E>(&self, rotation: Rotation, new: &Handle, now: Reading) -> Result<Rotated, Error<E>> {
+    /// The record after `rotation` to the key `new` at `now`, and the custody ID of each key that signs nothing more and is
+    /// not near the new one ([`Self::near`]). A key leaves the record at the end of its trust, and an emergency rotation
+    /// also drops a next key that did not sign.
+    fn rotate<E>(&self, rotation: Rotation, new: &Handle, now: Reading) -> Result<(Self, Vec<KeyId>), Error<E>> {
         let earliest = now.earliest().map_err(|_| Error::Clock)?;
         let latest = now.latest().map_err(|_| Error::Clock)?;
-        let mut gone = Vec::new();
-        let mut entries = Vec::with_capacity(self.entries.len() + 1);
-        for entry in &self.entries {
-            if entry.until.is_some_and(|until| until <= earliest) {
-                gone.push(entry.id);
-            } else {
-                entries.push(entry.clone());
-            }
-        }
+        let mut entries = self.entries.clone();
+        entries.retain(|entry| entry.until.is_none_or(|until| until > earliest));
         let signer = self.signer(now).ok_or(Error::Issuer)?;
         let at = entries.iter().position(|entry| entry == signer).ok_or(Error::Issuer)?;
         // The earliest end of a key of the record frees a place.
@@ -299,22 +301,15 @@ impl Keys {
             }
             Rotation::Emergency { compromise } => {
                 (compromise <= latest).ok_or(Error::Retire(retire::Error::Compromise))?;
-                gone.extend(entries.drain(at + 1..).map(|entry| entry.id));
+                entries.truncate(at + 1);
                 (entries.len() < retire::KEYS_MAX).ok_or_else(|| free(&entries))?;
                 entries[at].until = lifetime(latest);
+                // One custody holds the keys, so what happened to one happened to each one.
+                entries.iter_mut().for_each(|entry| entry.pinned = true);
                 // The new key starts with the key that it replaces, so it signs at once at each server.
                 entries[at].from
             }
         };
-        let mut retired: Vec<[u8; 32]> = self
-            .entries
-            .iter()
-            .filter(|entry| gone.contains(&entry.id))
-            .filter_map(Entry::kid)
-            .collect();
-        if let Rotation::Emergency { .. } = rotation {
-            retired.extend(entries[at].kid());
-        }
         entries.push(Entry {
             id: new.id(),
             public: new.public_key().into_boxed_slice(),
@@ -326,22 +321,21 @@ impl Keys {
             entries,
             version: self.version.clone(),
         };
-        Ok(Rotated { keys, gone, retired })
+        let near: Vec<KeyId> = keys.near(now).map(|(entry, _)| entry.id).collect();
+        let earlier = self.entries.iter().map(|entry| entry.id);
+        let gone = earlier.filter(|id| !near.contains(id)).collect();
+        Ok((keys, gone))
     }
 
-    /// The record after the loss of the key that signs, or after a move that left it in the custody of the source: the new
-    /// key `new` signs at once, and the earlier key verifies only pinned credentials until one CLI lifetime after `now`.
-    /// It joins no retired set: the key is not compromised, and it signs nothing more. The site cannot wait for a free
-    /// place in a full record, so the key that ends first leaves.
+    /// The record after the loss of the key that signs, or after a move that left it in the custody of the source: that of
+    /// an emergency rotation to `new` at `now`. The earlier keys join no retired set, because each server starts again with
+    /// this record. The site cannot wait for a free place in a full record, so the key that ends first leaves.
     pub(super) fn moved<E>(mut self, new: &Handle, now: Reading) -> Result<Self, Error<E>> {
-        let latest = now.latest().map_err(|_| Error::Clock)?;
+        let compromise = now.latest().map_err(|_| Error::Clock)?;
         if self.entries.len() == retire::KEYS_MAX {
             self.entries.remove(0);
         }
-        let mut moved = self.rotate(Rotation::Emergency { compromise: latest }, new, now)?.keys;
-        let at = moved.entries.len() - 2;
-        moved.entries[at].pinned = true;
-        Ok(moved)
+        Ok(self.rotate(Rotation::Emergency { compromise }, new, now)?.0)
     }
 
     /// Adds to `proposal` the write of this record at `key` after its read at the version of the record, and names it as
@@ -363,26 +357,19 @@ impl Keys {
     }
 }
 
-/// A rotation of the issuer record ([`Keys::rotate`]).
-struct Rotated {
-    /// The record after the rotation.
-    keys: Keys,
-    /// The custody IDs of the keys that left the record.
-    gone: Vec<KeyId>,
-    /// The COSE Key Thumbprints of the keys that left the record, and of the key that an emergency rotation replaced.
-    retired: Vec<[u8; 32]>,
-}
-
-/// The retired set after a rotation: the set `retired` with each thumbprint of `replaced` and its time of compromise
-/// for an emergency rotation, and with no thumbprint of a key that left the record.
-fn retired_after(mut retired: Retired, rotation: Rotation, replaced: &[[u8; 32]], kept: &Keys) -> Retired {
-    let in_record = |kid: &[u8; 32]| kept.entries.iter().any(|entry| entry.kid().as_ref() == Some(kid));
-    retired.keys.retain(|(kid, _)| in_record(kid));
+/// The retired set `retired` after `rotation` of the record `before` to `after`: with no key that is not in the record, and
+/// after an emergency rotation with each key of `before`. A next key that left the record is one of them, because a server
+/// that did not load the new record still trusts it.
+fn retired_after(mut retired: Retired, rotation: Rotation, before: &Keys, after: &Keys) -> Retired {
+    let kids = |keys: &Keys| keys.entries.iter().filter_map(Entry::kid).collect::<Vec<_>>();
+    let kept = kids(after);
+    retired.keys.retain(|(kid, _)| kept.contains(kid));
     if let Rotation::Emergency { compromise } = rotation {
         let compromise = Duration::from_secs(compromise.as_secs());
-        for kid in replaced.iter().filter(|kid| in_record(kid)) {
-            if let Err(at) = retired.keys.binary_search_by(|(held, _)| held.cmp(kid)) {
-                retired.keys.insert(at, (*kid, compromise));
+        for kid in kids(before) {
+            match retired.keys.binary_search_by(|(held, _)| held.cmp(&kid)) {
+                Ok(at) => retired.keys[at].1 = compromise.min(retired.keys[at].1),
+                Err(at) => retired.keys.insert(at, (kid, compromise)),
             }
         }
     }
@@ -406,7 +393,7 @@ struct JwtKey {
     handle: Handle,
     /// Whether it signs, or signed before, or will sign.
     signs: bool,
-    /// The end of its trust.
+    /// The end of its trust, or `None` for the newest key.
     until: Option<Duration>,
 }
 
@@ -444,39 +431,26 @@ impl Loaded {
             .collect()
     }
 
-    /// The verifiers of `keys` at `now`: the key that signs, and each other key until the end of its trust.
+    /// The verifiers of `keys`, and the key that signs at `now`.
     pub(super) fn new(keys: Keys, parts: &Parts<'_>, now: Reading) -> Result<Self, credential::Error> {
-        let signer = keys
-            .signer(now)
-            .and_then(Entry::handle)
-            .ok_or(credential::Error::Profile)?;
-        let key = signer.trusted().ok_or(credential::Error::Profile)?;
-        let others: Vec<(TrustedKey, Duration, bool)> = keys
-            .entries
-            .iter()
-            .filter(|entry| entry.id != signer.id())
-            .filter_map(|entry| {
-                Some((
-                    entry.handle()?.trusted()?,
-                    entry.until.unwrap_or(Duration::MAX),
-                    entry.pinned,
-                ))
-            })
-            .collect();
-        // A pinned key verifies no bearer token: no record pins one.
-        let with = |mut profile: credential::Profile, tokens: bool| {
-            for (other, until, _) in others.iter().filter(|(_, _, pinned)| !(tokens && *pinned)) {
-                profile = profile.with_key(other.clone(), *until)?;
-            }
-            Ok::<_, credential::Error>(profile)
-        };
+        let trusted = |entry: &Entry| entry.handle()?.trusted();
+        let signer = keys.signing(now).next().ok_or(credential::Error::Profile)?;
         let mut cli = parts.cli.clone().with_issuer(signer.clone())?;
-        for (other, until, _) in &others {
-            cli = cli.with_key(other.clone(), *until)?;
+        for entry in keys.entries.iter().filter(|entry| entry.id != signer.id()) {
+            let key = trusted(entry).ok_or(credential::Error::Profile)?;
+            cli = cli.with_key(key, entry.until.unwrap_or(Duration::MAX))?;
         }
-        let agents = with(parts.grants.profile(key.clone(), &super::audience())?, false)?;
+        let unpinned = keys.unpinned().map(|(entry, end)| Some((trusted(entry)?, end)));
+        let unpinned: Vec<_> = unpinned.collect::<Option<_>>().ok_or(credential::Error::Profile)?;
+        // The newest key alone has no end, so each earlier one ends also at a server that loads no later record.
+        let (newest, _) = unpinned.last().ok_or(credential::Error::Profile)?;
+        let with = |profile: credential::Profile| {
+            let mut ending = unpinned.iter().filter_map(|(key, end)| Some((key.clone(), (*end)?)));
+            ending.try_fold(profile, |profile, (key, end)| profile.with_key(key, end))
+        };
+        let agents = with(parts.grants.profile(newest.clone(), &super::audience())?)?;
         let bearer = (parts.bearer)
-            .map(|(bridge, site)| with(bridge.profile(key, site)?, true))
+            .map(|(bridge, site)| with(bridge.profile(newest.clone(), site)?))
             .transpose()?;
         Ok(Self {
             keys,
@@ -579,7 +553,7 @@ impl<S: Store + Journal + Clone> Auth<S> {
             .map_err(Error::Store)?;
         let keys = Keys::read(record.as_ref(), self.inner.limits).ok_or(Error::Issuer)?;
         let last = issuer.loaded();
-        if last.keys == keys && keys.signing(now).as_ref() == Some(&last.signer) {
+        if last.keys == keys && keys.signing(now).next().as_ref() == Some(&last.signer) {
             return Ok(last);
         }
         Ok(issuer.install(self.load(issuer, keys, now)?))
@@ -594,7 +568,7 @@ impl<S: Store + Journal + Clone> Auth<S> {
         }
         let (custody, mut random) = (&self.issuer()?.custody, self.random()?);
         let mut keys = Vec::new();
-        for entry in loaded.keys.near(now) {
+        for (entry, until) in loaded.keys.near(now) {
             for algorithm in &self.inner.jwt {
                 let handle = if JWT_ALGORITHMS.contains(algorithm) {
                     let key = custody.key(jwt_key(entry.id, *algorithm), *algorithm, &mut random);
@@ -605,7 +579,7 @@ impl<S: Store + Journal + Clone> Auth<S> {
                 keys.push(JwtKey {
                     handle,
                     signs: entry.id == loaded.signer.id(),
-                    until: entry.until,
+                    until,
                 });
             }
         }
@@ -616,8 +590,8 @@ impl<S: Store + Journal + Clone> Auth<S> {
 
     /// The JWK set of the keys that sign the JWTs of the site, for its `jwks_uri`: the security events of the
     /// [receivers](super::Builder::events), and the access tokens of the resources of
-    /// [`Format::Jwt`](crate::bridge::Format::Jwt). For each algorithm, it has the key that signs, the key before it,
-    /// and the next key of a routine rotation. A site that signs no JWT has an empty set.
+    /// [`Format::Jwt`](crate::bridge::Format::Jwt). For each algorithm, it has the key that signs, the key before it for
+    /// one hour, and the next key of a routine rotation. A site that signs no JWT has an empty set.
     ///
     /// Cost class: [`Verify`](crate::limits::Class::Verify). One keyed lookup, and after a change of the issuer key the
     /// operations of custody that open these keys.
@@ -637,8 +611,9 @@ impl<S: Store + Journal + Clone> Auth<S> {
         jose::key_set(&listed).map_err(|_| Error::Issuer)
     }
 
-    /// The keys of the issuer record, in the order of their start: each public key with its start and the end of its
-    /// trust. Give a new key to each verifier outside the site within the lead of a routine rotation.
+    /// The keys that verify the agent credentials and the tokens of the site, in the order of their start: each public key
+    /// with its start and the end of its trust. Give a new key to each verifier outside the site within the lead of a
+    /// routine rotation.
     ///
     /// Cost class: [`Verify`](crate::limits::Class::Verify). One keyed lookup.
     ///
@@ -650,9 +625,9 @@ impl<S: Store + Journal + Clone> Auth<S> {
         let record = Store::read(&mut self.store(), &self.issuer()?.record)
             .await
             .map_err(Error::Store)?;
-        Ok(Keys::read(record.as_ref(), self.inner.limits)
-            .ok_or(Error::Issuer)?
-            .entries)
+        let keys = Keys::read(record.as_ref(), self.inner.limits).ok_or(Error::Issuer)?;
+        let keys = keys.unpinned().map(|(entry, until)| Entry { until, ..entry.clone() });
+        Ok(keys.collect())
     }
 
     /// Reads the issuer record again after a check that met an unknown `kid`, at most once in each [`RELOAD_INTERVAL`]
@@ -693,8 +668,9 @@ impl<S: Store + Journal + Clone> Auth<S> {
     /// The rotation `rotation` of the issuer key by the person of `access`, with a fresh user verification: the
     /// authorization policy must permit the person [`action`] on [`invite_resource`], the site. The custody of the
     /// issuer makes the new key. One commit writes the issuer record and, for an emergency rotation, the retired set.
-    /// Then the custody deletes each key that left the record. Each server of the site loads the new record at its next
-    /// issuance or at its next unknown `kid`, and each check reads the retired set.
+    /// Then the custody deletes each key that signs nothing more, but not the one before the key that signs now. Each server
+    /// of the site loads the new record at its next issuance or at its next unknown `kid`, and each check reads the retired
+    /// set.
     ///
     /// Cost class: [`Mutate`](crate::limits::Class::Mutate). One policy decision, with one read for each step that reads
     /// records, one key of custody, one read of two keys, and one commit.
@@ -726,11 +702,7 @@ impl<S: Store + Journal + Clone> Auth<S> {
         let mut making = self.random()?;
         let next = keys.next_id().ok_or(Error::Issuer)?;
         let new = issuer.custody.key(next, Algorithm::default(), &mut making).await?;
-        let Rotated {
-            keys: rotated,
-            gone,
-            retired: replaced,
-        } = keys.rotate(rotation, &new, now)?;
+        let (rotated, gone) = keys.rotate(rotation, &new, now)?;
         let mut slot = self.take(None, now).await?;
         let (_, driver, random) = slot.parts();
         let audit = Audit {
@@ -751,14 +723,14 @@ impl<S: Store + Journal + Clone> Auth<S> {
             Rotation::Emergency { .. } => "emergency",
         };
         proposal.event(Type::IssuerRotated, &[("authority", authority), ("rotation", &kind)]);
-        let after = retired_after(retired.clone(), rotation, &replaced, &rotated);
+        let after = retired_after(retired.clone(), rotation, &keys, &rotated);
         if after != retired {
             proposal.read(retired.dependency(retired_key.clone()))?;
             after.write(retired_key, authority, &mut proposal, &mut plan, driver)?;
         }
         slot.commit(proposal, plan, now).await?;
         drop(slot);
-        for id in gone.into_iter().chain(replaced_ids(rotation, &keys, now)) {
+        for id in gone {
             // The rotation committed, so its result stands. The record decides which key signs, so a key that the
             // custody keeps after a refused delete signs nothing more.
             let jwt = JWT_ALGORITHMS.map(|algorithm| jwt_key(id, algorithm));
@@ -768,12 +740,4 @@ impl<S: Store + Journal + Clone> Auth<S> {
         }
         self.signing(now).await.map(|_| ())
     }
-}
-
-/// The custody IDs of the keys that an emergency rotation at `now` replaces in `keys`: the key that signs. It never
-/// signs again, and its public key in the record verifies each pinned credential.
-fn replaced_ids(rotation: Rotation, keys: &Keys, now: Reading) -> Option<KeyId> {
-    matches!(rotation, Rotation::Emergency { .. })
-        .then(|| keys.signer(now).map(|entry| entry.id))
-        .flatten()
 }

@@ -75,5 +75,5 @@ A signature serves one request, for 60 seconds. A request with a secret can come
 | Answer | Cause | What the agent does |
 | --- | --- | --- |
 | `403` to `POST /agents/secret` | The grant has no such permission, or the policy permits no secret for it | Sign each request for this action |
-| `401` to the client | The secret ended | Get another secret |
-| `403` to the client | The secret does not name the action, or the [grant changed or ended](grants.md#check-each-request) | Get a secret for the action, or ask the owner |
+| `401` to the client | The secret ended, or the grant changed | Get another secret |
+| `403` to the client | The secret does not name the action, or the [grant ended](grants.md#check-each-request) | Get a secret for the action, or ask the owner |

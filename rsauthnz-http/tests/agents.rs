@@ -99,6 +99,12 @@ fn page(browser: &Browser, method: &str, path: &str, body: &[u8]) -> Request<Vec
     request.body(body.to_vec()).expect("a request")
 }
 
+/// The request with the bearer token `token` at the resource `MCP`.
+fn bearing(token: &str) -> Request<Vec<u8>> {
+    let request = Request::get(MCP).header("authorization", format!("Bearer {token}"));
+    request.body(Vec::new()).expect("a request")
+}
+
 /// The identifier of the text form `namespace:value`.
 fn id<K: Kind>(text: &str) -> Id<K> {
     text.parse().expect("an identifier")
@@ -334,7 +340,8 @@ impl Site {
         drop(export);
         self.advance(10);
         let store = Memory::new(Schedule::None).with_clock(Arc::new(clock(&self.seconds)));
-        let mut import = more(builder(2, issuer(&dir))).import(store, &*custody, with, pin);
+        // No server of the source has this seed, so no operation of one repeats.
+        let mut import = more(builder(6, issuer(&dir))).import(store, &*custody, with, pin);
         ready(import.read(&stream)).expect("the import takes the stream");
         let (auth, _) = ready(import.finish(clock(&self.seconds))).expect("the destination");
         let routes = Routes::new(auth).expect("the routes");
@@ -1309,25 +1316,17 @@ fn an_oauth_client_that_its_owner_approves_calls_the_site_until_a_second_use_of_
     let media = "application/x-www-form-urlencoded";
     let (status, issued) = site.machine("/oauth/token", media, form.as_bytes());
     assert_eq!(status, StatusCode::OK, "{issued}");
-    let bearer = |token: &str| {
-        Request::get(MCP)
-            .header("authorization", format!("Bearer {token}"))
-            .body(Vec::new())
-            .expect("a request")
-    };
     let token = member(&issued, "access_token");
-    assert_eq!(site.agent(&bearer(token)), Ok(()));
+    assert_eq!(site.agent(&bearing(token)), Ok(()));
     let refresh = format!(
         "grant_type=refresh_token&refresh_token={}&client_id={CLIENT}",
         member(&issued, "refresh_token")
     );
     let (status, refreshed) = site.machine("/oauth/token", media, refresh.as_bytes());
     assert_eq!(status, StatusCode::OK, "{refreshed}");
-    assert_eq!(site.agent(&bearer(member(&refreshed, "access_token"))), Ok(()));
-    assert_eq!(
-        site.agent(&bearer("not-a-token")),
-        Err(ProblemKind::Unauthorized { token: true })
-    );
+    assert_eq!(site.agent(&bearing(member(&refreshed, "access_token"))), Ok(()));
+    let refused = Err(ProblemKind::Unauthorized { token: true });
+    assert_eq!(site.agent(&bearing("not-a-token")), refused);
 
     let (status, again) = site.machine("/oauth/token", media, form.as_bytes());
     assert_eq!(
@@ -1335,8 +1334,15 @@ fn an_oauth_client_that_its_owner_approves_calls_the_site_until_a_second_use_of_
         (StatusCode::BAD_REQUEST, "invalid_grant")
     );
     assert!(
-        site.agent(&bearer(token)).is_err(),
+        site.agent(&bearing(token)).is_err(),
         "the reuse of the code revokes the grant"
+    );
+    let token = site.bearer(&mut browser, MCP);
+    site.bearer(&mut browser, MCP);
+    assert_eq!(
+        site.agent(&bearing(&token)),
+        refused,
+        "the grant changed after the token"
     );
 }
 
@@ -1396,11 +1402,11 @@ fn a_server_with_a_jwt_library_checks_its_token_with_the_key_set_of_the_site() {
 }
 
 /// Contract: when the custody of the issuer keeps its key, as a custody of a Secure Enclave does, a move leaves the key
-/// behind, and the destination rotates to a new key with no person. The CLI and the agent keep their credentials of the
-/// earlier key, and a new credential of the agent has the new key. A bearer token of the earlier key refuses: no record
-/// pins it, so the earlier key must not admit it.
+/// behind, and the destination rotates to a new key with no person. The CLI keeps its credential of the earlier key, and
+/// the agent gets a new credential of the new key. An agent credential and a bearer token of the earlier key refuse: no
+/// record holds their bytes, so the earlier key must not admit them.
 #[test]
-fn a_move_whose_issuer_key_stays_behind_keeps_each_cli_and_agent_credential() {
+fn a_move_whose_issuer_key_stays_behind_keeps_each_cli_and_no_unpinned_credential() {
     let kept = std::env::temp_dir().join(format!("rsauthnz-http-issuer-kept-{}", std::process::id()));
     std::fs::create_dir(&kept).expect("a directory");
     let kept = core::mem::DropGuard::new(kept, |dir| std::fs::remove_dir_all(dir).expect("remove test custody"));
@@ -1413,12 +1419,8 @@ fn a_move_whose_issuer_key_stays_behind_keeps_each_cli_and_agent_credential() {
     let token = site.bearer(&mut browser, MCP);
     let laptop = AgentKey::new(11);
     let (cli, cli_credential) = site.cli(&browser, &laptop);
-    let bearer = Request::get(MCP)
-        .header("authorization", format!("Bearer {token}"))
-        .body(Vec::new())
-        .expect("a request");
     site.advance(60);
-    assert_eq!(site.agent(&bearer), Ok(()), "the token serves at the source");
+    assert_eq!(site.agent(&bearing(&token)), Ok(()), "the token serves at the source");
 
     let custody = |dir: &std::path::Path| FileCustody::open(dir, Isolation::User).expect("a custody");
     let moved = site.moved("issuer-destination", custody, |build| build);
@@ -1428,7 +1430,8 @@ fn a_move_whose_issuer_key_stays_behind_keeps_each_cli_and_agent_credential() {
             .expect("a request");
         moved.signed(&key, credential, request, nonce)
     };
-    assert_eq!(moved.agent(&signed(&credential, 1)), Ok(()));
+    let refused = Err(ProblemKind::Recovery(Recovery::Refuse));
+    assert_eq!(moved.agent(&signed(&credential, 1)), refused);
     assert_eq!(moved.call(&cli, &laptop, &cli_credential), Ok(()));
     let (status, released) = moved.credential(&key, &agent, 6);
     assert_eq!(status, StatusCode::OK, "{released}");
@@ -1436,12 +1439,13 @@ fn a_move_whose_issuer_key_stays_behind_keeps_each_cli_and_agent_credential() {
         moved.agent(&signed(&decoded(member(&released, "credential")), 2)),
         Ok(())
     );
-    assert_eq!(moved.agent(&bearer), Err(ProblemKind::Unauthorized { token: true }));
+    let refused = Err(ProblemKind::Unauthorized { token: true });
+    assert_eq!(moved.agent(&bearing(&token)), refused);
 }
 
 /// Contract: a site moves its issuer key into the Secure Enclave of this Mac. The enclave takes no sealed key, so the
-/// destination makes a new issuer key in the enclave, with no person. The agent keeps its credential of the earlier key,
-/// and its next credential, which the enclave signs, serves.
+/// destination makes a new issuer key in the enclave, with no person. The next credential of the agent, which the enclave
+/// signs, serves.
 #[cfg(target_os = "macos")]
 #[test]
 fn a_site_moves_its_issuer_key_into_the_secure_enclave() {
@@ -1449,24 +1453,18 @@ fn a_site_moves_its_issuer_key_into_the_secure_enclave() {
     let (mut browser, _) = site.signed_in("alice", &Passkey::new(Algorithm::Ed25519, -8, 1));
     let key = AgentKey::new(9);
     let permissions = r#"{"resource":"test:doc-1","action":"test:doc.read"}"#;
-    let (agent, credential) = site.granted(&mut browser, &key, permissions);
+    let (agent, _) = site.granted(&mut browser, &key, permissions);
     let custody = |dir: &std::path::Path| {
         rsauthnz::custody::EnclaveCustody::open(dir, Isolation::User).expect("a custody of the enclave")
     };
     let moved = site.moved("enclave-destination", custody, |build| build);
-    let signed = |credential: &[u8], nonce: u8| {
-        let request = Request::get("https://app.example/docs/doc-1")
-            .body(Vec::new())
-            .expect("a request");
-        moved.signed(&key, credential, request, nonce)
-    };
-    assert_eq!(moved.agent(&signed(&credential, 1)), Ok(()));
     let (status, released) = moved.credential(&key, &agent, 6);
     assert_eq!(status, StatusCode::OK, "{released}");
-    assert_eq!(
-        moved.agent(&signed(&decoded(member(&released, "credential")), 2)),
-        Ok(())
-    );
+    let request = Request::get("https://app.example/docs/doc-1")
+        .body(Vec::new())
+        .expect("a request");
+    let credential = decoded(member(&released, "credential"));
+    assert_eq!(moved.agent(&moved.signed(&key, &credential, request, 2)), Ok(()));
 }
 
 /// Contract: a second server of a site starts with the custody of its issuer key. A server with another issuer key
@@ -1508,6 +1506,8 @@ mod mcp;
 #[path = "agents/web.rs"]
 mod web;
 
+// `cfg(test)` marks the helpers of the rotation tests as test code for Clippy.
+#[cfg(test)]
 #[path = "agents/rotation.rs"]
 mod rotation;
 

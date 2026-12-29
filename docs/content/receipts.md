@@ -84,8 +84,8 @@ last one.
 | `Proof` | An earlier record changed, or the site gave no proof from your last checkpoint | Keep both checkpoints as evidence, and ask the site |
 | `Cose` | The bytes changed, or they are of another site or key | Get the keys again |
 
-After an emergency [rotation of the issuer key](custody.md#rotate-the-issuer-key), drop the replaced key and get your receipts
-again. A thief of that key can sign a false one.
+After an emergency [rotation of the issuer key](custody.md#rotate-the-issuer-key), drop each earlier key and get your receipts
+again. A thief of these keys can sign a false one.
 
 ## What a receipt does not prove
 

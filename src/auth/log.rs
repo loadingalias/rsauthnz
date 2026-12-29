@@ -182,7 +182,7 @@ impl<S: Store + Journal + Clone> Auth<S> {
         let now = self.now();
         let loaded = self.signing(now).await?;
         let near = loaded.keys.near(now);
-        let keys = near.map(|entry| entry.public_key().try_into().map(PublicKey::MlDsa65EcdsaP256));
+        let keys = near.map(|(entry, _)| entry.public_key().try_into().map(PublicKey::MlDsa65EcdsaP256));
         let keys: Vec<PublicKey<'_>> = keys.collect::<Result<_, _>>().map_err(|_| Error::Issuer)?;
         Ok(cose::key_set(&keys))
     }

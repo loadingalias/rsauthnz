@@ -185,7 +185,7 @@ the site again for each session that you keep.
 
 An issuer key [rotated](custody.md#rotate-the-issuer-key). The subject is the site, and `authority` is the issuer: the site or a
 [workload issuer](workload.md). After a `routine` `rotation`, each earlier token stays valid until its end. After an `emergency`
-one, drop each token and credential of the earlier key, and read the new keys.
+one, drop each token and credential of each earlier key, and read the new keys.
 
 ### approval-requested-1
 

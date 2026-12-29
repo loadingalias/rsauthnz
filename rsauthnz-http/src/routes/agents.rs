@@ -5,7 +5,7 @@
 use core::num::NonZeroU64;
 use core::time::Duration;
 
-use http::header::CACHE_CONTROL;
+use http::header::{AUTHORIZATION, CACHE_CONTROL};
 use http::{HeaderValue, Request, Response};
 use rsauthnz::agent::{
     Child, ChildEnd, Enrollment, Finish, FirstGrant, KEY_BYTES, Pairing, Rotation, Route, Standing, UserCode, Workload,
@@ -50,6 +50,9 @@ pub const TOKEN: &str = "/oauth/token";
 
 /// The path of the introspection endpoint of the bearer bridge (RFC 7662): `/oauth/introspect`.
 pub const INTROSPECT: &str = "/oauth/introspect";
+
+/// The refusal of a token, of a short secret, or of a DPoP proof.
+const REFUSED: ProblemKind = ProblemKind::Unauthorized { token: true };
 
 /// The limits of the JSON body of a grant, an approval, or an enrollment request: one object of members, with an array of
 /// permission objects, each with an object of its budget. A string, such as the token of a hosted agent, fills at most
@@ -109,8 +112,9 @@ impl<S: Store + Journal + Clone> Routes<S> {
     /// # Errors
     ///
     /// [`ProblemKind::Unauthorized`] for a request with no signature, secret, or token, with a secret that ended, or with
-    /// a token that does not verify. Also for a DPoP proof that refuses, or a token that binds another key. The response
-    /// names the resource metadata of the site. [`Recovery::Wait`] if the store has no room for the record of a proof
+    /// a token that does not verify or that a new one replaces: after a change of the grant, or after an emergency rotation
+    /// of the issuer key. Also for a DPoP proof that refuses, or a token that binds another key. The response names the
+    /// resource metadata of the site. [`Recovery::Wait`] if the store has no room for the record of a proof
     /// now. The [`Problem`] of each other refusal.
     pub async fn agent<B: SignedBody>(
         &self,
@@ -118,7 +122,8 @@ impl<S: Store + Journal + Clone> Routes<S> {
         permissions: &[(&Id<Action>, &Id<Resource>)],
     ) -> Result<Granted, Problem> {
         let evidence = self.evidence(request).await?;
-        self.auth.agent(&evidence, permissions).await.map_err(Problem::from)
+        let checked = self.auth.agent(&evidence, permissions).await;
+        checked.map_err(|error| refused(request, error))
     }
 
     /// The scope of [`Self::agent`], also for an action that the owner limits. The route executes the operation or takes a
@@ -135,15 +140,12 @@ impl<S: Store + Journal + Clone> Routes<S> {
         permissions: &[(&Id<Action>, &Id<Resource>)],
     ) -> Result<Granted, Problem> {
         let evidence = self.evidence(request).await?;
-        self.auth
-            .agent_limited(&evidence, permissions)
-            .await
-            .map_err(Problem::from)
+        let checked = self.auth.agent_limited(&evidence, permissions).await;
+        checked.map_err(|error| refused(request, error))
     }
 
     /// The evidence of the agent of `request`: its signature, its short secret, or its token.
     async fn evidence<B: SignedBody>(&self, request: &Request<B>) -> Result<Evidence, Problem> {
-        const REFUSED: ProblemKind = ProblemKind::Unauthorized { token: true };
         if let Some(token) = dpop_token(request) {
             let resource = self.auth.resource().ok_or(REFUSED)?;
             // The URI of the request is the origin of the resource and the path: a proxy can change the authority.
@@ -859,6 +861,20 @@ fn grant_terms<const N: usize>(body: &[u8], names: [&str; N]) -> Result<([Option
         claims,
     };
     Ok((found, terms))
+}
+
+/// The problem of the refused check `error` of the agent of `request`. An OAuth client gets a new token only after `401`, so
+/// this is the answer when a new token serves: after a change of the grant, and after an emergency rotation of the issuer
+/// key.
+fn refused<B, E: core::error::Error + Send + Sync + 'static>(request: &Request<B>, error: auth::Error<E>) -> Problem {
+    match error {
+        auth::Error::Grant(grant::Error::Revision | grant::Error::IssuerRetired)
+            if request.headers().contains_key(AUTHORIZATION) =>
+        {
+            Problem::new(REFUSED, error)
+        }
+        error => error.into(),
+    }
 }
 
 /// The answer of a change that open holds can follow ([`Ack`]): `{}` when it is done, or `202` with

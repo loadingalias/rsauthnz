@@ -904,7 +904,7 @@ impl Builder {
         };
         let issuer = match (self.issuer, keys) {
             (Some(IssuerCustody(custody)), Some(keys)) => {
-                let handle = keys.signing(now).ok_or(Error::Issuer)?;
+                let handle = keys.signing(now).next().ok_or(Error::Issuer)?;
                 let (mut handle_store, grant) = (store.clone(), cli::grant());
                 let open =
                     crate::local::Authority::open(&mut handle_store, &grant, cli::authority(), handle, self.limits);
@@ -1120,7 +1120,7 @@ fn site_records(form: &[u8]) -> [Key; 3] {
 /// issuer record names the first key of the site ([`issuer_key`]), which the custody opens or makes. When `moved` has the
 /// names key of a move, it writes the check value of the new secret and that key under the seal of the secret. That key
 /// then replaces the key of `rp`, which the site secret derived. When `moved` replaces the lost keys, it rotates an issuer
-/// key that the custody does not hold: the earlier key verifies only pinned credentials. Gives the issuer record.
+/// key that the custody does not hold: each earlier key then verifies only CLI credentials. Gives the issuer record.
 #[expect(
     clippy::too_many_arguments,
     reason = "the build passes each part of the site to one start"
@@ -1182,12 +1182,16 @@ async fn site<S: Store + Journal>(
                 let key = custody.key(id, crate::crypto::Algorithm::default(), random);
                 key.await.map_err(Error::Custody)
             };
-            let (named, changed) = match read.signing(now) {
+            let mut held = true;
+            for signing in read.signing(now) {
+                held &= key(signing.id()).await?.public_key() == signing.public_key();
+            }
+            let (named, changed) = match read.next_id() {
                 None => (issuer::Keys::first(&key(first).await?), true),
-                Some(signing) if key(signing.id()).await?.public_key() == signing.public_key() => (read, false),
-                // A server with another custody refuses.
-                Some(_) => {
-                    let next = read.next_id().filter(|_| moved.lost).ok_or(Error::Issuer)?;
+                Some(_) if held => (read, false),
+                Some(next) => {
+                    // A server with another custody refuses.
+                    moved.lost.ok_or(Error::Issuer)?;
                     let rotation: [(&str, &dyn fmt::Display); 2] =
                         [("authority", &rp.authority), ("rotation", &"emergency")];
                     proposal.event(Type::IssuerRotated, &rotation);

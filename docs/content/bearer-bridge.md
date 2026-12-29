@@ -61,7 +61,8 @@ let granted = routes.agent(&request, &[(&action, &resource)]).await?;
 ```
 
 This is [the check of each agent](grants.md#check-each-request). It reads the current grant, so a revoked client refuses at its
-next request. A request with no token gets `401` with the address of the metadata, which starts the sign-in of the client.
+next request. A request with no token gets `401` with the address of the metadata, which starts the sign-in of the client. After
+the end of a token or a change of its grant, `401` makes the client refresh it.
 
 When the resource is at another host, such as `https://mcp.example/mcp`, send each `GET` of
 `/.well-known/oauth-protected-resource/mcp` at that host to the route set. The endpoint there checks the token with a

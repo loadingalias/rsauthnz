@@ -127,7 +127,7 @@ The issuer key signs the credentials of CLIs and agents, the tokens of the [brid
 | Rotation | Use | Result |
 | --- | --- | --- |
 | Routine | A planned change, such as each quarter | The new key signs after a lead of one day. The old key verifies what it signed until that ends |
-| Emergency | A key that an attacker can hold | The new key signs at once. The next check of each server refuses the old key |
+| Emergency | A key that an attacker can hold | The new key signs at once. The next check of each server refuses each earlier key, because one custody held them |
 
 1. In the authorization policy, permit your operators the action `auth::issuer::action()` on `auth::invite_resource()`.
 2. Sign the operator in, with a [fresh user verification](accounts.md#fresh-user-verification).
@@ -142,7 +142,7 @@ After an emergency rotation:
 - A CLI credential from before the time of compromise serves until its end, because the binding holds that exact credential.
   To stop it, disconnect the [CLI](cli.md).
 - A verifier outside the site gets the retired key in its next [trust snapshot](trust-snapshots.md). An auditor
-  [drops the old key](receipts.md#check-the-log).
+  [drops each earlier key](receipts.md#check-the-log).
 
 After a lost response, read `auth.issuer_keys()` before you rotate again. The record holds at most seven keys, and a routine
 rotation leaves one place for an emergency. `Error::Rotation(time)` gives the earliest time of a new attempt.

@@ -13,8 +13,8 @@
 //!   validity, and a later one ends.
 //! - **Composites.** A composite stays valid while one of its components stays accepted, because both signatures must
 //!   verify. Its evidence then names the remaining guarantee, such as post-quantum only.
-//! - **Issuer keys.** An emergency rotation of the issuer key of a site ([`crate::auth`]) adds the replaced key to the
-//!   set by its COSE Key Thumbprint, with its time of compromise. Each check of an artifact of that key then refuses,
+//! - **Issuer keys.** An emergency rotation of the issuer key of a site ([`crate::auth`]) adds each earlier key to the
+//!   set by its COSE Key Thumbprint, with its time of compromise. Each check of an artifact of these keys then refuses,
 //!   except a credential that a record pins and that the key signed before the time of compromise, such as the
 //!   credential of a CLI binding ([`Retired::issuer_accepts`]).
 //! - **Paths to enroll again.** A recovery code is a keyed digest, so it depends on no public-key algorithm, and it

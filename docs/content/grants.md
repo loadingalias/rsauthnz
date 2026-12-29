@@ -102,7 +102,7 @@ let scope = routes.agent(&request, &[(&action, &resource)]).await?;
 
 | Answer to the agent | Cause | What the agent does |
 | --- | --- | --- |
-| `401` | The request has no signature | Sign it |
+| `401` | The request has no signature, or its token or short secret ended or names an earlier form of the grant | Sign it, or get a new token or secret |
 | `403`, type `#budget-spent` | The cost is over the rest of the budget | Wait for the next window, or ask the owner |
 | Each other `403` | The credential or the grant ended or changed, or the grant does not name the action | Ask for a new credential one time. If that refuses with the type `#grant-ended`, ask the owner for a new grant |
 | `503` | The site is busy, or its store lost its records a moment ago | Sign the request again after `Retry-After` |
