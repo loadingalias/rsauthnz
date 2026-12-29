@@ -38,8 +38,9 @@ impl Grantor {
         settle: Settle,
         seconds: u64,
     ) -> Result<(Option<Hold>, Option<Proposal>), Error> {
-        let (store, operation) = (&mut self.world.site.node.memory, operation(name));
-        let settled = hold::settle(store, &operation, settle, application(), at(seconds), Limits::default());
+        let (site, operation) = (&mut self.world.site, operation(name));
+        let (store, random, now) = (&mut site.node.memory, &mut site.random, at(seconds));
+        let settled = hold::settle(store, &operation, settle, application(), now, random, Limits::default());
         ready(settled).map_err(refused)
     }
 

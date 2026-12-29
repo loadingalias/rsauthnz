@@ -265,13 +265,14 @@ fn a_hold_of_a_child_counts_in_its_parent_and_the_revocation_of_the_parent_waits
         }
     };
     assert_eq!(pending(&mut grantor, 35), [held]);
-    let store = &mut grantor.world.site.node.memory;
+    let site = &mut grantor.world.site;
     let settled = hold::settle(
-        store,
+        &mut site.node.memory,
         &operation,
         Settle::Capture,
         Principal::Human(alice()),
         at(36),
+        &mut site.random,
         Limits::default(),
     );
     let (_, proposal) = ready(settled).map_err(refused).expect("a capture");

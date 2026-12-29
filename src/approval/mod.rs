@@ -167,9 +167,6 @@ const DENIED_FORM: &str = "rsauthnz.approval.denied.2";
 const OWNER_SLOT_FORM: &str = "rsauthnz.approval.owner-slot.1";
 const COOL_DOWN_FORM: &str = "rsauthnz.approval.cool-down.1";
 
-/// The domain of the operation identity of an approval.
-const OPERATION_FORM: &str = "rsauthnz.approval.operation.2";
-
 /// The actions of the audit records of a request, of an approval, of an approval with the possible-clone signal, of a
 /// denial, and of the end of the requests that serve nothing.
 const REQUEST_ACTION: &str = "approval.request";
@@ -1126,9 +1123,7 @@ impl Approvals {
     /// gets no approval, and the others still do. Its proposal reads each approved instance, the identity of the agent,
     /// the grant and each grant above a child, the policy version, the account revision of the owner, the credential
     /// record, and the retired set, so a change of each before the commit refuses it. It writes the credential record when
-    /// its counter advances. Its operation identity is a digest of the challenge, so two approvals of one set commit at
-    /// most once, and a server looks up a lost reply by it. Two sets that hold one instance read it at one version, so it
-    /// gets one approval.
+    /// its counter advances. Two approvals of one instance read it at one version, so it gets one approval.
     /// Its audit names the owner and the request `[challenge, [[id, nonce, digest], …]]` of the approved instances, with
     /// the action `rsauthnz:approval.approve`, or `rsauthnz:approval.approve.possible-clone` when the signature counter
     /// of the passkey did not advance. The receipts ([`Approved`]) are valid only after the accepted commit.
@@ -1161,7 +1156,7 @@ impl Approvals {
     ///   [`Error::Transition`] for the proposal, and [`Failure::Store`] if a read fails.
     #[expect(
         clippy::too_many_arguments,
-        reason = "the store, the relying party, the set, the assertion, the policy, the time, and the driver are each one input of one approval"
+        reason = "the store, the relying party, the set, the assertion, the policy, the time, the generator, and the driver are each one input of one approval"
     )]
     pub async fn approve<S: Store>(
         &self,
@@ -1171,6 +1166,7 @@ impl Approvals {
         assertion: &Assertion,
         policy: &(impl Policy + ?Sized),
         now: Reading,
+        random: &mut ChaCha20Rng,
         driver: &mut Driver,
     ) -> Result<(Proposal, Plan, Vec<Approved>), Failure<S::Error>> {
         let (authority, limits) = (&self.grants.authority, self.grants.limits);
@@ -1273,7 +1269,7 @@ impl Approvals {
             ])
         });
         let value = Value::Array(vec![Value::Bytes(&challenge), Value::Array(instances.collect())]);
-        let mut proposal = Proposal::new(self.operation(&challenge), audit, &value, limits)?;
+        let mut proposal = Proposal::new(OperationId::random(random), audit, &value, limits)?;
         proposal.decided = Some(agent);
         let ancestors = ancestors.into_iter();
         [
@@ -1308,9 +1304,8 @@ impl Approvals {
     /// `now`. One commit writes the denial at the key of each one that is still pending until its end, ends its slots,
     /// and writes the cool-down record of the agent until [`COOL_DOWN`] after `now`. One that ended gets no denial. Its
     /// proposal reads each denied instance and its slots at their versions, so an approval and a denial of one instance
-    /// commit at most once together, and the cool-down record at its version, or its absence. Its operation identity
-    /// is a digest of the denied instances and their versions, so a server looks up a lost reply by it. Its audit names
-    /// the owner and the denied instances, with the action `rsauthnz:approval.deny`.
+    /// commit at most once together, and the cool-down record at its version, or its absence. Its audit names the owner
+    /// and the denied instances, with the action `rsauthnz:approval.deny`.
     ///
     /// Cost class: [`Verify`](crate::limits::Class::Verify). One keyed read of each instance, at most
     /// [`PENDING_MAX`], one keyed read of the cool-down record, and the commit.
@@ -1329,6 +1324,7 @@ impl Approvals {
         owner: &Id<Human>,
         ids: &[InstanceId],
         now: Reading,
+        random: &mut ChaCha20Rng,
     ) -> Result<(Proposal, Plan), Failure<S::Error>> {
         listed(ids).ok_or(Error::Set)?;
         let latest = now.latest()?;
@@ -1352,7 +1348,7 @@ impl Approvals {
         let audit = Audit::of(Principal::Human(owner.clone()), DENY_ACTION, now);
         let denied = held.iter().map(|(placed, _)| Value::Bytes(placed.id().as_bytes()));
         let value = Value::Array(denied.collect());
-        let mut proposal = Proposal::new(self.denial(&held), audit, &value, self.grants.limits)?;
+        let mut proposal = Proposal::new(OperationId::random(random), audit, &value, self.grants.limits)?;
         proposal.decided = Some(agent.clone());
         let previous = cooling.as_ref().map(|record| &record.version);
         let until = Duration::from_secs(now.estimate().saturating_add(COOL_DOWN).as_secs());
@@ -1525,13 +1521,6 @@ impl Approvals {
         Ok(())
     }
 
-    /// The operation identity of the approval of the set with the challenge `challenge`: the SHA-256 digest of
-    /// `["rsauthnz.approval.operation.2", authority, challenge]`.
-    fn operation(&self, challenge: &[u8; 32]) -> OperationId {
-        let authority = self.grants.authority.to_cbor();
-        OperationId::of([Value::Text(OPERATION_FORM), authority, Value::Bytes(challenge)])
-    }
-
     /// The key of the instance `id`: [`Kind::Approval`] with the SHA-256 digest of `[PENDING_FORM, authority, id]`.
     fn key(&self, id: &InstanceId) -> Key {
         let authority = self.grants.authority.to_cbor();
@@ -1616,16 +1605,6 @@ impl Approvals {
     fn cool_down_key(&self, agent: &Id<Agent>) -> Key {
         let authority = self.grants.authority.to_cbor();
         Kind::Approval.form_key([Value::Text(COOL_DOWN_FORM), authority, agent.to_cbor()])
-    }
-
-    /// The operation identity of the denial of `held`: the SHA-256 digest of `["rsauthnz.approval.denied.2", authority,
-    /// [version, …]]`, with the coordinate of the version of each record, which has the digest of its data. It differs from
-    /// the identity of their approval, so the lookup of a lost reply gives the outcome of the operation that the server
-    /// sent.
-    fn denial(&self, held: &[(Placed, AuthorityVersion)]) -> OperationId {
-        let versions = held.iter().map(|(_, version)| Value::Bytes(version.coordinate()));
-        let authority = self.grants.authority.to_cbor();
-        OperationId::of([Value::Text(DENIED_FORM), authority, Value::Array(versions.collect())])
     }
 
     /// The version of the record `data` that replaces the version `previous`: its count, plus one.

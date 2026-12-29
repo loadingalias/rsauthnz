@@ -7,7 +7,6 @@ use rsauthnz::id::Purpose;
 use rsauthnz::local::CLI_LIFETIME;
 use rsauthnz::session_binding::{self, Challenge, Connection, KeyExchange, Material, Negotiated, to_be_signed};
 use rsauthnz::transition::Recovery;
-use rsauthnz_conformance::suite::Fault;
 
 use super::*;
 

@@ -421,6 +421,13 @@ impl Granted {
         self.grants().any(limits)
     }
 
+    /// The key of the turn of an operation that the owner limits with a budget or an approval, or `None` with no limit:
+    /// the grant of the owner. A child also charges the budgets of its ancestors, so it shares their turn.
+    pub(crate) fn turn(&self) -> Option<&Key> {
+        let (grant, _) = self.chain.first().unwrap_or(&self.grant);
+        (self.budgeted() || self.needs_approval()).then_some(grant)
+    }
+
     /// Whether the scope charges exactly the cost that the approval of `operation` shows. With no budget, the scope or
     /// the operation can state no cost.
     pub(crate) fn charges(&self, operation: &Operation) -> bool {

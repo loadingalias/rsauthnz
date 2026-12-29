@@ -3,7 +3,7 @@
 use alloc::vec;
 use core::time::Duration;
 
-use super::{Auth, Error, site_id};
+use super::{Auth, Error, PROPOSALS_MAX, site_id};
 use crate::approval::Operation;
 use crate::authz::Granted;
 use crate::cbor::Value;
@@ -13,7 +13,7 @@ use crate::id::{Agent, Id, Principal};
 use crate::session::Access;
 use crate::store::driver::Plan;
 use crate::store::{Journal, Store};
-use crate::transition::{self, OperationId};
+use crate::transition::{self, OperationId, Recovery};
 
 impl<S: Store + Journal + Clone> Auth<S> {
     /// Takes the hold of the typed operation `operation` of `scope` under the identity `id`, until `deadline` after now,
@@ -45,26 +45,26 @@ impl<S: Store + Journal + Clone> Auth<S> {
         operation: &Operation,
         deadline: Duration,
     ) -> Result<Hold, Error<<S as Store>::Error>> {
-        let now = self.now();
         // An executed operation and a hold never share an identity.
         let request = Value::Array(vec![Value::Text("hold"), Value::Bytes(operation.form())]);
-        let checked = self.admit(scope, operation).await;
-        match checked.and_then(|()| Ok(scope.hold(id.clone(), request.clone(), deadline, now)?)) {
-            Ok((proposal, hold)) => {
-                match self.take(None, now).await?.commit(proposal, Plan::default(), now).await {
-                    Ok(receipt) if receipt.is_first() => return Ok(hold),
-                    // The void came before the hold, which thus counts nothing.
-                    Err(Error::Transition(transition::Error::Voided)) => {
-                        let settlement = Settlement::Voided;
-                        return Ok(Hold { settlement, ..hold });
-                    }
-                    earlier => _ = earlier?,
-                }
+        let mut taken = None;
+        let propose = |scope: &Granted, id, request: Value<'_>, now| {
+            let (proposal, hold) = scope.hold(id, request, deadline, now)?;
+            taken = Some(hold);
+            Ok::<_, grant::Error>(proposal)
+        };
+        let committed = self.perform(scope, id, operation, request, propose).await;
+        match (committed, taken) {
+            (Ok(receipt), Some(hold)) if receipt.is_first() => Ok(hold),
+            // The void came before the hold, which thus counts nothing.
+            (Err(Error::Transition(transition::Error::Voided)), Some(hold)) => {
+                let settlement = Settlement::Voided;
+                Ok(Hold { settlement, ..hold })
             }
-            Err(refused) => _ = self.repeated(scope, id, request, operation, refused).await?,
+            // An earlier call of the identity committed first, so the store gives the hold.
+            (Ok(_), _) => Ok(self.hold_outcome(id).await?.ok_or(grant::Error::NoHold)?),
+            (Err(refused), _) => Err(refused),
         }
-        // An earlier call of the identity committed first, so the store gives the hold.
-        Ok(self.hold_outcome(id).await?.ok_or(grant::Error::NoHold)?)
     }
 
     /// Captures the hold of `operation` after the application committed its effect: the hold becomes a charge. Only the
@@ -76,8 +76,7 @@ impl<S: Store + Journal + Clone> Auth<S> {
     /// # Errors
     ///
     /// [`Error::Grant`] with [`grant::Error::NoHold`] when the store holds no hold of the operation, and with
-    /// [`grant::Error::Settled`] after a void. The errors of [`Auth::slot`] and [`Slot::commit`](super::Slot::commit),
-    /// such as a conflict with a concurrent void.
+    /// [`grant::Error::Settled`] after a void. The errors of [`Auth::slot`] and [`Slot::commit`](super::Slot::commit).
     pub async fn capture(&self, operation: &OperationId) -> Result<Hold, Error<<S as Store>::Error>> {
         let captured = self.settle(operation, Settle::Capture).await?;
         Ok(captured.ok_or(grant::Error::NoHold)?)
@@ -91,13 +90,14 @@ impl<S: Store + Journal + Clone> Auth<S> {
     /// reply. When the store holds no hold of the operation, the void closes the operation identity and gives `None`: a
     /// late hold of the operation then counts nothing ([`hold::settle`]).
     ///
-    /// Cost class: [`Mutate`](crate::limits::Class::Mutate). Two reads and one commit.
+    /// Cost class: [`Mutate`](crate::limits::Class::Mutate). Two reads and one commit, again for each charge of the window
+    /// that commits first.
     ///
     /// # Errors
     ///
     /// [`Error::Grant`] with [`grant::Error::Settled`] after a capture, and with [`grant::Error::NoHold`] when an
     /// operation that is not a hold has the identity. The errors of [`Auth::slot`] and
-    /// [`Slot::commit`](super::Slot::commit), such as a conflict with the hold or a charge of the window at the same time.
+    /// [`Slot::commit`](super::Slot::commit).
     pub async fn void(
         &self,
         operation: &OperationId,
@@ -157,13 +157,21 @@ impl<S: Store + Journal + Clone> Auth<S> {
         operation: &OperationId,
         settle: Settle,
     ) -> Result<Option<Hold>, Error<<S as Store>::Error>> {
-        let now = self.now();
-        let actor = Principal::Workload(site_id());
-        let (hold, proposal) = hold::settle(&mut self.store(), operation, settle, actor, now, self.limits()).await?;
-        if let Some(proposal) = proposal {
-            let mut slot = self.take(None, now).await?;
-            slot.commit(proposal, Plan::default(), now).await?;
+        let mut slot = self.slot().await?;
+        for _ in 0..PROPOSALS_MAX {
+            let (now, actor) = (self.now(), Principal::Workload(site_id()));
+            let (store, _, random) = slot.parts();
+            let settled = hold::settle(store, operation, settle.clone(), actor, now, random, self.limits());
+            let (hold, proposal) = settled.await?;
+            let Some(proposal) = proposal else {
+                return Ok(hold);
+            };
+            match slot.commit(proposal, Plan::default(), now).await {
+                // Another settlement or a charge of the window committed first, so the next pass reads them again.
+                Err(Error::Outcome(Recovery::Restart)) => {}
+                committed => return committed.map(|_| hold),
+            }
         }
-        Ok(hold)
+        Err(Error::Outcome(Recovery::Restart))
     }
 }

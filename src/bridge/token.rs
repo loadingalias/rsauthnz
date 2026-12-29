@@ -58,11 +58,8 @@ const TOKEN: &str = "bridge.token";
 const REFRESH: &str = "bridge.refresh";
 const REUSE: &str = "bridge.reuse";
 
-/// The domains of the operation identities of an exchange and of a second use of a code or a refresh token.
-const TOKEN_FORM: &str = "rsauthnz.bridge.token.1";
-/// The domain of the operation identity of a token from an ID-JAG, and of the share of its replay record.
+/// The domain of the share of the replay record of an ID-JAG.
 const ID_JAG_FORM: &str = "rsauthnz.bridge.id-jag.1";
-const REUSE_FORM: &str = "rsauthnz.bridge.reuse.1";
 
 /// The name of the form of a refresh family record, and the domain of its key.
 const FAMILY_FORM: &str = "rsauthnz.bridge.refresh.1";
@@ -447,8 +444,8 @@ impl Bridge {
     ///
     /// For `authorization_code`, the code is open: a code that was used gives [`Exchange::Reused`]. Then the code is of
     /// the client, `redirect_uri` is the redirect URI of the code, and the digest of the code verifier is the code
-    /// challenge (RFC 7636). The proposal writes the code again as used, and makes the refresh family of the client
-    /// agent. Its operation identity is a digest of the code, so two exchanges of one code commit at most once.
+    /// challenge (RFC 7636). The proposal reads the code at its version, writes it again as used, and makes the refresh
+    /// family of the client agent, so two exchanges of one code commit at most once.
     ///
     /// For `refresh_token`, the tag of the refresh token verifies with the refresh key of the bridge, and its family is
     /// an open family of the client. A token of an earlier generation gives [`Exchange::Reused`], which revokes the
@@ -460,8 +457,8 @@ impl Bridge {
     /// only audience of the grant. The token names the authority, the audience of the resource, the client agent, its
     /// owner, and the revision of its grant, with the purpose [`purpose`] and no `cnf` key. It ends at the earlier of
     /// [`grant::LIFETIME_DEFAULT`] after its issue and the grant deadline. `driver` gives its serial, and `random` the
-    /// identifier of a new refresh family and the operation identity of a refresh. The proposal reads the identity, the grant, and the policy version, and writes the issuance
-    /// record of the token. Its audit names the agent and its owner.
+    /// identifier of a new refresh family and the operation identity. The proposal reads the identity, the grant, and the
+    /// policy version, and writes the issuance record of the token. Its audit names the agent and its owner.
     ///
     /// Cost class: [`Verify`](crate::limits::Class::Verify). One HMAC-SHA256 tag of a refresh token, one keyed lookup,
     /// one read of two keys, and the commit.
@@ -584,9 +581,8 @@ impl Bridge {
         };
         if code.used {
             let read = Dependency::Version(key.clone(), record.version.clone());
-            let operation = operation(REUSE_FORM, authority, &value);
             return self
-                .reused(store, operation, &key, Some(read), end, holder, Error::Code, now)
+                .reused(store, &key, Some(read), end, holder, Error::Code, now, random)
                 .await;
         }
         (*code.client == *client.id).ok_or(Error::Code)?;
@@ -601,7 +597,7 @@ impl Bridge {
         (form_valid && challenged == code.challenge).ok_or(Error::Verifier)?;
         let (grant, reads) = self.granted(store, &client.id, holder, policy, latest).await?;
         let resource = self.target(resource, &grant).ok_or(Error::Target)?;
-        let operation = operation(TOKEN_FORM, authority, &value);
+        let operation = OperationId::random(random);
         let request = Value::Array(vec![
             authority.to_cbor(),
             Value::Bytes(key.as_bytes()),
@@ -677,7 +673,7 @@ impl Bridge {
     /// writes the client agent under `anchor`, the anchor of the agents of the owner, and its grant, with the token.
     ///
     /// Each commit inserts the replay records of the ID-JAG, of the client assertion, and of the proof, so each serves
-    /// one token request. Its operation identity is a digest of the `jti`.
+    /// one token request.
     ///
     /// Cost class: [`Mutate`](crate::limits::Class::Mutate). The reads of the grant, and of a policy decision for each
     /// permission of a pre-approval.
@@ -741,7 +737,7 @@ impl Bridge {
             agent: &agent,
             owner,
         };
-        let operation = operation(ID_JAG_FORM, authority, &id_jag.jti);
+        let operation = OperationId::random(random);
         let request = Value::Array(vec![
             authority.to_cbor(),
             Value::Bytes(&id_jag.jti),
@@ -930,9 +926,8 @@ impl Bridge {
         (*family.client == *client.id).ok_or(Error::Refresh)?;
         if generation < family.generation {
             // No read of the family: a refresh at the same time, also by a thief, does not make the revocation conflict.
-            let operation = operation(REUSE_FORM, authority, &head);
             return self
-                .reused(store, operation, &key, None, end, family.holder(), Error::Refresh, now)
+                .reused(store, &key, None, end, family.holder(), Error::Refresh, now, random)
                 .await;
         }
         (generation == family.generation).ok_or(Error::Refresh)?;
@@ -1150,22 +1145,21 @@ impl Bridge {
     /// The second use of a code or of a refresh token of an earlier generation, whose record at `key` ends at `end` and
     /// names the client agent of `holder`: the proposal that ends the client agent, its entry, and its grant, and
     /// `error`, the answer to the client. `read` is the read of the record of a code, so that revocation commits only
-    /// while the code is open. The operation identity `operation` is a digest of the code or of the head of the token,
-    /// so two second uses of one commit at most once.
+    /// while the code is open.
     #[expect(
         clippy::too_many_arguments,
-        reason = "the store, the operation, the key, the read, the end, the client agent, the answer, and the time are each one input of one revocation"
+        reason = "the store, the key, the read, the end, the client agent, the answer, the time, and the generator are each one input of one revocation"
     )]
     async fn reused<S: Store>(
         &self,
         store: &mut S,
-        operation: OperationId,
         key: &Key,
         read: Option<Dependency>,
         end: Duration,
         holder: Party<'_>,
         error: Error,
         now: Reading,
+        random: &mut ChaCha20Rng,
     ) -> Result<Exchange, Failure<S::Error>> {
         let (identity_key, grant_key) = self.keys(holder);
         let [identity, record_of_grant] = store
@@ -1177,7 +1171,7 @@ impl Bridge {
         let entry_key = grant::entry_key(authority, holder.owner, holder.agent);
         let entry = store.read(&entry_key).await.map_err(Failure::Store)?;
         let request = Value::Array(vec![authority.to_cbor(), Value::Bytes(key.as_bytes())]);
-        let mut proposal = self.proposal(operation, REUSE, &request, holder, now)?;
+        let mut proposal = self.proposal(OperationId::random(random), REUSE, &request, holder, now)?;
         if let Some(read) = read {
             proposal.read(read)?;
         }
@@ -1610,10 +1604,4 @@ impl Bridge {
             Value::Bytes(head),
         ])
     }
-}
-
-/// The operation identity of the domain `form` for the code or the token head `value` of `authority`: the SHA-256
-/// digest of `[form, authority, value]`.
-fn operation(form: &str, authority: &Id<crate::id::Authority>, value: &[u8]) -> OperationId {
-    OperationId::of([Value::Text(form), authority.to_cbor(), Value::Bytes(value)])
 }

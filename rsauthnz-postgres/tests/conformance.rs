@@ -33,6 +33,9 @@ use tokio::time::timeout;
 #[path = "../../tests/passkey/authenticator.rs"]
 #[expect(dead_code, reason = "the erasure uses a part of the test authenticator of the core")]
 mod authenticator;
+#[cfg(test)]
+#[path = "../../tests/support/budget.rs"]
+mod budget;
 #[path = "../../tests/support/clock.rs"]
 mod clock;
 #[path = "../../rspostgres/tests/cluster/mod.rs"]
@@ -496,6 +499,12 @@ fn postgresql_19_keeps_an_erasure_also_after_a_restore() {
 #[test]
 fn postgresql_19_ends_an_agent_that_asks_during_its_revocation() {
     with_bindings(19, async |make| revocation::journey(make()).await);
+}
+
+/// Contract: the PostgreSQL binding keeps the promise of the parallel operations of one budget.
+#[test]
+fn postgresql_19_commits_each_parallel_operation_of_one_budget_while_the_budget_has_room() {
+    with_bindings(19, async |make| budget::journey(make()).await);
 }
 
 /// Contract: a commit on one server that took its position in the audit log and has not landed holds back a reader. No

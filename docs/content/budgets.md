@@ -45,8 +45,7 @@ an [`OperationId`](../../src/transition/mod.rs) that names this one operation, s
 commits one time, and with another operation it refuses.
 
 - A cost over the rest of the window refuses with `403` and the type `#budget-spent`, before any effect.
-- Two charges of one budget at the same time can conflict. Then one of them gets `409` and charges nothing. The agent signs
-  the request again.
+- Charges of one budget at the same time take turns. Each one commits while the budget has room.
 - **For an effect outside your store**, such as a call to a payment provider,
   [run the effect](operation-approval.md#execute-the-operation-in-your-route) after `execute`. A failed effect keeps its charge,
   so the agent never spends more than the limit.

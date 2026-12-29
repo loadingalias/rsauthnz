@@ -30,6 +30,8 @@ use core::time::Duration;
 
 use alloc::vec::Vec;
 
+use rscrypto::ChaCha20Rng;
+
 use super::{Error, Failure, budget};
 use crate::cbor::{self, Value};
 use crate::id::{Agent, AuthorityVersion, Human, Id, Principal, Unit, cost_to_cbor};
@@ -349,7 +351,8 @@ pub enum Settle {
 ///
 /// It gives the hold after the settlement, or `None` after a void of no hold, and the proposal to commit on a driver.
 /// After a settlement of the same kind that committed before, it gives the same hold and no proposal, so nothing commits
-/// again. A settlement of the other kind refuses.
+/// again. A settlement of the other kind refuses. The proposal has a random identity: the recovery of a lost reply can
+/// close it, and a later settlement must commit.
 ///
 /// Cost class: [`Verify`](crate::limits::Class::Verify). Two reads.
 ///
@@ -365,6 +368,7 @@ pub async fn settle<S: Store>(
     settle: Settle,
     actor: Principal,
     now: Reading,
+    random: &mut ChaCha20Rng,
     limits: Limits,
 ) -> Result<(Option<Hold>, Option<Proposal>), Failure<S::Error>> {
     let key = key(operation);
@@ -379,7 +383,7 @@ pub async fn settle<S: Store>(
     };
     let request = Value::Array(vec![Value::Bytes(operation.as_bytes()), reference]);
     let audit = Audit::of(actor, action, now);
-    let mut proposal = Proposal::new(settlement_id(operation, action), audit, &request, limits)?;
+    let mut proposal = Proposal::new(OperationId::random(random), audit, &request, limits)?;
     let retention = store.declaration().retention.outcome.max(DEADLINE_MAX);
     let end = Some(now.latest()?.saturating_add(retention));
     let Some(record) = record else {
@@ -439,16 +443,6 @@ pub async fn settle<S: Store>(
 fn writes(record: &Record) -> Result<u64, Error> {
     let coordinate: [u8; 8] = record.version.coordinate().try_into().map_err(|_| Error::Record)?;
     Ok(u64::from_be_bytes(coordinate))
-}
-
-/// The identity of the settlement `action` of the hold of `operation`: the SHA-256 digest of `["rsauthnz.hold.4",
-/// action, operation]`. A repeated settlement has the same identity, so the store answers it from its outcome record.
-fn settlement_id(operation: &OperationId, action: &str) -> OperationId {
-    OperationId::of([
-        Value::Text(FORM),
-        Value::Text(action),
-        Value::Bytes(operation.as_bytes()),
-    ])
 }
 
 /// The acknowledgement of a revocation, a grant change, or a policy change that open holds can follow. It reads the

@@ -16,7 +16,6 @@ use rsauthnz::auth::issuer::Rotation;
 use rsauthnz::event::{self, EVENTS_MAX, Push, Receiver, TYPES};
 use rsauthnz::id::Principal;
 use rsauthnz::store::Retention;
-use rsauthnz_conformance::suite::Fault;
 use rsauthnz_http::bridge::KEY_SET;
 use rsauthnz_http::routes::TRANSMITTER_METADATA;
 use rsauthnz_policy::{Change, Rules, Tuple};

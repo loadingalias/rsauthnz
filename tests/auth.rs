@@ -3,6 +3,8 @@
 #[path = "passkey/authenticator.rs"]
 #[expect(dead_code, reason = "the short path uses a part of the test authenticator")]
 mod authenticator;
+#[path = "support/budget.rs"]
+mod budget;
 #[path = "support/clock.rs"]
 mod clock;
 #[path = "support/credential.rs"]
@@ -16,6 +18,9 @@ mod held;
 mod person;
 #[path = "support/revocation.rs"]
 mod revocation;
+#[path = "../bench/tenant.rs"]
+#[expect(dead_code, reason = "the budget has a clock of its own")]
+mod tenant;
 #[path = "support/vault.rs"]
 mod vault;
 
@@ -34,8 +39,9 @@ use rsauthnz::recovery::Code;
 use rsauthnz::session::{IDENTIFIER_CHARS, Identifier, Opened};
 use rsauthnz::store::{Journal, Store};
 use rsauthnz::time::{Reading, ReadingSource};
+use rsauthnz::transition::Recovery;
 use rsauthnz_conformance::memory::{Memory, Schedule};
-use rsauthnz_conformance::suite::Fault;
+use rsauthnz_conformance::suite::{Fault, Subject as _};
 use rscrypto::ChaCha20Rng;
 
 use authenticator::{Get, Passkey, Registration};
@@ -383,6 +389,38 @@ fn an_erasure_deletes_the_person_from_the_store_also_after_a_restore() {
 #[test]
 fn an_agent_that_asks_cannot_delay_its_own_end() {
     ready(revocation::journey(Memory::new(Schedule::None)));
+}
+
+/// Contract: the memory binding keeps the promise of the parallel operations of one budget.
+#[test]
+fn each_parallel_operation_of_one_budget_commits_while_the_budget_has_room() {
+    ready(budget::journey(Memory::new(Schedule::None)));
+}
+
+/// Contract: an operation whose reply the store loses, and then the start that looks it up, keeps its unknown outcome.
+/// The site sends it one time and charges it one time. The same request of the agent then gets the first receipt.
+#[test]
+fn an_operation_with_a_lost_reply_stays_unknown_and_charges_one_time() {
+    let site = ready(budget::Payers::new(Memory::new(Schedule::None)));
+    let (id, typed) = (budget::identity("lost"), budget::operation());
+    let mut scope = ready(site.scope(0, "wide"));
+    // Whether the receipt is the first one.
+    let mut execute = async || {
+        let receipt = site.servers[0].execute(&mut scope, &id, &typed).await?;
+        Ok(receipt.is_first())
+    };
+    site.held.pass(1);
+    site.held.inner.inject_application(Fault::LostResponse);
+    let mut lost: Pin<Box<dyn Future<Output = _>>> = Box::pin(execute());
+    assert_eq!(poll(&mut lost), None, "the driver starts again");
+    site.held.inner.inject(Fault::CrashBeforeCommit);
+    site.held.open();
+    assert_eq!(poll(&mut lost), Some(Err(Error::Outcome(Recovery::Lookup))));
+    drop(lost);
+    assert_eq!(site.held.sent().iter().filter(|sent| **sent == id).count(), 1);
+    assert_eq!(ready(site.sums()), [1, 0]);
+    assert_eq!(ready(execute()), Ok(false), "the first receipt");
+    assert_eq!(ready(site.sums()), [1, 0]);
 }
 
 /// Contract: an erasure whose server stops at any commit leaves the account complete or erased. When it is

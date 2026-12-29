@@ -238,6 +238,31 @@ fn an_agent_asks_its_owner_who_approves_with_a_passkey_and_the_operation_consume
     assert_eq!(unknown.0, StatusCode::CONFLICT);
 }
 
+/// Contract: an approval or a denial that a crash of the store stops before its commit changes nothing, and the next try
+/// of the owner commits. Otherwise the owner cannot decide until the request ends.
+#[test]
+fn a_decision_that_a_crash_stops_before_its_commit_commits_at_the_next_try() {
+    let site = publishing("decision-crash");
+    let passkey = Passkey::new(Algorithm::Ed25519, -8, 1);
+    let (mut alice, handle) = site.signed_in("alice", &passkey);
+    let key = AgentKey::new(9);
+    let (_, credential) = site.granted(&mut alice, &key, PERMISSIONS);
+    site.advance(60);
+    let [approved, denied] = [1, 2].map(|nonce| {
+        let asked = site.ask(&key, &credential, &nonce.to_string(), 0, nonce);
+        site.cards(&mut alice, &asked)
+    });
+    let (approve, challenge) = approval(&approved);
+    let assertion = Get::new(&passkey, RP_ID, ORIGIN, challenge, handle).json();
+    let denial = format!(r#"{{"set":"{}"}}"#, member(&denied, "set"));
+    for (path, body) in [(&*approve, &*assertion), ("/approvals/deny", denial.as_bytes())] {
+        site.routes.auth().store().inject_application(Fault::CrashBeforeCommit);
+        let (status, _) = site.send(&mut alice, "POST", path, body);
+        assert_eq!(status, StatusCode::CONFLICT, "{path}");
+        site.post(&mut alice, path, body);
+    }
+}
+
 /// Contract: an owner finds each operation and each grant request that waits for their decision, with no identity from the
 /// agent, and with what the review of each one shows. Another account finds none. An approval, a denial, and the end
 /// of an operation each end its wait.

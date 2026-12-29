@@ -186,15 +186,16 @@ impl Grantor {
         seconds: u64,
     ) -> Result<(Proposal, Plan, Vec<Approved>), approval::Error> {
         let approvals = Approvals::new(self.grants.clone());
-        let node = &mut self.world.site.node;
+        let site = &mut self.world.site;
         let approve = approvals.approve(
-            &mut node.memory,
-            &self.world.site.rp,
+            &mut site.node.memory,
+            &site.rp,
             set,
             assertion,
             &self.policy,
             at(seconds),
-            &mut node.driver,
+            &mut site.random,
+            &mut site.node.driver,
         );
         ready(approve).map_err(|failure| match failure {
             approval::Failure::Refused(error) => error,
@@ -234,7 +235,8 @@ impl Grantor {
         seconds: u64,
     ) -> Result<(Proposal, Plan), approval::Error> {
         let approvals = Approvals::new(self.grants.clone());
-        let deny = approvals.deny(&mut self.world.site.node.memory, owner, ids, at(seconds));
+        let site = &mut self.world.site;
+        let deny = approvals.deny(&mut site.node.memory, owner, ids, at(seconds), &mut site.random);
         ready(deny).map_err(|failure| match failure {
             approval::Failure::Refused(error) => error,
             approval::Failure::Store(error) => panic!("the read failed: {error}"),

@@ -24,7 +24,8 @@ let builder = builder.drivers(NonZeroUsize::new(8).ok_or("no driver")?).admissio
 | `budget` | None | The commits over time: `burst` at once, and one more in each `interval` |
 
 A request over a limit gets `503` with `Retry-After: 1` and `{"recovery":"restart"}`, before the store does work for it. A
-check of a session or of an agent request takes no driver, so these limits never refuse it.
+check of a session or of an agent request takes no driver, so these limits never refuse it. The operations of one grant with
+a budget or an approval take turns, one driver at a time, so a burst of one agent leaves the other drivers to other people.
 
 [Check a host at its limits](host-limits.md) shows how the examples stay available under a flood.
 

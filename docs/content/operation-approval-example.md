@@ -75,7 +75,6 @@ seconds after its start.
 | --- | --- |
 | Over the rest of the current week | `403`, before any approval |
 | Over the threshold, with no approval for this amount and payee | `403` with the approval page. An approval of another payment stays |
-| At the same time as another payment of the agent | `409` for one of the two, which charged nothing. Send it again |
 
 The bank pays each payment identity at most one time. After a lost answer, the same payment with the same identity gets the
 first answer again. Each `pay` command draws a new identity and prints it, so a second command is a second payment.

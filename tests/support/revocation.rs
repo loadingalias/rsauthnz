@@ -15,6 +15,8 @@ use rsauthnz::crypto::Algorithm;
 use rsauthnz::grant::{Approval, Draft, Permission};
 use rsauthnz::id::Id;
 use rsauthnz::limits::{Limits, SignatureBudget};
+use rsauthnz::session::Access;
+use rsauthnz::store::{Journal, Store};
 use rsauthnz_conformance::suite::Subject;
 use rscrypto::ChaCha20Rng;
 
@@ -24,6 +26,18 @@ use super::credential::{keypair, trusted};
 use super::erasure::{sign_in, sign_up};
 use super::held::Held;
 use super::vault::Vault;
+
+/// The session of the new account "alice".
+pub(crate) async fn owner<S: Store + Journal + Clone>(auth: &Auth<S>) -> Access {
+    let name = Name::new("alice").expect("a name");
+    let passkey = Passkey::new(Algorithm::Ed25519, -8, 0xa1);
+    sign_up(auth, &name, &passkey).await;
+    let account = auth.relying_party().find(&mut auth.store(), &name).await;
+    let handle = account.expect("a read").expect("the account").handle().to_bytes();
+    let opened = sign_in(auth, &passkey, handle).await.expect("a sign-in");
+    let (access, _) = auth.session(opened.session.identifier()).await.expect("the session");
+    access
+}
 
 /// Contract: an agent cannot delay its own end with its requests. A grant request of the agent commits between the read
 /// and the commit of the revocation, and the revocation commits at its first attempt. Then no request of the agent
@@ -40,15 +54,7 @@ pub(crate) async fn journey<S: Subject>(store: S) {
     clock.advance(10);
     store.set_clock(clock.now());
 
-    let (name, passkey) = (
-        Name::new("alice").expect("a name"),
-        Passkey::new(Algorithm::Ed25519, -8, 0xa1),
-    );
-    sign_up(&auth, &name, &passkey).await;
-    let account = auth.relying_party().find(&mut auth.store(), &name).await;
-    let handle = account.expect("a read").expect("the account").handle().to_bytes();
-    let opened = sign_in(&auth, &passkey, handle).await.expect("a sign-in");
-    let (access, _) = auth.session(opened.session.identifier()).await.expect("the session");
+    let access = owner(&auth).await;
     let (public, secret) = keypair(9);
     let code = auth.agent_offer(&access, None).await.expect("a pairing code");
     let pairing = Pairing {

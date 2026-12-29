@@ -14,7 +14,7 @@ run web the_records_with_an_end_stay_within_their_limit_at_the_commit_budget
 
 run operation-approval a_flood_of_approval_verifications_stays_in_its_share_and_keeps_no_state
 run operation-approval an_approval_of_another_owner_keeps_its_latency_during_a_flood_of_verifications
-run operation-approval concurrent_payments_of_one_agent_charge_only_the_payments_that_commit
+run operation-approval concurrent_payments_of_one_agent_each_pay_while_the_budget_has_room
 
 run native-agent a_flood_of_forged_signatures_keeps_no_state_and_another_agent_keeps_its_latency
 run native-agent a_flood_of_forged_tokens_keeps_no_state_and_another_assistant_keeps_its_latency
@@ -38,23 +38,23 @@ Two more runs check the store:
 
 - 20 sign-ins in each second for 90 minutes keep at most 294,640 records with an end. After the last end, only the head of the
   audit log stays.
-- 8 concurrent processes of one agent charge one budget. A payment commits one time or refuses with `409`, and the spent sum is the sum
-  of the committed payments.
+- 8 concurrent processes of one agent charge one budget. Each payment with room commits one time, none conflicts, and the spent sum
+  is the sum of the committed payments.
 
 `cargo xtask test` checks two more limits on each computer. The request after the 64 that wait gets `503` at once, while a page still
 serves. A shutdown answers each request in flight and then stops.
 
 ## The last results
 
-Release builds on Ubuntu 26.04 with 16 Graviton4 vCPUs (EC2 `c8g.4xlarge`), 2026-12-26. Each value is one run, so it is no
-performance claim. No run on Windows is recorded.
+Release builds on Ubuntu 26.04 with 16 Graviton4 vCPUs (EC2 `c8g.4xlarge`), 2026-12-26, and the payments on 2026-12-29. Each
+value is one run, so it is no performance claim. No run on Windows is recorded.
 
 | Run | Refusals (99th percentile) | Legitimate requests during the flood (99th percentile) |
 | --- | --- | --- |
 | Malformed input | 3.3 ms | — |
 | Sign-ins | 4.2 ms | 100 of 100 sign-ins, 2.5 ms |
 | Approvals | 4.7 ms | 100 of 100 approvals, 2.0 ms |
-| Concurrent payments | 421 of 800 conflicted | 379 of 800 paid, 2.7 ms |
+| Concurrent payments | — | 800 of 800 paid, 2.6 ms. With room for 400, exactly 400 paid |
 | Forged signatures | — | 80 of 80 reads, 7.3 ms |
 | Forged tokens | — | 80 of 80 reads, 4.6 ms |
 | Forged TLS sessions | — | 80 of 80 readings, 2.1 ms |

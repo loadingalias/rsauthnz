@@ -221,7 +221,7 @@ async fn two_concurrent_payments_cannot_both_spend_the_last_unit_of_the_budget()
         assert_eq!(answer.expect("an answer"), paid("10.00"));
     }
 
-    // The test holds the one commit driver, so each payment usually charges the same sum before either commits.
+    // The test holds the one commit driver, so both payments wait at one time.
     let held = site.bank.routes().auth().slot().await.expect("the one driver");
     let mut twice = |agent: Agent| {
         let payment = payment(&mut random, "80.00");
@@ -240,12 +240,9 @@ async fn two_concurrent_payments_cannot_both_spend_the_last_unit_of_the_budget()
         1,
         "{answers:?}"
     );
-    // The other one conflicts at its commit, or, when it read the sum after the commit, refuses at its charge. Its
-    // second try finds no room.
-    let refused = answers.iter().filter(|(first, again)| {
-        matches!(first, Answer::Refused(StatusCode::CONFLICT | StatusCode::FORBIDDEN, _))
-            && matches!(again, Answer::Refused(StatusCode::FORBIDDEN, _))
-    });
+    // The other one reads the budget after that commit, so it finds no room, as its second try does.
+    let refused = |answer: &Answer| matches!(answer, Answer::Refused(StatusCode::FORBIDDEN, _));
+    let refused = answers.iter().filter(|(first, again)| refused(first) && refused(again));
     assert_eq!(refused.count(), 1, "{answers:?}");
     assert_eq!(site.spent().await, 10_000);
 }

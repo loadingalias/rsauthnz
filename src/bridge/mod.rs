@@ -657,8 +657,7 @@ async fn join<S: Store>(
         .read_keys([&store::floor_key(), insert.key()])
         .await
         .map_err(Failure::Store)?;
-    // A spent value refuses here: the commit of a request with the operation identity of an earlier one gives its
-    // earlier outcome, which releases nothing.
+    // The commit gives only a conflict for a spent value, so the refusal that names it is here.
     spent.is_none().ok_or(used)?;
     let floor = floor.ok_or(used)?;
     let end = store::driver::record::floor_end(&floor.data).ok_or(used)?;

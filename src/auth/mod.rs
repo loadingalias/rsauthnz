@@ -11,8 +11,9 @@
 //!   the rules of several application servers, so a pool adds no rule to the commit protocol. A request that finds no
 //!   free driver waits in a queue of [`Admission::waiting_max`] places, and at that limit it refuses with
 //!   [`Error::Overload`]. A sign-in and an approval also take a place of their passkey, at most
-//!   [`Admission::share_max`]. A store with one writer has a pool of one. A request holds no driver while the custody
-//!   of the issuer signs or makes a key, so a custody that waits, such as a key service, delays no other commit.
+//!   [`Admission::share_max`]. The operations of one owner grant with a budget or an approval take turns, one driver at a
+//!   time. A store with one writer has a pool of one. A request holds no driver while the custody of the issuer signs or
+//!   makes a key, so a custody that waits, such as a key service, delays no other commit.
 //! - **Entropy.** `Auth` takes one root generator ([`Builder::random`], by default [`random::system`](crate::random::system)). It derives the
 //!   generator of each driver and of each request from it with [`ChaCha20Rng::child`], so one seed replays the whole
 //!   stack. In a copy of the process that a fork made, each draw refuses with [`Error::Fork`], so a child never repeats
@@ -196,6 +197,10 @@ const RAISE_INTERVAL: Duration = Duration::from_secs(1);
 /// The most checks of one identifier in one request. The commit of a use can conflict with another request of the
 /// browser. The second check then commits again, and the third one reads the result.
 const CHECKS_MAX: u32 = 3;
+
+/// The most proposals of one operation of a budget. A conflict shows that another operation changed the budget first, and
+/// the operations of one server take turns, so only the other servers can bring an operation to this limit.
+const PROPOSALS_MAX: u32 = 32;
 
 /// Who can sign up.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -834,6 +839,7 @@ impl Builder {
                 driver,
                 random,
                 raised: None,
+                turn: None,
             };
             start(&mut driven, now).await?;
             free.push(driven);
@@ -1360,7 +1366,18 @@ impl<S: Store + Journal + Clone> Auth<S> {
     }
 
     async fn take(&self, share: Option<&[u8]>, now: Reading) -> Result<Slot<'_, S>, Error<<S as Store>::Error>> {
-        let (driven, share) = self.inner.pool.acquire(share).await.map_err(|_| Error::Overload)?;
+        self.queue(share, None, now).await
+    }
+
+    /// A slot for the only request of this server that has the turn `turn`.
+    async fn queue(
+        &self,
+        share: Option<&[u8]>,
+        turn: Option<&Key>,
+        now: Reading,
+    ) -> Result<Slot<'_, S>, Error<<S as Store>::Error>> {
+        let acquired = self.inner.pool.acquire(share, turn).await;
+        let (driven, share) = acquired.map_err(|_| Error::Overload)?;
         let mut slot = Slot {
             auth: self,
             driven: Some(driven),

@@ -1077,17 +1077,15 @@ impl<S: Store + Journal + Clone> Auth<S> {
         // The checks of the call come first, so the owner approves no call that cannot run.
         let request = self.api_request(&link, &mut grant, (call.method, call.url, None));
         let mut request = request.await?;
-        // The charge reads its window with the driver in hand, so the parallel calls on one driver do not conflict.
-        let mut slot = self.slot().await?;
+        // The charge reads its window in its turn, so the parallel calls on this server do not conflict.
+        let mut slot = self.queue(None, scope.turn(), self.now()).await?;
         let unit = Id::new(PROVIDER, "call").expect("a valid identifier");
-        let (mut store, now) = (self.store(), self.now());
-        scope.charge(&mut store, &unit, 1, now).await?;
+        let ((store, ..), now) = (slot.parts(), self.now());
+        scope.charge(store, &unit, 1, now).await?;
         if scope.needs_approval() {
             let (approvals, operation) = (self.approvals(), operation(&call, unit)?);
-            if let Err(refused) = approvals.consume(&mut store, &mut scope, &operation, now).await {
-                // The request to the owner takes its own driver.
-                drop(slot);
-                return Err(self.ask(&scope, &operation, refused.into()).await);
+            if let Err(refused) = approvals.consume(store, &mut scope, &operation, now).await {
+                return Err(self.ask(&mut slot, &scope, &operation, refused.into()).await);
             }
         }
         let operation = OperationId::random(&mut self.random()?);

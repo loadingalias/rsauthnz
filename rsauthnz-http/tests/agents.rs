@@ -53,7 +53,7 @@ use rsauthnz::store::{Capacity, Profile, Store as _};
 use rsauthnz::time::{Reading, ReadingSource};
 use rsauthnz::transition::{OperationId, Recover as _, Recovery};
 use rsauthnz_conformance::memory::{self, Memory, Schedule};
-use rsauthnz_conformance::suite::Subject as _;
+use rsauthnz_conformance::suite::{Fault, Subject as _};
 use rsauthnz_http::{Problem, ProblemKind, Routes, add_signature, signature_draft};
 use rscodec::base64::Profile::Url;
 use rscrypto::ChaCha20Rng;
@@ -1333,6 +1333,40 @@ fn an_oauth_client_that_its_owner_approves_calls_the_site_until_a_second_use_of_
         site.agent(&bearer(token)).is_err(),
         "the reuse of the code revokes the grant"
     );
+}
+
+/// Contract: a code exchange, or the revocation after a second use of a code or of a refresh token, that a crash of the
+/// store stops before its commit commits at the next request. Otherwise the client loses its code, and a stolen token
+/// keeps its grant.
+#[test]
+fn a_token_request_that_a_crash_stops_before_its_commit_commits_at_the_next_try() {
+    for reused in ["code", "refresh_token"] {
+        let site = Site::new(&format!("crash-{reused}"));
+        let (mut browser, _) = site.signed_in("alice", &Passkey::new(Algorithm::Ed25519, -8, 1));
+        let token = |form: &str| site.machine("/oauth/token", "application/x-www-form-urlencoded", form.as_bytes());
+        let crashed = |form: &str| {
+            site.routes.auth().store().inject_application(Fault::CrashBeforeCommit);
+            assert_ne!(token(form).0, StatusCode::OK);
+            token(form)
+        };
+        let code = site.token_form(&mut browser, MCP);
+        let (status, issued) = crashed(&code);
+        assert_eq!(status, StatusCode::OK, "{issued}");
+        let refresh = format!(
+            "grant_type=refresh_token&refresh_token={}&client_id={CLIENT}",
+            member(&issued, "refresh_token")
+        );
+        let (status, refreshed) = token(&refresh);
+        assert_eq!(status, StatusCode::OK, "{refreshed}");
+        let (status, again) = crashed(if reused == "code" { &code } else { &refresh });
+        assert_eq!(
+            (status, member(&again, "error")),
+            (StatusCode::BAD_REQUEST, "invalid_grant")
+        );
+        let field = format!("Bearer {}", member(&refreshed, "access_token"));
+        let request = Request::get(MCP).header("authorization", field).body(Vec::new());
+        assert!(site.agent(&request.expect("a request")).is_err(), "{reused}");
+    }
 }
 
 /// Contract: a resource server with a common JWT library checks its token with the ES256 key set that the metadata of

@@ -6,7 +6,7 @@ use alloc::boxed::Box;
 use alloc::format;
 use alloc::vec::Vec;
 
-use super::{Auth, Error};
+use super::{Auth, Error, PROPOSALS_MAX, Slot};
 use crate::account::{FRESH_MAX, Fresh};
 use crate::approval::{
     self, Approvals, Approved, Ask, Asked, Instance, InstanceId, LIFETIME_MAX, Operation, Set, Status, Type, Waiting,
@@ -19,7 +19,8 @@ use crate::passkey::Assertion;
 use crate::session::Access;
 use crate::store::driver::Plan;
 use crate::store::{Journal, Store};
-use crate::transition::{OperationId, Receipt};
+use crate::time::Reading;
+use crate::transition::{OperationId, Proposal, Receipt, Recovery};
 
 impl<S: Store + Journal + Clone> Auth<S> {
     /// The approvals of the grants of the `Auth`.
@@ -125,9 +126,9 @@ impl<S: Store + Journal + Clone> Auth<S> {
         let now = self.now();
         // The verification takes a place of its passkey, so a flood of one passkey leaves places for each other one.
         let mut slot = self.take(Some(assertion.id()), now).await?;
-        let (store, driver, _) = slot.parts();
+        let (store, driver, random) = slot.parts();
         let approvals = self.approvals();
-        let approve = approvals.approve(store, &self.inner.rp, set, assertion, policy, now, driver);
+        let approve = approvals.approve(store, &self.inner.rp, set, assertion, policy, now, random, driver);
         let (mut proposal, plan, approved) = approve.await?;
         proposal.client = Some(access.session().client());
         let account = access.session().account();
@@ -154,9 +155,9 @@ impl<S: Store + Journal + Clone> Auth<S> {
     pub async fn approval_deny(&self, access: &Access, ids: &[InstanceId]) -> Result<(), Error<<S as Store>::Error>> {
         let now = self.now();
         let mut slot = self.take(None, now).await?;
-        let (store, _, _) = slot.parts();
+        let (store, _, random) = slot.parts();
         let owner = access.session().account();
-        let (mut proposal, plan) = self.approvals().deny(store, owner, ids, now).await?;
+        let (mut proposal, plan) = self.approvals().deny(store, owner, ids, now, random).await?;
         proposal.client = Some(access.session().client());
         slot.commit(proposal, plan, now).await?;
         Ok(())
@@ -286,9 +287,13 @@ impl<S: Store + Journal + Clone> Auth<S> {
     /// [`Receipt::is_first`] is `true`: then it runs at most one time. For an effect in a store of the application, use
     /// [`Auth::hold`].
     ///
+    /// Operations at the same time each pay while the budget has room. The operations of one owner grant on this server take
+    /// turns. When an operation of another server changed the budget first, the call reads the budget again and proposes
+    /// again. That conflict committed nothing. A lost reply is an unknown outcome, and the call repeats nothing.
+    ///
     /// Cost class: [`Mutate`](crate::limits::Class::Mutate). The read of [`Granted::charge`], and one commit. An approval adds
-    /// the read of [`Approvals::consume`]. A refusal adds one read, and a request to the owner adds the reads and the
-    /// commit of [`Approvals::request`].
+    /// the read of [`Approvals::consume`]. Each conflict with another operation adds the same reads and one commit. A refusal
+    /// adds one read, and a request to the owner adds the reads and the commit of [`Approvals::request`].
     ///
     /// # Errors
     ///
@@ -297,61 +302,75 @@ impl<S: Store + Journal + Clone> Auth<S> {
     /// [`Approvals::request`], such as [`approval::Error::Denied`]. [`Error::Transition`] with
     /// [`Error::Reuse`](crate::transition::Error::Reuse) when another operation has the identity, and with
     /// [`Error::Cost`](crate::transition::Error::Cost) for a permission with a budget and a type with no cost field. The
-    /// errors of [`Auth::slot`] and [`Slot::commit`](super::Slot::commit), such as a conflict with a concurrent operation
-    /// of the window. [`Error::Store`] if a read fails.
+    /// errors of [`Auth::slot`] and [`Slot::commit`](super::Slot::commit), such as a conflict with a change of the grant.
+    /// [`Error::Store`] if a read fails.
     pub async fn execute(
         &self,
         scope: &mut Granted,
         id: &OperationId,
         operation: &Operation,
     ) -> Result<Receipt, Error<<S as Store>::Error>> {
-        let (request, now) = (Value::Bytes(operation.form()), self.now());
-        let checked = self.admit(scope, operation).await;
-        match checked.and_then(|()| Ok(scope.propose(id.clone(), request.clone(), now)?)) {
-            Ok(proposal) => self.take(None, now).await?.commit(proposal, Plan::default(), now).await,
-            Err(refused) => self.repeated(scope, id, request, operation, refused).await,
-        }
+        let request = Value::Bytes(operation.form());
+        self.perform(scope, id, operation, request, Granted::propose).await
     }
 
-    /// Charges the cost of `operation` to the budgets of `scope`, and consumes its approval when it needs one.
-    pub(super) async fn admit(
+    /// Commits the operation `id` of `scope` once, with the proposal that `propose` makes of the request `request`, the
+    /// charge of the cost of `operation`, and the approval that it needs. It gives the receipt of the first commit, or it
+    /// asks the owner to approve `operation` ([`Self::ask`]).
+    pub(super) async fn perform<E>(
         &self,
         scope: &mut Granted,
-        operation: &Operation,
-    ) -> Result<(), Error<<S as Store>::Error>> {
-        let (mut store, now) = (self.store(), self.now());
-        scope.clear();
-        if let Some((unit, cost)) = operation.cost() {
-            scope.charge(&mut store, unit, cost, now).await?;
-        }
-        if scope.needs_approval() {
-            self.approvals().consume(&mut store, scope, operation, now).await?;
-        }
-        Ok(())
-    }
-
-    /// The receipt of the first commit of the operation `id` of `scope` with the request `request`, after `refused`
-    /// refused it: the first commit can have taken the last units or the approval. With no such commit, it gives
-    /// `refused`, or it asks the owner to approve `operation` ([`Self::ask`]).
-    pub(super) async fn repeated(
-        &self,
-        scope: &Granted,
         id: &OperationId,
-        request: Value<'_>,
         operation: &Operation,
-        refused: Error<<S as Store>::Error>,
-    ) -> Result<Receipt, Error<<S as Store>::Error>> {
-        if let Some(first) = self.store().outcome(id).await.map_err(Error::Store)? {
-            let repeated = scope.proposal(id.clone(), None, request, self.now())?;
-            return Ok(first.answer(repeated.operation())?);
+        request: Value<'_>,
+        mut propose: impl FnMut(&Granted, OperationId, Value<'_>, Reading) -> Result<Proposal, E>,
+    ) -> Result<Receipt, Error<<S as Store>::Error>>
+    where
+        Error<<S as Store>::Error>: From<E>,
+    {
+        let mut slot = self.queue(None, scope.turn(), self.now()).await?;
+        let mut refused = None;
+        for _ in 0..PROPOSALS_MAX {
+            let now = self.now();
+            let checked = async {
+                let (store, ..) = slot.parts();
+                scope.clear();
+                if let Some((unit, cost)) = operation.cost() {
+                    scope.charge(store, unit, cost, now).await?;
+                }
+                if scope.needs_approval() {
+                    self.approvals().consume(store, scope, operation, now).await?;
+                }
+                Ok(propose(scope, id.clone(), request.clone(), now)?)
+            };
+            let proposal = match checked.await {
+                Ok(proposal) => proposal,
+                Err(error) => {
+                    // The first commit of the operation can have taken the last units or the approval.
+                    if let Some(first) = slot.parts().0.outcome(id).await.map_err(Error::Store)? {
+                        let repeated = scope.proposal(id.clone(), None, request, now)?;
+                        return Ok(first.answer(repeated.operation())?);
+                    }
+                    return Err(self.ask(&mut slot, scope, operation, error).await);
+                }
+            };
+            // The budget and the approval did not change, so the conflict is on another record of the check.
+            if refused.as_ref() == Some(&*scope) {
+                break;
+            }
+            match slot.commit(proposal, Plan::default(), now).await {
+                Err(Error::Outcome(Recovery::Restart)) => refused = Some(scope.clone()),
+                committed => return committed,
+            }
         }
-        Err(self.ask(scope, operation, refused).await)
+        Err(Error::Outcome(Recovery::Restart))
     }
 
-    /// [`Error::Waiting`] after a request to the owner of `scope` for the approval of `operation`, when `refused` is the
-    /// absence of that approval. It gives each other error of the request, or `refused`.
+    /// [`Error::Waiting`] after a request in `slot` to the owner of `scope` for the approval of `operation`, when `refused`
+    /// is the absence of that approval. It gives each other error of the request, or `refused`.
     pub(super) async fn ask(
         &self,
+        slot: &mut Slot<'_, S>,
         scope: &Granted,
         operation: &Operation,
         refused: Error<<S as Store>::Error>,
@@ -364,7 +383,6 @@ impl<S: Store + Journal + Clone> Auth<S> {
         }
         let asked = async {
             let now = self.now();
-            let mut slot = self.take(None, now).await?;
             let (store, _, random) = slot.parts();
             let approvals = self.approvals();
             let request = approvals.request(store, scope, operation, LIFETIME_MAX, now, random);

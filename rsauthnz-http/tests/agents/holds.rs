@@ -244,3 +244,21 @@ fn a_policy_change_waits_for_each_open_hold_of_the_earlier_version() {
     ready(auth.capture(&open.operation)).expect("a capture");
     assert_eq!(ready(auth.policy_pending()), Ok(Ack::Done));
 }
+
+/// Contract: a void or a capture settles its hold also when a crash of the store stops its first commit. Otherwise the
+/// budget keeps the amount, and each revocation waits for the hold.
+#[test]
+fn a_settlement_whose_first_commit_a_crash_stops_settles_the_hold() {
+    let shop = Shop::new(publishing("hold-crash"));
+    let auth = shop.auth();
+    let [voided, captured] = [1, 2].map(|nonce| {
+        let hold = shop.hold(nonce, &format!("release-{nonce}"), 10).expect("a hold");
+        hold.operation
+    });
+    auth.store().inject_application(Fault::CrashBeforeCommit);
+    let hold = ready(auth.void(&voided, refusal("refusal:crash"))).expect("a void");
+    assert_eq!(hold.map(|hold| hold.settlement), Some(Settlement::Voided));
+    auth.store().inject_application(Fault::CrashBeforeCommit);
+    let hold = ready(auth.capture(&captured)).expect("a capture");
+    assert_eq!(hold.settlement, Settlement::Captured);
+}

@@ -2,8 +2,10 @@
 //!
 //! Each driver of the pool is an independent committer on its own handle of the store, under the rules of several
 //! application servers, so the pool adds no rule to the commit protocol. A request takes a free driver, or it waits in
-//! a queue of at most [`Admission::waiting_max`] places. A free driver goes to the first waiting request. The pool waits
-//! with wakers only, so it runs on any executor.
+//! a queue of at most [`Admission::waiting_max`] places. The pool waits with wakers only, so it runs on any executor.
+//!
+//! Requests that change one record take turns: one of them at a time has a driver, so they do not conflict, and a burst
+//! of them leaves the other drivers to other requests. A free driver goes to the first waiting request whose turn it is.
 
 use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, VecDeque};
@@ -17,6 +19,7 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 use rscrypto::ChaCha20Rng;
 
 use crate::store::driver::Driver;
+use crate::transition::Key;
 
 /// The admission limits of the commits of an [`Auth`](super::Auth).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -52,6 +55,8 @@ pub(super) struct Driven<S> {
     pub(super) random: ChaCha20Rng,
     /// The estimate of the latest raise of the clock record by this driver.
     pub(super) raised: Option<Duration>,
+    /// The turn of the request that has the driver.
+    pub(super) turn: Option<Key>,
 }
 
 #[derive(Debug)]
@@ -63,10 +68,12 @@ pub(super) struct Pool<S> {
 #[derive(Debug)]
 struct State<S> {
     free: Vec<Driven<S>>,
-    /// The waiting requests, first in first out.
+    /// The waiting requests, first in first out. While a driver is free, each one waits for its turn.
     waiting: VecDeque<Waiter>,
     /// The drivers that went to a waiting request that did not take it yet.
     granted: Vec<(u64, Driven<S>)>,
+    /// The turn of each request that has a driver.
+    turns: Vec<Key>,
     /// The number of the next waiting request.
     next: u64,
     /// The requests of each share key.
@@ -78,7 +85,15 @@ struct State<S> {
 #[derive(Debug)]
 struct Waiter {
     id: u64,
+    turn: Option<Key>,
     waker: Option<Waker>,
+}
+
+impl<S> State<S> {
+    /// Whether no request has the turn `turn`.
+    fn is_free(&self, turn: Option<&Key>) -> bool {
+        turn.is_none_or(|turn| !self.turns.contains(turn))
+    }
 }
 
 impl<S> Pool<S> {
@@ -88,6 +103,7 @@ impl<S> Pool<S> {
                 free,
                 waiting: VecDeque::new(),
                 granted: Vec::new(),
+                turns: Vec::new(),
                 next: 0,
                 shares: BTreeMap::new(),
                 commit_next: Duration::ZERO,
@@ -101,8 +117,13 @@ impl<S> Pool<S> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// A free driver, after a wait in the queue when none is free. The request first takes a place of the key `share`.
-    pub(super) async fn acquire(&self, share: Option<&[u8]>) -> Result<(Driven<S>, Option<Share<'_, S>>), Overload> {
+    /// A free driver, after a wait in the queue when none is free or when another request has the turn `turn`. The request
+    /// first takes a place of the key `share`.
+    pub(super) async fn acquire(
+        &self,
+        share: Option<&[u8]>,
+        turn: Option<&Key>,
+    ) -> Result<(Driven<S>, Option<Share<'_, S>>), Overload> {
         let (id, share) = {
             let mut state = self.lock();
             if let Some(key) = share {
@@ -114,9 +135,11 @@ impl<S> Pool<S> {
                 pool: self,
                 key: key.into(),
             });
-            if state.waiting.is_empty()
-                && let Some(driven) = state.free.pop()
+            if state.is_free(turn)
+                && let Some(mut driven) = state.free.pop()
             {
+                state.turns.extend(turn.cloned());
+                driven.turn = turn.cloned();
                 return Ok((driven, share));
             }
             if state.waiting.len() >= self.limits.waiting_max {
@@ -125,7 +148,11 @@ impl<S> Pool<S> {
             }
             let id = state.next;
             state.next = state.next.wrapping_add(1);
-            state.waiting.push_back(Waiter { id, waker: None });
+            state.waiting.push_back(Waiter {
+                id,
+                turn: turn.cloned(),
+                waker: None,
+            });
             (id, share)
         };
         // A request that stops waiting gives its place, or its driver, to the next one.
@@ -135,11 +162,10 @@ impl<S> Pool<S> {
         Ok((driven, share))
     }
 
-    /// A free driver, or `None` when no driver is free or a request waits. It never waits, so a caller that holds a
-    /// driver of the pool can call it.
+    /// A free driver, or `None` when no driver is free. It never waits, so a caller that holds a driver of the pool can
+    /// call it.
     pub(super) fn idle(&self) -> Option<Driven<S>> {
-        let mut state = self.lock();
-        state.waiting.is_empty().then(|| state.free.pop()).flatten()
+        self.lock().free.pop()
     }
 
     fn poll_grant(&self, id: u64, context: &Context<'_>) -> Poll<Driven<S>> {
@@ -167,12 +193,18 @@ impl<S> Pool<S> {
         }
     }
 
-    /// Gives `driven` to the first waiting request, or keeps it free.
-    pub(super) fn release(&self, driven: Driven<S>) {
+    /// Ends the turn of `driven`, and gives it to the first waiting request whose turn is free, or keeps it free.
+    pub(super) fn release(&self, mut driven: Driven<S>) {
         let waker = {
             let mut state = self.lock();
-            match state.waiting.pop_front() {
+            let ended = driven.turn.take();
+            state.turns.retain(|turn| Some(turn) != ended.as_ref());
+            let mut waiting = state.waiting.iter();
+            let next = waiting.position(|waiter| state.is_free(waiter.turn.as_ref()));
+            match next.and_then(|at| state.waiting.remove(at)) {
                 Some(waiter) => {
+                    state.turns.extend(waiter.turn.clone());
+                    driven.turn = waiter.turn;
                     state.granted.push((waiter.id, driven));
                     waiter.waker
                 }
