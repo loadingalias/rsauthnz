@@ -172,13 +172,12 @@ fn a_signed_request_gives_the_evidence_that_the_grant_check_takes() {
     let (mut grantor, credential, profile) = granted();
     let read = signed(&Sent::read(), 2, credential.as_bytes(), LIFETIME_DEFAULT, 40);
     let evidence = accept(&profile, &mut grantor.world.site.node.memory, &read, 41).expect("the evidence");
-    let (action, resource) = (action("repo.read"), resource("repo-x"));
+    let named = [(&action("repo.read"), &resource("repo-x"))];
     let check = authz::check_agent(
         &grantor.grants,
         &mut grantor.world.site.node.memory,
         &evidence,
-        &action,
-        &resource,
+        &named,
         &grantor.policy,
         at(41),
     );
@@ -615,12 +614,11 @@ fn a_full_share_or_store_refuses_and_a_forged_request_takes_no_room() {
 
 /// The commit of the operation `id` of the agent of `checked` at `seconds`, with the proposal of its pending scope.
 fn commit(grantor: &mut Grantor, checked: Checked, id: &str, seconds: u64) -> Result<Outcome, Error> {
-    let (action, resource) = (action("repo.read"), resource("repo-x"));
+    let named = [(&action("repo.read"), &resource("repo-x"))];
     let check = checked.check_agent(
         &grantor.grants,
         &mut grantor.world.site.node.memory,
-        &action,
-        &resource,
+        &named,
         &grantor.policy,
         at(seconds),
     );

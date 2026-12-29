@@ -32,30 +32,24 @@ another unit or period, it starts at zero. `agents()` gives the current sum in
 ## Charge the cost
 
 Give the [type of the operation](operation-approval.md#declare-a-type-of-operation) a cost field. Then
-[`auth.execute`](operation-approval.md#ask-the-owner-in-your-route) charges the cost of what your route executes, and the owner
-approves each operation over the threshold.
-
-An operation with no type can have no approval. State its cost yourself, never a cost that the agent claims:
+[`auth.execute`](operation-approval.md#execute-the-operation-in-your-route) charges the cost of what your route executes, and
+the owner approves each operation over the threshold:
 
 ```rust
-use rsauthnz::{cbor::Value, store::driver::Plan};
-
-let mut scope = routes.agent_limited(&request, &action, &resource).await?;
-auth.charge(&mut scope, &unit, cents).await?;
-let now = auth.now();
-let proposal = scope.propose(operation, Value::Bytes(form), now)?;
-auth.slot().await?.commit(proposal, Plan::default(), now).await?;
+let mut scope = routes.agent_limited(&request, &[(&action, &resource)]).await?;
+let receipt = auth.execute(&mut scope, &id, &operation).await?;
 ```
 
-`operation` is an [`OperationId`](../../src/transition/mod.rs) that names this one operation, such as a payment ID of the
-agent. `form` is its content. One identity commits one time, and with another content it refuses.
+Build the operation, with its cost, from the values that the route executes, never from a cost that the agent claims. `id` is
+an [`OperationId`](../../src/transition/mod.rs) that names this one operation, such as a payment ID of the agent. One identity
+commits one time, and with another operation it refuses.
 
 - A cost over the rest of the window refuses with `403` and the type `#budget-spent`, before any effect.
 - Two charges of one budget at the same time can conflict. Then one of them gets `409` and charges nothing. The agent signs
   the request again.
-- **For an effect outside your store**, such as a call to a payment provider, commit the charge first. Then
-  [run the effect](operation-approval.md#ask-the-owner-in-your-route). A failed effect keeps its charge, so the agent never
-  spends more than the limit.
+- **For an effect outside your store**, such as a call to a payment provider,
+  [run the effect](operation-approval.md#execute-the-operation-in-your-route) after `execute`. A failed effect keeps its charge,
+  so the agent never spends more than the limit.
 
 ## Hold the amount for an effect in your database
 
@@ -66,12 +60,11 @@ until you settle the hold. A capture makes it a charge. A void gives it back, so
 2. Take the hold right before your transaction:
 
    ```rust
-   let approval = instance.as_ref().map(|instance| (instance, &approved));
-   let hold = auth.hold(&mut scope, operation.clone(), request, &unit, cost, DEADLINE_DEFAULT, approval).await?;
+   let hold = auth.hold(&mut scope, &id, &operation, DEADLINE_DEFAULT).await?;
    ```
 
-   `DEADLINE_DEFAULT` is 60 seconds. The most is 300 seconds. `approval` is `None`, or the instance that the agent names and
-   the [typed operation](operation-approval.md#declare-a-type-of-operation) that you execute.
+   `DEADLINE_DEFAULT` is 60 seconds. The most is 300 seconds. As `execute` does, `hold` asks the owner to approve an operation
+   that needs it. An operation with no cost can hold too.
 3. If `hold.settlement` is `Settlement::Open`, run one transaction. Check `hold.deadline` by the clock of your database, and
    write the effect and a receipt. Keep the fields of the hold in the receipt, because the hold ends after its settlement.
 4. If the effect did not commit, commit a refusal. Give the receipt and the refusal the same unique key, the operation
@@ -80,9 +73,9 @@ until you settle the hold. A capture makes it a charge. A void gives it back, so
 
    ```rust
    if released {
-       auth.capture(&operation).await?;
+       auth.capture(&id).await?;
    } else {
-       auth.void(&operation, Refusal::new(b"refusal:release-7")?).await?;
+       auth.void(&id, Refusal::new(b"refusal:release-7")?).await?;
    }
    ```
 
@@ -93,7 +86,7 @@ Obey these rules:
   For each other one, commit the refusal and then void it.
 - **Void each operation that you refuse**, also when you do not know its hold. A hold that arrives later is then
   `Settlement::Voided`, and counts nothing.
-- **After a lost reply, make the same call again.** It gives the first outcome. `auth.hold_outcome(&operation)` gives it too.
+- **After a lost reply, make the same call again.** It gives the first outcome. `auth.hold_outcome(&id)` gives it too.
   Never use another identity for the same operation.
 
 A backend in another process makes these calls through [`rsauthnz_http::Backend`](backend.md).
@@ -126,8 +119,8 @@ An action with a budget or an approval needs a commit. So these paths refuse it:
 
 ## Lost answers and restore
 
-- **A lost answer of a charge.** The commit can have charged the budget. `auth.store().outcome(&operation).await?` gives the
-  operation if it committed. Never charge again under another identity.
+- **A lost answer of a charge.** The commit can have charged the budget. Execute the same operation again with the same `id`,
+  which charges nothing twice. Never charge again under another identity.
 - **A restore** can lose charges whose effects stay in the world. So each window that started before the restore refuses each
   charge until it ends. For a limit of the whole grant, the owner revokes the grant and gives a new one.
 - **A new budget in the first seconds after a start or a restore** gets `503`. Send the grant again.

@@ -1,88 +1,23 @@
-//! The approval routes of the route set ([`rsauthnz::approval`]): the request of an agent for the approval of one
-//! operation and its status, and the review, the passkey approval, and the denial of a set of operations by the owner
+//! The approval routes of the route set ([`rsauthnz::approval`]): the status of an operation that waits for its approval,
+//! for its agent, and the review, the passkey approval, and the denial of a set of operations by the owner
 //! of the agent. The grant request of an agent with no credential, its status, and the review, the approval, and the
 //! denial of its owner. The list of what waits for the decision of an owner.
 
-use http::{Request, Response, StatusCode};
+use http::Request;
 use rsauthnz::approval::{
-    self, Ask, Asked, FIELDS_MAX, FieldKind, FieldValue, HTTPS_BYTES_MAX, Instance, InstanceId, Operation, PENDING_MAX,
-    Set, Status, Type,
+    self, Ask, Asked, FieldKind, FieldValue, Instance, InstanceId, Operation, PENDING_MAX, Set, Status,
 };
 use rsauthnz::auth;
-use rsauthnz::authz::Granted;
 use rsauthnz::grant::Draft;
 use rsauthnz::passkey::Assertion;
 use rsauthnz::store::{Journal, Store};
-use rscodec::json::{self, Profile::Rfc8259, Slot};
+use rscodec::json;
 
 use super::agents::{allowance, grant_body, granted, permissions, public_key};
-use super::{
-    Answer, BODY_BYTES_MAX, MEMBERS_MAX, Routes, base64url, done, fields, invalid, parameter, refuse, reply, required,
-    text, texts,
-};
+use super::{Answer, BODY_BYTES_MAX, Routes, base64url, done, fields, parameter, refuse, reply};
 use crate::{Problem, machine_json};
 
-/// The limits of the JSON body of an approval request: one object of members within [`BODY_BYTES_MAX`], whose member
-/// `values` is an object of at most [`FIELDS_MAX`] strings of at most [`HTTPS_BYTES_MAX`] bytes each.
-#[expect(
-    clippy::cast_possible_truncation,
-    reason = "FIELDS_MAX (16) and HTTPS_BYTES_MAX (2,048) fit in a u32"
-)]
-const REQUEST: json::Limits = json::Limits {
-    input_bytes_max: 16 * 1024,
-    depth_max: 2,
-    string_bytes_max: HTTPS_BYTES_MAX as u32,
-    members_max: FIELDS_MAX as u32,
-    elements_max: 0,
-    number_digits_max: 20,
-};
-
 impl<S: Store + Journal + Clone> Routes<S> {
-    /// The request of an agent for the approval of one typed operation,
-    /// `{"resource","action","type","version","values"}`, with each value of `values` a string under the name of its
-    /// field, and a number in its decimal digits: the check of each value against its kind ([`Operation::new`]), the
-    /// checks of [`Routes::agent_limited`] for the action on the resource of the body, then the instance after its commit,
-    /// with the address of the approval page.
-    pub(super) async fn approval_request<B: AsRef<[u8]>>(&self, request: &Request<B>) -> Answer {
-        let body = ApprovalBody::read(machine_json(request, BODY_BYTES_MAX)?)?;
-        let (resource, action) = (body.resource.parse()?, body.action.parse()?);
-        let declared = self.auth.operation_type(&body.kind.parse()?, body.version)?;
-        let operation = body.operation(declared)?;
-        let scope = self.agent_limited(request, &action, &resource).await?;
-        self.ask_owner(&scope, &operation).await
-    }
-
-    /// The answer to an agent whose operation needs the approval of its owner, after the commit of a pending instance of
-    /// `operation` ([`Auth::approval_request`](rsauthnz::auth::Auth::approval_request)): `202 Accepted` with
-    /// `{"instance","expires","page"}`. The agent gives `page` to its owner and waits for `POST /approvals/status`. Then
-    /// it sends the operation again with the instance, and the route executes it
-    /// ([`Auth::execute`](rsauthnz::auth::Auth::execute)).
-    ///
-    /// Cost class: [`Mutate`](rsauthnz::limits::Class::Mutate). The work of
-    /// [`Auth::approval_request`](rsauthnz::auth::Auth::approval_request).
-    ///
-    /// # Errors
-    ///
-    /// The [`Problem`] of each refusal of [`Auth::approval_request`](rsauthnz::auth::Auth::approval_request).
-    pub async fn ask_owner(&self, scope: &Granted, operation: &Operation) -> Result<Response<Vec<u8>>, Problem> {
-        self.asked(&self.auth.approval_request(scope, operation).await?)
-    }
-
-    /// The answer of [`Self::ask_owner`] for the pending instance `instance`.
-    pub(super) fn asked(&self, instance: &Instance) -> Answer {
-        let id = instance.id.text();
-        let page = format!("{}?instance={id}", self.auth.approval_page());
-        let mut response = reply(|place| {
-            place.object(|out| {
-                out.member("instance").str(&id)?;
-                out.member("expires").u64(instance.request.expires.as_secs())?;
-                out.member("page").str(&page)
-            })
-        })?;
-        *response.status_mut() = StatusCode::ACCEPTED;
-        Ok(response)
-    }
-
     /// The status of an instance, for its agent: `{"status":"pending"}`, `{"status":"approved"}`, or
     /// `{"status":"denied"}`.
     pub(super) async fn approval_status<B: AsRef<[u8]>>(&self, request: &Request<B>) -> Answer {
@@ -124,13 +59,13 @@ impl<S: Store + Journal + Clone> Routes<S> {
         let (access, _) = self.session(request).await?;
         let (instances, set) = self.auth.approval_review(&access, &ids).await?;
         let challenge = set.challenge();
-        let first = &instances.first().expect("a review holds a pending instance").request;
-        let ends = instances.iter().map(|instance| instance.request.expires);
-        let expires = ends.min().unwrap_or(first.expires);
+        let agent = &instances[0].request.agent;
+        let ends = instances.iter().map(|instance| instance.expires);
+        let expires = ends.min().expect("a review holds a pending instance");
         let timeout = expires.saturating_sub(self.auth.now().estimate());
         reply(|place| {
             place.object(|out| {
-                out.member("agent").str(&first.agent.to_string())?;
+                out.member("agent").str(&agent.to_string())?;
                 out.member("expires").u64(expires.as_secs())?;
                 out.member("set").str(&set.text())?;
                 out.member("operations").array(|items| {
@@ -260,17 +195,23 @@ impl<S: Store + Journal + Clone> Routes<S> {
     }
 }
 
-/// The members of a pending instance: `{"instance","agent","audience","action","resource","operation","expires"}`, with
-/// the [`card`] of its operation.
+/// The members of a pending instance: `{"instance","agent","audience","permissions","operation","expires"}`, with each
+/// permission as `{"resource","action"}` and the [`card`] of its operation.
 fn instance(out: &mut json::Object<'_>, instance: &Instance) -> Result<(), json::Error> {
     let request = &instance.request;
     out.member("instance").str(&instance.id.text())?;
     out.member("agent").str(&request.agent.to_string())?;
     out.member("audience").str(&request.audience.to_string())?;
-    out.member("action").str(&request.action.to_string())?;
-    out.member("resource").str(&request.resource.to_string())?;
+    out.member("permissions").array(|items| {
+        request.permissions.iter().try_for_each(|(action, resource)| {
+            items.item().object(|item| {
+                item.member("resource").str(&resource.to_string())?;
+                item.member("action").str(&action.to_string())
+            })
+        })
+    })?;
     out.member("operation").object(|out| card(out, &request.operation))?;
-    out.member("expires").u64(request.expires.as_secs())
+    out.member("expires").u64(instance.expires.as_secs())
 }
 
 /// The members of a pending grant request: `{"request","agent","name","reason","deadline","expires","permissions"}`.
@@ -346,75 +287,4 @@ fn card(out: &mut json::Object<'_>, operation: &Operation) -> Result<(), json::E
         }
         Ok(())
     })
-}
-
-/// The body of an approval request: the resource, the action, the type and its version, and the text of each value
-/// under the name of its field.
-struct ApprovalBody {
-    resource: String,
-    action: String,
-    kind: String,
-    version: u64,
-    values: Vec<(String, String)>,
-}
-
-impl ApprovalBody {
-    /// The body of the JSON text `body`. A missing member, a value that is not a string, or a member of another type
-    /// refuses.
-    fn read(body: &[u8]) -> Result<Self, Problem> {
-        let mut scratch = [Slot::EMPTY; 2 + MEMBERS_MAX as usize + FIELDS_MAX];
-        let read = json::read(body, &REQUEST, Rfc8259, &mut scratch, |reader| {
-            let (mut version, mut values) = (None, Vec::new());
-            let found = texts(reader.value(), ["resource", "action", "type"], |key, value| {
-                if *key == "version" {
-                    version = Some(value.number()?.to_u64()?);
-                } else if *key == "values" {
-                    let mut fields = value.members()?;
-                    while let Some((name, value)) = fields.next()? {
-                        values.push((text(&name)?, text(&value.str()?)?));
-                    }
-                } else {
-                    value.skip()?;
-                }
-                Ok(())
-            })?;
-            Ok((found, version, values))
-        });
-        let (found, version, values) = read.map_err(invalid)?;
-        let [resource, action, kind] = required(found)?;
-        Ok(Self {
-            resource,
-            action,
-            kind,
-            version: version.ok_or_else(refuse)?,
-            values,
-        })
-    }
-
-    /// The operation of the type `declared` with the values of the body in the order of its fields. The value of an
-    /// amount, a count, a choice, or a time is a number in its decimal digits.
-    fn operation(mut self, declared: &Type) -> Result<Operation, approval::Error> {
-        let index = |at: usize| approval::Error::Value(u8::try_from(at).unwrap_or(u8::MAX));
-        let mut ordered = Vec::with_capacity(declared.fields().len());
-        for (at, field) in declared.fields().iter().enumerate() {
-            let found = self.values.iter().position(|(name, _)| **name == *field.name);
-            let text = self.values.swap_remove(found.ok_or_else(|| index(at))?).1;
-            ordered.push(match field.kind {
-                FieldKind::Amount { .. } | FieldKind::Count { .. } | FieldKind::Choice(_) | FieldKind::Time => {
-                    FieldValue::Number(decimal(&text).ok_or_else(|| index(at))?)
-                }
-                FieldKind::Iban | FieldKind::Https | FieldKind::Resource | FieldKind::Text { .. } => {
-                    FieldValue::Text(text.into())
-                }
-            });
-        }
-        self.values.is_empty().ok_or_else(|| index(ordered.len()))?;
-        Operation::new(declared, ordered)
-    }
-}
-
-/// The number of the decimal digits `text`, with no sign and no leading zero: the one form that [`card`] writes.
-fn decimal(text: &str) -> Option<u64> {
-    let canonical = text.bytes().all(|byte| byte.is_ascii_digit()) && (text == "0" || !text.starts_with('0'));
-    canonical.then(|| text.parse().ok()).flatten()
 }

@@ -21,7 +21,7 @@ use crate::credential::Released;
 use crate::evidence::Evidence;
 use crate::grant::{self, Ack, Decided, Draft, Grant, Page, Permission};
 use crate::httpsig;
-use crate::id::{Action, Agent, Id, Resource, Unit};
+use crate::id::{Action, Agent, Id, Resource};
 use crate::jose::dpop;
 use crate::limits::SignatureBudget;
 use crate::session::Access;
@@ -574,26 +574,6 @@ impl<S: Store + Journal + Clone> Auth<S> {
             .map_err(|release| Error::Outcome(release.recovery()))
     }
 
-    /// Charges `cost` in the smallest step of `unit` to the budget of the permission of `scope`, with the store of the
-    /// `Auth` ([`Granted::charge`]): the cost of the operation that the route executes. Then propose the operation with
-    /// [`Granted::propose`], and commit it on a slot ([`Auth::slot`]). For an effect outside the store, commit the
-    /// charge before the effect. For an effect in a store of the application, call only [`Auth::hold`], which charges.
-    ///
-    /// Cost class: [`Verify`](crate::limits::Class::Verify). The read of [`Granted::charge`].
-    ///
-    /// # Errors
-    ///
-    /// [`Error::Grant`] for each refusal of [`Granted::charge`], such as [`grant::Error::Spent`] for a cost over the
-    /// rest of the window. [`Error::Store`] if the read fails.
-    pub async fn charge(
-        &self,
-        scope: &mut Granted,
-        unit: &Id<Unit>,
-        cost: u64,
-    ) -> Result<(), Error<<S as Store>::Error>> {
-        Ok(scope.charge(&mut self.store(), unit, cost, self.now()).await?)
-    }
-
     /// The evidence of the agent of a request with the HTTP message signature `checked`, for [`Auth::agent`]. The replay
     /// insert of the signature comes first, so the signature serves once.
     ///
@@ -615,8 +595,7 @@ impl<S: Store + Journal + Clone> Auth<S> {
     /// A short secret for `permissions` of the agent that signed the request of `evidence`, with its end, for a client
     /// that cannot sign ([`Grants::secret`](grant::Grants::secret)).
     ///
-    /// Cost class: [`Mutate`](crate::limits::Class::Mutate). The check of [`Auth::agent`] for each permission, and one
-    /// commit.
+    /// Cost class: [`Mutate`](crate::limits::Class::Mutate). The check of [`Auth::agent`], and one commit.
     ///
     /// # Errors
     ///
@@ -626,7 +605,7 @@ impl<S: Store + Journal + Clone> Auth<S> {
     pub async fn agent_secret(
         &self,
         evidence: &Evidence,
-        permissions: &[(Id<Resource>, Id<Action>)],
+        permissions: &[(&Id<Action>, &Id<Resource>)],
     ) -> Result<(SecretString, Duration), Error<<S as Store>::Error>> {
         let policy = &*self.authorization().await?;
         let now = self.now();
@@ -751,11 +730,13 @@ impl<S: Store + Journal + Clone> Auth<S> {
             .map_err(Error::Native)
     }
 
-    /// The scope of the agent of `evidence` for `action` on `resource`, under its grant and the authorization policy.
-    /// Call it before the work of each request, also before an effect outside the store, and before each use on a native
-    /// connection ([`Session::evidence`]): a revocation, the end of the grant, or a lost permission of the owner refuses
-    /// the next one. It refuses an action that the owner limits with a budget or an approval of each operation, because a
-    /// path that does not serve the limit would ignore it. A path that serves both calls [`Auth::agent_limited`].
+    /// The scope of the agent of `evidence` for `permissions`, each an action on a resource, under its grant and the
+    /// authorization policy: 1 to [`PERMISSIONS_MAX`](authz::PERMISSIONS_MAX). One operation can need more than one, and
+    /// the check refuses when one of them refuses. Call it before the work of each request, also before an effect
+    /// outside the store, and before each use on a native connection ([`Session::evidence`]): a revocation, the end of
+    /// the grant, or a lost permission of the owner refuses the next one. It refuses an action that the owner limits
+    /// with a budget or an approval of each operation, because a path that does not serve the limit would ignore it. A
+    /// path that serves both calls [`Auth::agent_limited`].
     ///
     /// Cost class: [`Verify`](crate::limits::Class::Verify). The work of [`Auth::agent_limited`].
     ///
@@ -765,18 +746,16 @@ impl<S: Store + Journal + Clone> Auth<S> {
     pub async fn agent(
         &self,
         evidence: &Evidence,
-        action: &Id<Action>,
-        resource: &Id<Resource>,
+        permissions: &[(&Id<Action>, &Id<Resource>)],
     ) -> Result<Granted, Error<<S as Store>::Error>> {
-        let scope = self.agent_limited(evidence, action, resource).await?;
+        let scope = self.agent_limited(evidence, permissions).await?;
         scope.ready().map_err(|_| grant::Error::Limited)?;
         Ok(scope)
     }
 
-    /// The scope of [`Auth::agent`], also for an action that the owner limits. The path charges the cost of the operation
-    /// that it executes ([`Auth::charge`]) and consumes its approval ([`Auth::approval_consume`]), and then commits its
-    /// proposal ([`Granted::propose`]). Or it takes a hold, which does both ([`Auth::hold`]). A proposal, a hold, and a use
-    /// of the scope ([`Granted::enforce`]) refuse without them.
+    /// The scope of [`Auth::agent`], also for an action that the owner limits. The path executes the operation
+    /// ([`Auth::execute`]) or takes a hold ([`Auth::hold`]): each one charges the cost and consumes the approval. Each
+    /// other proposal ([`Granted::propose`]) and use ([`Granted::enforce`]) of the scope refuses before that.
     ///
     /// The first use of a grant in each window of [`GRANULARITY_DEFAULT`](grant::GRANULARITY_DEFAULT) also commits its
     /// last use for the active-access page ([`Auth::agents`]), when a driver is free.
@@ -790,12 +769,11 @@ impl<S: Store + Journal + Clone> Auth<S> {
     pub async fn agent_limited(
         &self,
         evidence: &Evidence,
-        action: &Id<Action>,
-        resource: &Id<Resource>,
+        permissions: &[(&Id<Action>, &Id<Resource>)],
     ) -> Result<Granted, Error<<S as Store>::Error>> {
         let policy = &*self.authorization().await?;
         let (grants, now) = (&self.inner.grants, self.now());
-        let scope = authz::check_agent(grants, &mut self.store(), evidence, action, resource, policy, now).await?;
+        let scope = authz::check_agent(grants, &mut self.store(), evidence, permissions, policy, now).await?;
         self.record_use(&scope, now).await;
         Ok(scope)
     }

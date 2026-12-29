@@ -15,9 +15,11 @@ account exists. A type never changes after the first release.
 
 ## approval-required
 
-The scope needs a one-use approval of its owner, and holds none. The recovery is `refuse`. The agent requests an
-approval of the operation, and sends the request again after the owner approves it
-([Approve the operations of an agent](operation-approval.md)).
+The operation of the agent waits for a one-use approval of its owner. The recovery is `refuse`. Three more members name the
+request to the owner: `instance`, its end `expires` in seconds since the Unix epoch, and the address `page` of the approval page.
+The agent gives `page` to its owner, and sends the same operation again after the approval
+([When the operation needs an approval](operation-approval.md#when-the-operation-needs-an-approval)). In Rust,
+`rsauthnz_http::Problem::of` reads the response of a site.
 
 ## approval-denied
 

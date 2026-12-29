@@ -33,8 +33,8 @@ slot.commit(proposal, Plan::default(), now).await?;
 - A slot holds one of the [commit drivers](admission.md) of the `Auth`. Take it just before the commit, and wait for no other
   service while you hold it.
 
-For an [operation of an agent](operation-approval.md#ask-the-owner-in-your-route), `scope.propose(operation, request, now)` makes the
-proposal, with the owner, the grant, the budget, and the approval of the agent.
+For an [operation of an agent](operation-approval.md#execute-the-operation-in-your-route), `scope.propose(operation, request, now)`
+makes the proposal, with the owner, the grant, the budget, and the approval of the agent.
 
 A proposal can prepare a credential. Only `receipt.artifact()` of the commit gives its bytes. The receipt clears its memory when it
 drops, so clear each copy that you make. A proposal has at most 64 reads and changes, and 8 effect intents. You can change these

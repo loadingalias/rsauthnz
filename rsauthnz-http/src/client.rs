@@ -56,10 +56,10 @@ use rsauthnz::store::driver::Stamp;
 use rsauthnz::time::Reading;
 use rsauthnz::transition::{OperationId, Recovery};
 use rsauthnz::{auth, grant, httpsig};
-use rscodec::json::{self, Profile::Rfc8259, Slot};
+use rscodec::json;
 use rscrypto::{ChaCha20Rng, SecretString};
 
-use crate::routes::{BODY_BYTES_MAX, FIELDS, MEMBERS_MAX, WEB_KEYS, base64url, fields_within, invalid, refuse, texts};
+use crate::routes::{ANSWER, BODY_BYTES_MAX, WEB_KEYS, base64url, fields_within, invalid, refuse, timed};
 use crate::{Problem, ProblemKind, SignedBody, sign_request};
 
 /// The path of the address of a [`Listener`].
@@ -77,14 +77,6 @@ const ACCEPT_INTERVAL: Duration = Duration::from_millis(50);
 /// The most bytes of the head of the request of the browser.
 const HEAD_BYTES_MAX: u64 = 8 * 1024;
 
-/// The bounds of a JSON answer of the site: a credential is its longest string.
-const ANSWER: json::Limits = json::Limits {
-    input_bytes_max: 16 * 1024,
-    string_bytes_max: 16 * 1024,
-    number_digits_max: 20,
-    ..FIELDS
-};
-
 /// The problem of a request with no complete answer that commits nothing, or that can repeat: send it again.
 const AGAIN: ProblemKind = ProblemKind::Recovery(Recovery::Wait);
 
@@ -97,7 +89,7 @@ enum Member<'a> {
     /// Its base64url text.
     Bytes(&'a [u8]),
     /// Each one as `{"resource","action"}`.
-    Permissions(&'a [(Id<Resource>, Id<Action>)]),
+    Permissions(&'a [(&'a Id<Action>, &'a Id<Resource>)]),
 }
 
 /// An agent and its credential, with the time from which the next one replaces it.
@@ -327,7 +319,8 @@ impl Client {
             ("proof", Member::Bytes(&proof)),
         ];
         let answer = self.json("/agents/credential", &members, AGAIN).await?;
-        let (text, renew_at) = timed(answer.body(), "credential", "renew_at")?;
+        let ([text], renew_at) = timed(answer.body(), &ANSWER, ["credential"], "renew_at")?;
+        let (text, renew_at) = text.zip(renew_at).ok_or_else(refuse)?;
         let credential: Arc<[u8]> = base64url(&text)?.into();
         *self.kept() = Some((agent.clone(), Arc::clone(&credential), renew_at));
         Ok(credential)
@@ -378,12 +371,13 @@ impl Client {
     pub async fn short_secret(
         &self,
         agent: &Id<Agent>,
-        permissions: &[(Id<Resource>, Id<Action>)],
+        permissions: &[(&Id<Action>, &Id<Resource>)],
     ) -> Result<(SecretString, Duration), Problem> {
         let mut request = self.request("/agents/secret", &[("permissions", Member::Permissions(permissions))])?;
         self.sign(agent, &mut request).await?;
         let answer = self.answer(request, AGAIN).await?;
-        let (secret, end) = timed(answer.body(), "secret", "expires")?;
+        let ([secret], end) = timed(answer.body(), &ANSWER, ["secret"], "expires")?;
+        let (secret, end) = secret.zip(end).ok_or_else(refuse)?;
         Ok((SecretString::from_string(secret), end))
     }
 
@@ -573,7 +567,7 @@ impl Client {
                     Member::Text(text) => object.member(name).str(text),
                     Member::Bytes(bytes) => object.member(name).base64url(bytes),
                     Member::Permissions(permissions) => object.member(name).array(|items| {
-                        permissions.iter().try_for_each(|(resource, action)| {
+                        permissions.iter().try_for_each(|(action, resource)| {
                             items.item().object(|item| {
                                 item.member("resource").str(&resource.to_string())?;
                                 item.member("action").str(&action.to_string())
@@ -605,9 +599,9 @@ impl Client {
         let answer = (self.send)(request).await.ok_or(lost)?;
         match answer.status() {
             StatusCode::OK | StatusCode::ACCEPTED => Ok(answer),
-            _ => Err(match ProblemKind::of(&answer) {
-                Some(ProblemKind::Backend) => refuse(),
-                Some(kind) => kind.into(),
+            _ => Err(match Problem::of(&answer) {
+                Some(problem) if problem.kind() == ProblemKind::Backend => refuse(),
+                Some(problem) => problem,
                 None => lost.into(),
             }),
         }
@@ -625,23 +619,6 @@ impl fmt::Debug for Client {
             .field("handle", &self.handle)
             .finish_non_exhaustive()
     }
-}
-
-/// The string member `text` and the time member `time`, in seconds since the Unix epoch, of the JSON object `body`.
-fn timed(body: &[u8], text: &str, time: &str) -> Result<(String, Duration), Problem> {
-    let mut at = None;
-    let mut scratch = [Slot::EMPTY; 1 + MEMBERS_MAX as usize];
-    let [text] = json::read(body, &ANSWER, Rfc8259, &mut scratch, |reader| {
-        texts(reader.value(), [text], |name, value| match *name == time {
-            true => value
-                .number()?
-                .to_u64()
-                .map(|seconds| at = Some(Duration::from_secs(seconds))),
-            false => value.skip(),
-        })
-    })
-    .map_err(invalid)?;
-    text.zip(at).ok_or_else(refuse)
 }
 
 /// The one-use code of `query`, the query `code=<base64url>` of the redirect of an approval.

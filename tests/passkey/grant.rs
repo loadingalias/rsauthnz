@@ -378,17 +378,17 @@ impl Grantor {
     /// and the audience of `shown` verifies it, and the agent key of `shown` proves its possession.
     fn present(&mut self, shown: &Shown<'_>, on: &str, name: &str, seconds: u64) -> Result<Granted, Error> {
         let evidence = self.evidence(shown, seconds);
-        let (action, resource) = (action(name), resource(on));
-        let check = authz::check_agent(
+        let store = &mut self.world.site.node.memory;
+        let named = [(&action(name), &resource(on))];
+        ready(authz::check_agent(
             &self.grants,
-            &mut self.world.site.node.memory,
+            store,
             &evidence,
-            &action,
-            &resource,
+            &named,
             &self.policy,
             at(seconds),
-        );
-        ready(check).map_err(refused)
+        ))
+        .map_err(refused)
     }
 
     /// The evidence of the agent that presents `shown` at `seconds`: the profile of the issuer and the audience of
@@ -437,10 +437,14 @@ impl Grantor {
         })
     }
 
-    /// Enforces `scope` on its action and its resource at `seconds`.
+    /// Enforces `scope` on its one action on a resource at `seconds`.
     fn enforce(&mut self, scope: &Granted, seconds: u64) -> Result<(), Error> {
         let store = &mut self.world.site.node.memory;
-        ready(scope.enforce(store, scope.action(), scope.resource(), &self.policy, at(seconds))).map_err(refused)
+        let [permission] = scope.permissions() else {
+            panic!("a scope of one permission");
+        };
+        let (action, resource) = (&permission.action, &permission.resource);
+        ready(scope.enforce(store, action, resource, &self.policy, at(seconds))).map_err(refused)
     }
 
     /// The proposal of the revocation of the grant by the human of `access` at `seconds`.
@@ -756,9 +760,9 @@ fn a_request_refuses_a_credential_of_another_authority_another_owner_or_an_earli
     );
 }
 
-/// An operation of an agent takes its proposal from its scope, and the audit record names the agent and, as a separate
-/// field, its owner. A proposal that names an agent as its actor outside a scope refuses, so no audit of a request of
-/// an agent lacks its owner.
+/// An operation of an agent takes its proposal from its scope, and the audit record names the agent and, as separate
+/// fields, its owner and the permissions that it used. A proposal that names an agent as its actor outside a scope
+/// refuses, so no audit of a request of an agent lacks its owner.
 #[test]
 fn the_audit_of_an_operation_of_an_agent_names_the_agent_and_its_owner() {
     let mut grantor = Grantor::new();
@@ -782,12 +786,15 @@ fn the_audit_of_an_operation_of_an_agent_names_the_agent_and_its_owner() {
     assert_eq!(
         items[..4],
         [
-            Value::Text("rsauthnz.store.audit.6"),
+            Value::Text("rsauthnz.store.audit.7"),
             agent.to_cbor(),
             alice().to_cbor(),
             read.to_cbor()
         ]
     );
+    let repository = resource("repo-x");
+    let used = Value::Array(vec![repository.to_cbor(), read.to_cbor()]);
+    assert_eq!(items[10], Value::Array(vec![used]));
 
     let audit = Audit {
         actor: agent,
@@ -900,8 +907,7 @@ fn a_credential_ends_at_the_grant_deadline_and_a_refresh_past_it_refuses() {
             &grantor.grants,
             &mut grantor.world.site.node.memory,
             &evidence,
-            &action("repo.read"),
-            &resource("repo-x"),
+            &[(&action("repo.read"), &resource("repo-x"))],
             &grantor.policy,
             at(seconds),
         ));

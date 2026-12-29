@@ -1,17 +1,17 @@
 //! A backend of the application in another process than its `Auth`: its client [`Backend`] and the route
-//! `POST /backend` check the assertions of browsers and the requests of agents, and hold the cost of their operations.
+//! `POST /backend` check the assertions of browsers and the requests of agents, and execute or hold their operations.
 
 use http::{HeaderMap, HeaderValue, Response};
-use rsauthnz::approval::InstanceId;
+use rsauthnz::approval::Operation;
 use rsauthnz::cbor;
 use rsauthnz::custody::Handle;
 use rsauthnz::grant::{DEADLINE_DEFAULT, Hold, Settlement};
-use rsauthnz::id::{Audience, Unit};
+use rsauthnz::id::Audience;
 use rsauthnz::transition::{Cause, Recovery};
 use rsauthnz_http::routes::BACKEND_BYTES_MAX;
 use rsauthnz_http::{Backend, Caller, Refusal};
 
-use super::approvals::{PERMISSIONS, THRESHOLD, approval, publish, publish_type, published};
+use super::approvals::{PERMISSIONS, THRESHOLD, publish_type, published};
 use super::custody::{Remote, Service};
 use super::holds::{Shop, operation, refusal};
 use super::*;
@@ -250,12 +250,11 @@ fn a_backend_holds_and_settles_only_with_the_signed_request_of_the_agent() {
     let world = World::new("backend-holds");
     let (backend, _) = world.backend();
     let shop = Shop::new(world.site);
-    let (action, resource, unit) = (id("test:doc.read"), id("test:doc-1"), id::<Unit>("iso4217:EUR"));
+    let (action, resource) = (id("test:doc.read"), id("test:doc-1"));
+    let named = [(&action, &resource)];
     let hold = |request: &Request<Vec<u8>>, name: &str, cost| {
-        let (operation, deadline) = (operation(name), DEADLINE_DEFAULT);
-        kind(ready(backend.hold(
-            request, &action, &resource, &operation, &unit, cost, deadline, None,
-        )))
+        let (id, typed) = (operation(name), published("1", cost));
+        kind(ready(backend.hold(request, &named, &id, &typed, DEADLINE_DEFAULT)))
     };
     let kept = |name: &str| ready(shop.auth().hold_outcome(&operation(name))).expect("a lookup");
     let refused = Err(ProblemKind::Recovery(Recovery::Refuse));
@@ -263,8 +262,8 @@ fn a_backend_holds_and_settles_only_with_the_signed_request_of_the_agent() {
     let request = shop.request(1);
     let held = hold(&request, "release-1", 60).expect("a hold");
     assert_eq!(
-        (held.amount, &held.agent, held.settlement),
-        (60, &shop.agent, Settlement::Open)
+        (&held.cost, &held.agent, held.settlement),
+        (&Some((id("iso4217:EUR"), 60)), &shop.agent, Settlement::Open)
     );
     assert_eq!(kept("release-1"), Some(held.clone()));
     assert_eq!(hold(&shop.request(2), "release-1", 60), Ok(held.clone()));
@@ -306,15 +305,12 @@ fn a_backend_holds_and_settles_only_with_the_signed_request_of_the_agent() {
 /// Contract: a backend checks the request of an agent, and learns its agent, its owner, and the revision of its grant,
 /// as the `Auth` does. A repeated request refuses. `agent` refuses an action that the owner limits with a budget or
 /// approves each time, because it charges nothing and consumes no approval. `agent_limited` admits it, for a request that
-/// comes before its operation, such as an upload. The hold of the operation takes the approval with the typed operation
-/// that the backend executes: it refuses with no approval, and for another operation than the approved one. A repeated
-/// hold gives the first one, and never for another operation, whose content the owner did not see.
+/// comes before its operation, such as an upload.
 #[test]
-fn a_backend_checks_each_request_and_holds_only_for_the_operation_that_the_owner_approved() {
+fn a_backend_checks_each_request_of_an_agent_as_its_auth_does() {
     let world = World::new("backend-checks");
     let (site, (backend, _)) = (&world.site, world.backend());
-    let passkey = Passkey::new(Algorithm::Ed25519, -8, 1);
-    let (mut alice, handle) = site.signed_in("alice", &passkey);
+    let (mut alice, _) = site.signed_in("alice", &Passkey::new(Algorithm::Ed25519, -8, 1));
     let free = r#"{"resource":"test:doc-1","action":"test:doc.read"}"#;
     let [free, marked, priced] = [(7, free), (8, PERMISSIONS), (9, THRESHOLD)].map(|(seed, permissions)| {
         let key = AgentKey::new(seed);
@@ -327,12 +323,13 @@ fn a_backend_checks_each_request_and_holds_only_for_the_operation_that_the_owner
         let request = Request::post("https://app.example/docs/doc-1/publish").body(b"release 7".to_vec());
         site.signed(key, credential, request.expect("a request"), nonce)
     };
-    let (action, resource, unit) = (id("test:doc.read"), id("test:doc-1"), id::<Unit>("iso4217:EUR"));
-    let agent = |request: &Request<Vec<u8>>| kind(ready(backend.agent(request, &action, &resource)));
+    let (action, resource) = (id("test:doc.read"), id("test:doc-1"));
+    let named = [(&action, &resource)];
+    let agent = |request: &Request<Vec<u8>>| kind(ready(backend.agent(request, &named)));
     let refused = ProblemKind::Recovery(Recovery::Refuse);
 
     let request = signed(&free, 1);
-    let scope = ready(site.routes.agent(&signed(&free, 2), &action, &resource)).expect("a scope");
+    let scope = ready(site.routes.agent(&signed(&free, 2), &named)).expect("a scope");
     let caller = Caller {
         agent: scope.agent().clone(),
         owner: scope.owner().clone(),
@@ -342,41 +339,138 @@ fn a_backend_checks_each_request_and_holds_only_for_the_operation_that_the_owner
     assert_eq!(agent(&request), Err(refused), "a repeated request");
     for (limited, nonce) in [(&marked, 3), (&priced, 5)] {
         assert_eq!(agent(&signed(limited, nonce)), Err(refused));
-        let early = signed(limited, nonce + 1);
-        ready(backend.agent_limited(&early, &action, &resource)).unwrap();
+        ready(backend.agent_limited(&signed(limited, nonce + 1), &named)).unwrap();
+    }
+}
+
+/// Where the application of a test runs: in the process of the `Auth`, or as a backend in another one.
+enum Application<'a> {
+    Auth(&'a Routes<Memory>),
+    Backend(&'a Backend),
+}
+
+/// The permissions of one check.
+type Named<'a> = [(&'a Id<Action>, &'a Id<Resource>)];
+
+impl Application<'_> {
+    /// The hold of `typed` for the operation `name` with `permissions` and the request `request`.
+    fn hold(
+        &self,
+        request: &Request<Vec<u8>>,
+        permissions: &Named<'_>,
+        name: &str,
+        typed: &Operation,
+    ) -> Result<Hold, Problem> {
+        let id = operation(name);
+        match self {
+            Self::Auth(routes) => {
+                let mut scope = ready(routes.agent_limited(request, permissions))?;
+                Ok(ready(routes.auth().hold(&mut scope, &id, typed, DEADLINE_DEFAULT))?)
+            }
+            Self::Backend(backend) => ready(backend.hold(request, permissions, &id, typed, DEADLINE_DEFAULT)),
+        }
     }
 
-    let (_, asked) = site.ask(&priced.0, &priced.1, publish("7", 60), 7);
-    let instance = member(&asked, "instance");
-    let review = format!(r#"{{"query":"?instance={instance}"}}"#);
-    let (approve, challenge) = approval(&site.post(&mut alice, "/approvals/review", review.as_bytes()));
-    let by_alice = Get::new(&passkey, RP_ID, ORIGIN, challenge, handle).json();
-    site.post(&mut alice, &approve, &by_alice);
-    let instance = InstanceId::from_bytes(decoded(instance).try_into().expect("an instance of 16 bytes"));
-    let hold = |nonce, release: Option<&str>| {
-        let executed = release.map(|release| published(site.routes.auth(), release, 60));
-        let (request, operation) = (signed(&priced, nonce), operation("release-7"));
-        let approval = executed.as_ref().map(|executed| (&instance, executed));
-        kind(ready(backend.hold(
-            &request,
-            &action,
-            &resource,
-            &operation,
-            &unit,
-            60,
-            DEADLINE_DEFAULT,
-            approval,
-        )))
-    };
-    let required = ProblemKind::Caused(Recovery::Refuse, Cause::ApprovalRequired);
-    assert_eq!(hold(8, None), Err(required));
-    assert!(hold(9, Some("8")).is_err(), "the approval of another operation");
-    let held = hold(10, Some("7")).expect("a hold");
-    assert_eq!(hold(11, Some("7")), Ok(held));
-    assert!(
-        hold(12, Some("8")).is_err(),
-        "another operation in the hold of the approved one"
-    );
+    /// Whether this call executed `typed` first, for the operation `name` with `permissions` and the request `request`.
+    fn execute(
+        &self,
+        request: &Request<Vec<u8>>,
+        permissions: &Named<'_>,
+        name: &str,
+        typed: &Operation,
+    ) -> Result<bool, Problem> {
+        let id = operation(name);
+        match self {
+            Self::Auth(routes) => {
+                let mut scope = ready(routes.agent_limited(request, permissions))?;
+                Ok(ready(routes.auth().execute(&mut scope, &id, typed))?.is_first())
+            }
+            Self::Backend(backend) => ready(backend.execute(request, permissions, &id, typed)),
+        }
+    }
+}
+
+/// Contract: an application gets the same answers in the process of the `Auth` and as a backend in another one. A
+/// standard client sends only HTTP Basic with the short secret of its agent. Its push of a release also moves a tag. One
+/// call checks both actions, and refuses with no request to the owner when the grant does not name the tag. For a push
+/// that needs an approval, it asks the owner once, and the approval page shows the operation that the application built
+/// and both permissions. After the approval, the client sends the same request again, and one call holds or executes the
+/// push once. A denial refuses the push, and starts the cool-down of the agent.
+#[test]
+fn one_request_of_a_standard_client_takes_one_check_one_approval_and_one_hold_in_each_process() {
+    const PUSH: &str = r#""resource":"test:doc-1","action":"test:doc.read""#;
+    const TAG: &str = r#""resource":"test:tag-1","action":"test:tag.move""#;
+    let world = World::new("backend-standard");
+    let (site, (backend, _)) = (&world.site, world.backend());
+    site.advance(60);
+    let (push, tag) = (id::<Action>("test:doc.read"), id::<Action>("test:tag.move"));
+    let (doc, latest) = (id::<Resource>("test:doc-1"), id::<Resource>("test:tag-1"));
+    let both = [(&push, &doc), (&tag, &latest)];
+    let release = |name| published(name, 60);
+    let applications = [
+        ("alice", Application::Auth(&site.routes)),
+        ("bob", Application::Backend(&backend)),
+    ];
+    for (seed, (name, application)) in (1..).zip(applications) {
+        let passkey = Passkey::new(Algorithm::Ed25519, -8, seed);
+        let (mut owner, handle) = site.signed_in(name, &passkey);
+        // The request of a standard client with a secret for `asked`, of an agent whose grant names `granted`.
+        let mut client = |seed, granted: &str, asked: &str| {
+            let key = AgentKey::new(seed);
+            let (_, credential) = site.granted(&mut owner, &key, granted);
+            let request = Request::put("https://app.example/v2/doc-1/manifests/latest");
+            let request = request.header("authorization", site.secret(&key, &credential, asked, 1));
+            request.body(b"a manifest".to_vec()).expect("a request")
+        };
+        let budget = format!(r#"{{{PUSH},"budget":{{"unit":"iso4217:EUR","limit":1000}}}}"#);
+        let granted = format!(r#"{budget},{{{TAG},"approval":true}}"#);
+        let narrow = client(10 * seed, &budget, &format!("{{{PUSH}}}"));
+        let request = client(10 * seed + 1, &granted, &format!("{{{PUSH}}},{{{TAG}}}"));
+        let decisions = |owner: &mut Browser| site.send(owner, "GET", "/approvals", b"").1;
+
+        let identity = |release: &str| format!("{name}-{release}");
+        let refused = application.hold(&narrow, &both, &identity("6"), &release("6"));
+        assert_eq!(kind(refused), Err(ProblemKind::Recovery(Recovery::Refuse)), "{name}");
+        assert_eq!(decisions(&mut owner), r#"{"approvals":[],"requests":[]}"#, "{name}");
+
+        let required = ProblemKind::Caused(Recovery::Refuse, Cause::ApprovalRequired);
+        let hold = || application.hold(&request, &both, &identity("7"), &release("7"));
+        let execute = |of| application.execute(&request, &both, &identity(of), &release(of));
+        let mut review = |problem: Problem| {
+            assert_eq!(problem.kind(), required, "{name}");
+            let waiting = problem.waiting().expect("a request to the owner");
+            let listed = decisions(&mut owner).matches(&waiting.instance.text()).count();
+            assert_eq!(listed, 1, "{name}: one place of the agent");
+            site.cards(&mut owner, waiting)
+        };
+        let asked = [hold(), hold()].map(|held| review(held.expect_err("an approval first")));
+        assert_eq!(asked[0], asked[1], "{name}: a repeated request");
+        for shown in [
+            &*format!(r#""permissions":[{{{PUSH}}},{{{TAG}}}]"#),
+            r#""kind":"text","value":"7""#,
+            r#""kind":"amount","value":"60""#,
+        ] {
+            assert!(asked[0].contains(shown), "{name}: {}", asked[0]);
+        }
+        let executed = review(execute("8").expect_err("an approval first"));
+        let denied = review(execute("9").expect_err("an approval first"));
+        for reviewed in [&asked[0], &executed] {
+            site.approve(&mut owner, (&passkey, handle), reviewed);
+        }
+        let held = hold().expect("a hold");
+        assert!(held.approver.is_some(), "{name}");
+        assert_eq!(kind(hold()), Ok(held), "{name}: a repeated hold");
+        assert_eq!([execute("8"), execute("8")].map(kind), [Ok(true), Ok(false)], "{name}");
+
+        let deny = format!(r#"{{"set":"{}"}}"#, member(&denied, "set"));
+        site.post(&mut owner, "/approvals/deny", deny.as_bytes());
+        for (release, recovery) in [("9", Recovery::Refuse), ("10", Recovery::Restart)] {
+            let refused = ProblemKind::Caused(recovery, Cause::ApprovalDenied);
+            assert_eq!(kind(execute(release)), Err(refused), "{name}: {release}");
+        }
+        let (_, agents) = site.send(&mut owner, "GET", "/agents", b"");
+        assert!(agents.contains(r#""sum":120"#), "{name}: {agents}");
+    }
 }
 
 /// Contract: a problem of the `Auth` reaches the caller of a backend as it is, so an application gives the same response
@@ -393,22 +487,14 @@ fn a_backend_gives_the_problem_of_its_auth_and_does_not_guess_a_lost_answer() {
         Arc::clone(&world.service),
     );
     let shop = Shop::new(world.site);
-    let (action, resource, unit) = (id("test:doc.read"), id("test:doc-1"), id::<Unit>("iso4217:EUR"));
+    let (action, resource) = (id("test:doc.read"), id("test:doc-1"));
     let instead = |answer| link.lock().expect("the link").instead = Some(answer);
-    let agent = || kind(ready(backend.agent_limited(&shop.request(1), &action, &resource)));
+    let named = [(&action, &resource)];
+    let agent = || kind(ready(backend.agent_limited(&shop.request(1), &named)));
     let (first, second) = (operation("release-1"), operation("release-2"));
     let hold = |nonce| {
-        let request = shop.request(nonce);
-        kind(ready(backend.hold(
-            &request,
-            &action,
-            &resource,
-            &first,
-            &unit,
-            10,
-            DEADLINE_DEFAULT,
-            None,
-        )))
+        let (request, typed) = (shop.request(nonce), published("1", 10));
+        kind(ready(backend.hold(&request, &named, &first, &typed, DEADLINE_DEFAULT)))
     };
     let held = hold(2).expect("a hold");
 

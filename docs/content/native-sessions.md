@@ -36,7 +36,7 @@ The server opens the session, and checks each action before its work:
 
 ```rust
 let session = auth.native_session(challenge, &Tls(&stream), &credential, &proof).await?;
-let scope = auth.agent(session.evidence(), &action, &resource).await?;
+let scope = auth.agent(session.evidence(), &[(&action, &resource)]).await?;
 ```
 
 Read at most `credential::MAX_BYTES` for the credential and `session_binding::PROOF_BYTES_MAX` for the proof. Keep the session

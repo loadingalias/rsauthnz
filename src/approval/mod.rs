@@ -10,17 +10,19 @@
 //!    fields, which [`Operation::new`] checks against its kind. It also gives a lifetime of at most [`LIFETIME_MAX`]
 //!    ([`Approvals::request`]). For a permission with a budget, the cost of the operation is the value of the cost field
 //!    of its type, in the unit of the budget. The request names the grant (its owner, its agent, and its revision), the
-//!    audience of the credential of the agent, the action on the resource, the end, and the canonical form of the
+//!    audience of the credential of the agent, each permission that the operation uses, and the canonical form of the
 //!    operation.
-//! 2. One commit writes a pending instance: its own random identity of [`INSTANCE_BYTES`] bytes, a nonce of
-//!    [`NONCE_BYTES`] random bytes, and the complete request. The commit reads the identity of the agent, its grant,
-//!    and the policy version of the scope, so a revocation or a change before it refuses. The instance takes one of
-//!    the [`PENDING_MAX`] slots of its agent until its consumption or its end, so the next request refuses with
-//!    [`Error::Pending`] when the agent holds each slot.
-//! 3. The digest of an instance is the SHA-256 digest of the instance identity, the nonce, and the complete request,
-//!    under the domain `rsauthnz.approval.instance.1` ([`digest`]). Two requests with identical operations get
-//!    different instances, so different digests.
-//!
+//! 2. One commit writes a pending instance: its identity, a nonce of [`NONCE_BYTES`] random bytes, its end, and the
+//!    complete request. The identity is a digest of the request ([`Request::instance`]). So an agent has at most one
+//!    instance of one operation, a second request for it gives the instance that waits, and the operation finds its
+//!    approval with no name from the agent. The commit reads the identity of the agent, its grant, and the policy version
+//!    of the scope, so a revocation or a change before it refuses. The instance takes one of the [`PENDING_MAX`] slots of
+//!    its agent until its consumption or its end, so the next request refuses with [`Error::Pending`] when the agent
+//!    holds each slot.
+//! 3. The digest of an instance is the SHA-256 digest of the instance identity, the nonce, the end, and the complete
+//!    request, under the domain `rsauthnz.approval.instance.2` ([`digest`]). An approval serves one time: the next
+//!    request for an identical operation gets another nonce, so another digest. Give the type a field that tells two
+//!    such operations apart, such as the number of an invoice, so that the owner sees the difference.
 //! 4. The owner reads a set of at most [`PENDING_MAX`] pending instances of one agent on the approval page of the
 //!    application ([`Approvals::review`]): the card shows each operation, with the title of its type, and each field
 //!    with its label and its value. The challenge of the WebAuthn assertion of the owner is the SHA-256 digest of the
@@ -39,11 +41,12 @@
 //!    retirement.
 //! 6. The operation consumes the approval in its own commit ([`Approvals::consume`]). The route builds the typed
 //!    operation that executes from its own inputs, and for a permission with a budget it charges the cost of that
-//!    operation ([`Granted::charge`]). The check compares the digest of that operation with the approved digest. A
-//!    changed value, type, version, or label refuses. The scope then proposes the operation with the end of the approval
-//!    ([`Granted::propose`]). So the approval and the operation commit together or not at all, a scope that needs an
-//!    approval proposes nothing without one, and an approval of one cost never approves another.
-//!    [`Auth::execute`](crate::auth::Auth::execute) does this step in one call.
+//!    operation ([`Granted::charge`]). The request of that operation gives the identity of its approval, and the check
+//!    compares its digest with the approved digest. So a changed value, type, version, or label finds no approval. The
+//!    scope then proposes the operation with the end of the approval ([`Granted::propose`]). So the approval and the
+//!    operation commit together or not at all, a scope that needs an approval proposes nothing without one, and an
+//!    approval of one cost never approves another. [`Auth::execute`](crate::auth::Auth::execute) does this step in one
+//!    call.
 //!
 //! WebAuthn does not show the operation to the human: the card of the approval page does, from the type and the values.
 //! The guarantee is that the card shows each field of the operation that executes with the labels of its type, and no
@@ -67,6 +70,7 @@
 //! control, not authority.
 
 use alloc::boxed::Box;
+use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::fmt;
@@ -91,7 +95,10 @@ use crate::cbor::{self, Value};
 use crate::crypto::{self, Algorithm, Primitive};
 use crate::event;
 use crate::grant::{self, Grant, Grants, budget};
-use crate::id::{Action, Agent, Audience, Authority, AuthorityVersion, Human, Id, Principal, Resource};
+use crate::id::{
+    Action, Agent, Audience, Authority, AuthorityVersion, Human, Id, Principal, Resource, permissions_from_cbor,
+    permissions_to_cbor,
+};
 use crate::limits::Limits;
 use crate::passkey::{self, Assertion, RelyingParty};
 use crate::retire;
@@ -128,10 +135,10 @@ pub const INSTANCE_BYTES: usize = 16;
 pub const NONCE_BYTES: usize = 32;
 
 /// The name of the form of a request.
-const REQUEST_FORM: &str = "rsauthnz.approval.request.3";
+const REQUEST_FORM: &str = "rsauthnz.approval.request.4";
 
 /// The domain of the digest of an instance.
-const DIGEST_FORM: &str = "rsauthnz.approval.instance.1";
+const DIGEST_FORM: &str = "rsauthnz.approval.instance.2";
 
 /// The domain of a challenge: the digests of the instances of a set.
 const CHALLENGE_FORM: &str = "rsauthnz.approval.challenge.2";
@@ -146,17 +153,17 @@ const SET_TEXT_MAX: usize = PENDING_MAX * SET_ITEM_BYTES / 3 * 4;
 const _: () = assert!(SET_ITEM_BYTES.is_multiple_of(3));
 
 /// The name of the form of a pending instance record, and the domain of its key.
-const PENDING_FORM: &str = "rsauthnz.approval.pending.4";
+const PENDING_FORM: &str = "rsauthnz.approval.pending.5";
 
 /// The name of the form of an approval record.
-const APPROVED_FORM: &str = "rsauthnz.approval.approved.5";
+const APPROVED_FORM: &str = "rsauthnz.approval.approved.6";
 
 /// The name of the form of a slot record, and the domain of its key.
 const SLOT_FORM: &str = "rsauthnz.approval.slot.1";
 
 /// The first item of the record `[form, id]` of a denied instance, of the key of a slot of an owner, and of the
 /// cool-down record of an agent.
-const DENIED_FORM: &str = "rsauthnz.approval.denied.1";
+const DENIED_FORM: &str = "rsauthnz.approval.denied.2";
 const OWNER_SLOT_FORM: &str = "rsauthnz.approval.owner-slot.1";
 const COOL_DOWN_FORM: &str = "rsauthnz.approval.cool-down.1";
 
@@ -194,7 +201,7 @@ impl InstanceId {
     ///
     /// Cost class: [`Parse`](crate::limits::Class::Parse).
     #[must_use]
-    pub fn text(&self) -> alloc::string::String {
+    pub fn text(&self) -> String {
         let mut text = [0; 22];
         let text = Url
             .encode(&self.0, &mut text)
@@ -223,8 +230,8 @@ impl fmt::Debug for InstanceId {
     }
 }
 
-/// The complete request of an approval: the grant, the audience, the action on the resource, the end, and the typed
-/// operation. Its canonical CBOR form ([`Self::form`]) is the request that the challenge binds.
+/// The complete request of an approval: the grant, the audience, the permissions, and the typed operation. Its canonical
+/// CBOR form ([`Self::form`]) is the request that the challenge binds.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Request {
     /// The authority of the grant.
@@ -237,20 +244,16 @@ pub struct Request {
     pub revision: Stamp,
     /// The audience of the credential of the agent: the verifier that executes the operation.
     pub audience: Id<Audience>,
-    /// The action of the operation.
-    pub action: Id<Action>,
-    /// The resource of the operation.
-    pub resource: Id<Resource>,
-    /// The end of the instance, as the time since the Unix epoch in whole seconds.
-    pub expires: Duration,
+    /// Each action on a resource that the operation uses.
+    pub permissions: Vec<(Id<Action>, Id<Resource>)>,
     /// The typed operation.
     pub operation: Operation,
 }
 
 impl Request {
-    /// The canonical CBOR form `["rsauthnz.approval.request.3", authority, agent, owner, revision, audience, action,
-    /// resource, expires, operation]`, with `expires` in seconds since the Unix epoch, and the canonical form of the
-    /// operation ([`Operation::form`]) as a byte string.
+    /// The canonical CBOR form `["rsauthnz.approval.request.4", authority, agent, owner, revision, audience,
+    /// [[resource, action], …], operation]`, with the canonical form of the operation ([`Operation::form`]) as a byte
+    /// string.
     ///
     /// Cost class: [`Parse`](crate::limits::Class::Parse).
     ///
@@ -266,12 +269,25 @@ impl Request {
             self.owner.to_cbor(),
             self.revision.to_cbor(),
             self.audience.to_cbor(),
-            self.action.to_cbor(),
-            self.resource.to_cbor(),
-            Value::Unsigned(self.expires.as_secs()),
+            permissions_to_cbor(&self.permissions),
             Value::Bytes(self.operation.form()),
         ]);
         cbor::encode(&form, Limits::default()).map_err(|_| Error::Form)
+    }
+
+    /// The identity of the instance of this request: the first [`INSTANCE_BYTES`] bytes of the SHA-256 digest of its
+    /// form.
+    ///
+    /// Cost class: [`Parse`](crate::limits::Class::Parse). One SHA-256 digest of the request.
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`Self::form`].
+    pub fn instance(&self) -> Result<InstanceId, Error> {
+        let digest = crypto::sha256(&self.form()?);
+        Ok(InstanceId(
+            *digest.first_chunk().expect("a SHA-256 digest has 32 bytes"),
+        ))
     }
 
     /// The request of the canonical form `form`, whose operation has a type with the descriptor `descriptor`
@@ -295,9 +311,7 @@ impl Request {
             owner,
             revision,
             audience,
-            action,
-            resource,
-            Value::Unsigned(expires),
+            permissions,
             Value::Bytes(operation),
         ] = items.as_slice()
         else {
@@ -309,22 +323,22 @@ impl Request {
             owner: id(owner)?,
             revision: Stamp::from_cbor(revision).ok_or(Error::Form)?,
             audience: id(audience)?,
-            action: id(action)?,
-            resource: id(resource)?,
-            expires: Duration::from_secs(*expires),
+            permissions: permissions_from_cbor(permissions).ok_or(Error::Form)?,
             operation: Operation::parse(operation, |id, version| Type::parse(id, version, descriptor))
                 .ok_or(Error::Form)?,
         })
     }
 }
 
-/// A pending approval instance: its identity, its nonce, and its complete request.
+/// A pending approval instance: its identity, its nonce, its end, and its complete request.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Instance {
-    /// The identity of the instance.
+    /// The identity of the instance ([`Request::instance`]).
     pub id: InstanceId,
     /// The nonce of the instance.
     pub nonce: [u8; NONCE_BYTES],
+    /// The end of the instance, as the time since the Unix epoch in whole seconds.
+    pub expires: Duration,
     /// The complete request.
     pub request: Request,
     /// The slot of its agent that the instance holds, below [`PENDING_MAX`].
@@ -342,43 +356,45 @@ impl Instance {
     ///
     /// The errors of [`Request::form`] and [`digest`].
     pub fn digest(&self) -> Result<[u8; 32], Error> {
-        digest(&self.id, &self.nonce, &self.request.form()?)
+        digest(&self.id, &self.nonce, self.expires, &self.request.form()?)
     }
 
     /// What the instance holds.
     const fn holder(&self) -> Holder<'_> {
         let request = &self.request;
-        (
-            &request.agent,
-            &request.owner,
-            self.slot,
-            self.owner_slot,
-            request.expires,
-        )
+        (&request.agent, &request.owner, self.slot, self.owner_slot, self.expires)
     }
 
-    /// The record form `[form, id, nonce, slot, owner_slot, request, descriptor]`, or [`Error::Form`] if it is not within
-    /// [`Limits::default`], which each read of it takes. The descriptor of the type makes the record whole, so the review
-    /// shows the card that the request bound, also after a change of the declared types.
+    /// The record form ([`Self::to_cbor`]), or [`Error::Form`] if it is not within [`Limits::default`], which each read of
+    /// it takes.
     fn record(&self) -> Result<Box<[u8]>, Error> {
-        let form = self.request.form()?;
-        let record = Value::Array(vec![
+        encoded(&self.to_cbor(&self.request.form()?))
+    }
+
+    /// The form `[form, id, nonce, slot, owner_slot, expires, request, descriptor]`, with the form `request` of the
+    /// request. The descriptor of the type makes the record whole, so the review shows the card that the request bound,
+    /// also after a change of the declared types.
+    fn to_cbor<'a>(&'a self, request: &'a [u8]) -> Value<'a> {
+        Value::Array(vec![
             Value::Text(PENDING_FORM),
             Value::Bytes(self.id.as_bytes()),
             Value::Bytes(&self.nonce),
             Value::Unsigned(self.slot.into()),
             Value::Unsigned(self.owner_slot.into()),
-            Value::Bytes(&form),
+            Value::Unsigned(self.expires.as_secs()),
+            Value::Bytes(request),
             Value::Bytes(self.request.operation.operation_type().descriptor()),
-        ]);
-        let record = cbor::encode(&record, Limits::default()).map_err(|_| Error::Form)?;
-        Ok(record.into_boxed_slice())
+        ])
     }
 
     /// The instance of the record form `data`, or `None` for another form.
     fn parse(data: &[u8]) -> Option<Self> {
-        let value = cbor::decode(data, Limits::default()).ok()?;
-        let Value::Array(items) = &value else {
+        Self::from_cbor(&cbor::decode(data, Limits::default()).ok()?)
+    }
+
+    /// The instance of the form `value` ([`Self::to_cbor`]), or `None` for another form.
+    fn from_cbor(value: &Value<'_>) -> Option<Self> {
+        let Value::Array(items) = value else {
             return None;
         };
         let [
@@ -387,6 +403,7 @@ impl Instance {
             Value::Bytes(nonce),
             Value::Unsigned(slot),
             Value::Unsigned(owner_slot),
+            Value::Unsigned(expires),
             Value::Bytes(form),
             Value::Bytes(descriptor),
         ] = items.as_slice()
@@ -396,6 +413,7 @@ impl Instance {
         Some(Self {
             id: InstanceId((*id).try_into().ok()?),
             nonce: (*nonce).try_into().ok()?,
+            expires: Duration::from_secs(*expires),
             request: Request::parse(form, descriptor).ok()?,
             slot: slot_of(*slot)?,
             owner_slot: owner_slot_of(*owner_slot)?,
@@ -404,13 +422,13 @@ impl Instance {
 }
 
 /// A one-use approval of an instance by its owner, as its commit records it: the receipt that binds the instance
-/// identity, the nonce, the digest of the instance, and the digests of its set, with the algorithm of the passkey, the
+/// identity, the nonce, the end, the digest of the instance, and the digests of its set, with the algorithm of the passkey, the
 /// time of the approval, and the possible-clone signal. Its operation names the type, the version, and the descriptor
 /// digest ([`Operation::operation_type`]). An auditor with the operation and the descriptor calculates the digest again
 /// ([`digest`]), then the challenge that the assertion signed ([`challenge`] of `set`), and renders the same card.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Approved {
-    /// The approved instance: its identity, its nonce, and its complete request.
+    /// The approved instance: its identity, its nonce, its end, and its complete request.
     pub instance: Instance,
     /// The digest of the instance ([`digest`]). The consumption compares the digest of the operation with it.
     pub digest: [u8; 32],
@@ -429,27 +447,20 @@ pub struct Approved {
 }
 
 impl Approved {
-    /// The record form `[form, id, nonce, slot, owner_slot, request, descriptor, digest, set, algorithm, approved,
-    /// possible_clone]`, or [`Error::Form`] if it is not within [`Limits::default`].
+    /// The record form `[form, instance, digest, set, algorithm, approved, possible_clone]`, with the form of the
+    /// instance ([`Instance::to_cbor`]), or [`Error::Form`] if it is not within [`Limits::default`].
     fn record(&self) -> Result<Box<[u8]>, Error> {
         let form = self.instance.request.form()?;
         let set = self.set.iter().map(|digest| Value::Bytes(digest)).collect();
-        let record = Value::Array(vec![
+        encoded(&Value::Array(vec![
             Value::Text(APPROVED_FORM),
-            Value::Bytes(self.instance.id.as_bytes()),
-            Value::Bytes(&self.instance.nonce),
-            Value::Unsigned(self.instance.slot.into()),
-            Value::Unsigned(self.instance.owner_slot.into()),
-            Value::Bytes(&form),
-            Value::Bytes(self.instance.request.operation.operation_type().descriptor()),
+            self.instance.to_cbor(&form),
             Value::Bytes(&self.digest),
             Value::Array(set),
             Value::Unsigned(self.algorithm.number()),
             Value::Unsigned(self.approved.as_secs()),
             Value::Bool(self.possible_clone),
-        ]);
-        let record = cbor::encode(&record, Limits::default()).map_err(|_| Error::Form)?;
-        Ok(record.into_boxed_slice())
+        ]))
     }
 
     /// The approval of the record form `data`, or `None` for another form.
@@ -460,12 +471,7 @@ impl Approved {
         };
         let [
             Value::Text(APPROVED_FORM),
-            Value::Bytes(id),
-            Value::Bytes(nonce),
-            Value::Unsigned(slot),
-            Value::Unsigned(owner_slot),
-            Value::Bytes(form),
-            Value::Bytes(descriptor),
+            instance,
             Value::Bytes(digest),
             Value::Array(set),
             Value::Unsigned(algorithm),
@@ -483,13 +489,7 @@ impl Approved {
         let digest = (*digest).try_into().ok()?;
         ((1..=PENDING_MAX).contains(&set.len()) && set.contains(&digest)).then_some(())?;
         Some(Self {
-            instance: Instance {
-                id: InstanceId((*id).try_into().ok()?),
-                nonce: (*nonce).try_into().ok()?,
-                request: Request::parse(form, descriptor).ok()?,
-                slot: slot_of(*slot)?,
-                owner_slot: owner_slot_of(*owner_slot)?,
-            },
+            instance: Instance::from_cbor(instance)?,
             digest,
             set,
             algorithm: Algorithm::from_number(*algorithm)?,
@@ -506,6 +506,18 @@ pub enum Status {
     Pending,
     /// The owner approved the instance, and no operation consumed the approval yet.
     Approved,
+}
+
+/// The approval that an operation of an agent waits for ([`auth::Error::Waiting`](crate::auth::Error::Waiting)). Send the
+/// owner to `page`. After the approval, the agent sends the same request again before `expires`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Waiting {
+    /// The identity of the pending instance, for its status ([`Approvals::status`]).
+    pub instance: InstanceId,
+    /// The end of the instance, as the time since the Unix epoch in whole seconds.
+    pub expires: Duration,
+    /// The address of the approval page of the instance.
+    pub page: String,
 }
 
 /// The consumption of an approval by the operation that it approved ([`Approvals::consume`]): the scope holds it, and
@@ -581,24 +593,36 @@ impl Placed {
     }
 }
 
-/// The digest of the instance `id` with the nonce `nonce` for the canonical request `request` ([`Request::form`]): the
-/// SHA-256 digest of the canonical CBOR form `["rsauthnz.approval.instance.1", id, nonce, request]`. An auditor with
-/// the operation and the fields of the instance calculates it again.
+/// The digest of the instance `id` with the nonce `nonce` and the end `expires` for the canonical request `request`
+/// ([`Request::form`]): the SHA-256 digest of the canonical CBOR form `["rsauthnz.approval.instance.2", id, nonce,
+/// expires, request]`, with `expires` in seconds since the Unix epoch. An auditor with the operation and the fields of the
+/// instance calculates it again.
 ///
 /// Cost class: [`Parse`](crate::limits::Class::Parse). One SHA-256 digest of the request.
 ///
 /// # Errors
 ///
 /// [`Error::Form`] if the digest form is not within [`Limits::default`]: the request is longer than any request form.
-pub fn digest(id: &InstanceId, nonce: &[u8; NONCE_BYTES], request: &[u8]) -> Result<[u8; 32], Error> {
-    let form = Value::Array(vec![
+pub fn digest(
+    id: &InstanceId,
+    nonce: &[u8; NONCE_BYTES],
+    expires: Duration,
+    request: &[u8],
+) -> Result<[u8; 32], Error> {
+    let form = encoded(&Value::Array(vec![
         Value::Text(DIGEST_FORM),
         Value::Bytes(id.as_bytes()),
         Value::Bytes(nonce),
+        Value::Unsigned(expires.as_secs()),
         Value::Bytes(request),
-    ]);
-    let form = cbor::encode(&form, Limits::default()).map_err(|_| Error::Form)?;
+    ]))?;
     Ok(crypto::sha256(&form))
+}
+
+/// The bytes of the form `value`, or [`Error::Form`] if it is not within [`Limits::default`].
+fn encoded(value: &Value<'_>) -> Result<Box<[u8]>, Error> {
+    let form = cbor::encode(value, Limits::default()).map_err(|_| Error::Form)?;
+    Ok(form.into_boxed_slice())
 }
 
 /// The WebAuthn challenge of a set of instances with the digests `digests` ([`digest`]): the SHA-256 digest of the
@@ -681,7 +705,7 @@ impl Set {
     ///
     /// Cost class: [`Parse`](crate::limits::Class::Parse).
     #[must_use]
-    pub fn text(&self) -> alloc::string::String {
+    pub fn text(&self) -> String {
         let bytes: Vec<u8> = self
             .ids
             .iter()
@@ -720,29 +744,22 @@ fn listed(ids: &[InstanceId]) -> bool {
     (1..=PENDING_MAX).contains(&ids.len()) && once
 }
 
-/// The request of the policy decision for `principal`, the owner, and the action on the resource of `request`.
-const fn asked<'r>(principal: &'r Principal, request: &'r Request) -> authz::Request<'r> {
-    authz::Request {
-        principal,
-        action: &request.action,
-        resource: &request.resource,
-    }
-}
-
-/// Checks that `request` is of the current revision of `grant`, and that `decision` permits it to `owner` at `latest`.
-/// Each change of a grant gives it another revision, so an equal one names the audience and the permission of `request`.
+/// Checks that the revision `revision` of a request is the current one of `grant`, and that `decisions` permit each of
+/// `asked`, the permissions of the request, to the owner at `latest`. Each change of a grant gives it another revision, so
+/// an equal one names the audience and the permissions of the request.
 fn held(
     grant: &Grant,
-    request: &Request,
-    decision: &authz::Decision<'_>,
-    owner: &Principal,
+    revision: Stamp,
+    asked: &[authz::Request<'_>],
+    decisions: &[authz::Decision<'_>],
     latest: Duration,
 ) -> Result<(), grant::Error> {
-    (grant.revision == request.revision).ok_or(grant::Error::Revision)?;
+    (grant.revision == revision).ok_or(grant::Error::Revision)?;
     (latest < grant.deadline).ok_or(grant::Error::Expired)?;
-    (*decision.version == grant.policy).ok_or(grant::Error::Policy)?;
-    let permitted = decision.valid(&asked(owner, request), latest).is_some();
-    permitted.ok_or(grant::Error::Authority)
+    asked.iter().zip(decisions).try_for_each(|(asked, decision)| {
+        (*decision.version == grant.policy).ok_or(grant::Error::Policy)?;
+        decision.valid(asked, latest).map(|_| ()).ok_or(grant::Error::Authority)
+    })
 }
 
 /// Whether `failure` is the end of an instance: no record, its approval or its denial, or its end. An operation on a
@@ -769,87 +786,95 @@ impl Approvals {
         Self { grants }
     }
 
-    /// Proposes a pending instance of the approval of the typed operation `operation` of `granted`, which ends
+    /// Proposes a pending instance of the approval of the typed operation `operation` of `scope`, which ends
     /// `lifetime` after `now`, or at the end of the scope when that is earlier. [`Operation::new`] checked each value
-    /// against its kind. For a permission with a budget, the cost of the operation is the value of the cost field of its
-    /// type, whose unit is the unit of the budget. The checks of the bounds come first, before any read or digest. Then
-    /// the request reads the cool-down record of the agent, and it refuses before the end of a cool-down. It reads the
-    /// [`PENDING_MAX`] slots of the agent and the [`OWNER_PENDING_MAX`] slots of its owner, and the instance takes a
-    /// free one of each at random, so two concurrent requests seldom take the same slot. The instance has a new random
-    /// identity and nonce from `random`. The proposal reads the identity of the agent, its grant, and the policy version
-    /// of the scope ([`Granted::propose`]), so a revocation or a change of the grant before the commit refuses it. It
-    /// reads the absence of both slots and writes them, so a concurrent request that took a slot makes the commit
-    /// conflict: the agent never holds more than [`PENDING_MAX`] instances, and the owner never more than
-    /// [`OWNER_PENDING_MAX`]. It reads the cool-down record at its version, or its absence, so a denial that commits
-    /// first makes it conflict. Its audit names the agent as the actor, its owner, and the action
-    /// `rsauthnz:approval.request`. Commit the proposal with the plan; the instance serves only after the accepted
-    /// commit.
+    /// against its kind. For a permission with a budget, charge the cost of the operation first ([`Operation::cost`],
+    /// [`Granted::charge`]): the owner approves no operation that is over the rest of the budget. The checks of the bounds
+    /// come first, before any read. When an instance of the same request waits for the owner, or has its approval, the
+    /// call gives that instance and no proposal. So a repeated request asks the owner once.
     ///
-    /// Cost class: [`Verify`](crate::limits::Class::Verify). The checks of the bounds, one keyed read,
-    /// one read of the [`PENDING_MAX`] slots of the agent, one read of the [`OWNER_PENDING_MAX`] slots of the owner,
-    /// and the commit.
+    /// The request reads the cool-down record of the agent, and it refuses before the end of a cool-down. It reads the
+    /// [`PENDING_MAX`] slots of the agent and the [`OWNER_PENDING_MAX`] slots of its owner, and the instance takes a
+    /// free one of each at random, so two concurrent requests seldom take the same slot. The instance has a new nonce
+    /// from `random`. The proposal reads the identity of the agent, its grant, and the policy version of the scope
+    /// ([`Granted::propose`]), so a revocation or a change of the grant before the commit refuses it. It reads the absence
+    /// of both slots and writes them, so a concurrent request that took a slot makes the commit conflict: the agent never
+    /// holds more than [`PENDING_MAX`] instances, and the owner never more than [`OWNER_PENDING_MAX`]. It reads the
+    /// cool-down record at its version, or its absence, so a denial that commits first makes it conflict. Its audit names
+    /// the agent as the actor, its owner, and the action `rsauthnz:approval.request`. Commit the proposal with the plan.
+    /// The instance serves only after the accepted commit.
+    ///
+    /// Cost class: [`Verify`](crate::limits::Class::Verify). The checks of the bounds, one SHA-256 digest of the request,
+    /// and one read of two keys. A new instance adds one read of the [`PENDING_MAX`] slots of the agent, one read of the
+    /// [`OWNER_PENDING_MAX`] slots of the owner, and the commit.
     ///
     /// # Errors
     ///
-    /// [`Error::Cost`] for a permission with a budget and a type with no cost field, or with a cost field of another
-    /// unit. [`Error::NotRequired`] if the operation needs no approval: the permission has no mark, or the cost is not
-    /// over its threshold. [`Error::Lifetime`] for a lifetime that is zero or longer than [`LIFETIME_MAX`].
-    /// [`Error::Expired`] if the scope ends at or before `now`. [`Error::CoolDown`] before the end of the cool-down after
-    /// a denial of an instance of the agent. [`Error::Pending`] if the agent holds [`PENDING_MAX`] instances, and
-    /// [`Error::OwnerPending`] if its owner holds [`OWNER_PENDING_MAX`]. [`Error::Form`] for a request with no record within [`Limits::default`], such as one with identifiers
-    /// that are too long. [`Error::Time`] for a reading with no bound, [`Error::Transition`] for the proposal, and
-    /// [`Failure::Store`] if a read fails.
+    /// [`Error::Cost`] and [`Error::NotRequired`] as for [`Self::consume`]. [`Error::Lifetime`] for a lifetime that is zero
+    /// or longer than [`LIFETIME_MAX`]. [`Error::Expired`] if the scope ends at or before `now`. [`Error::Denied`] if the
+    /// owner denied the same request before its end, and [`Error::CoolDown`] before the end of the cool-down after a
+    /// denial of an instance of the agent. [`Error::Pending`] if the agent holds [`PENDING_MAX`] instances, and
+    /// [`Error::OwnerPending`] if its owner holds [`OWNER_PENDING_MAX`]. [`Error::Form`] for a request with no record
+    /// within [`Limits::default`], such as one with identifiers that are too long. [`Error::Time`] for a reading with no
+    /// bound, [`Error::Transition`] for the proposal, and [`Failure::Store`] if a read fails.
     pub async fn request<S: Store>(
         &self,
         store: &mut S,
-        granted: &Granted,
+        scope: &Granted,
         operation: &Operation,
         lifetime: Duration,
         now: Reading,
         random: &mut ChaCha20Rng,
-    ) -> Result<(Proposal, Plan, Instance), Failure<S::Error>> {
-        let cost = match granted.budget() {
-            Some(budget) => {
-                let (unit, cost) = operation.cost().ok_or(Error::Cost)?;
-                (*unit == budget.unit).ok_or(Error::Cost)?;
-                Some(cost)
-            }
-            None => None,
-        };
-        granted.approval().needs(cost).ok_or(Error::NotRequired)?;
+    ) -> Result<(Option<(Proposal, Plan)>, Instance), Failure<S::Error>> {
+        let request = self.asks(scope, operation)?;
         (!lifetime.is_zero() && lifetime <= LIFETIME_MAX).ok_or(Error::Lifetime)?;
         let latest = now.latest()?;
-        (latest < granted.deadline()).ok_or(Error::Expired)?;
-        let expires = now.estimate().saturating_add(lifetime).min(granted.deadline());
-        let expires = Duration::from_secs(expires.as_secs());
-        let cool_key = self.cool_down_key(granted.agent());
-        let cooling = store.read(&cool_key).await.map_err(Failure::Store)?;
+        (latest < scope.deadline()).ok_or(Error::Expired)?;
+        let (id, cool_key) = (request.instance()?, self.cool_down_key(scope.agent()));
+        let [earlier, cooling] = store
+            .read_keys([&self.key(&id), &cool_key])
+            .await
+            .map_err(Failure::Store)?;
+        // An ended record stays until the expiry pass, and the new instance replaces it.
+        if let Some(record) = earlier.as_ref().filter(|record| live(record, latest)) {
+            return match Placed::parse(record, self.grants.limits)? {
+                Placed::Pending(instance) | Placed::Approved(instance) => Ok((None, instance)),
+                Placed::Asked(_) => Err(Error::Record.into()),
+            };
+        }
         let cooling = cooled(cool_key, cooling.as_ref(), latest)?;
-        let (slot, owner_slot) = self.free(store, granted.agent(), granted.owner(), random).await?;
+        let (slot, owner_slot) = self.free(store, scope.agent(), scope.owner(), random).await?;
+        let expires = now.estimate().saturating_add(lifetime).min(scope.deadline());
         let instance = Instance {
-            id: InstanceId(draw(random)),
+            id,
             nonce: draw(random),
+            expires: Duration::from_secs(expires.as_secs()),
+            request,
             slot,
             owner_slot,
-            request: Request {
-                authority: self.grants.authority.clone(),
-                agent: granted.agent().clone(),
-                owner: granted.owner().clone(),
-                revision: granted.revision(),
-                audience: granted.audience().clone(),
-                action: granted.action().clone(),
-                resource: granted.resource().clone(),
-                expires,
-                operation: operation.clone(),
-            },
         };
-        let action = Id::new("rsauthnz", REQUEST_ACTION).expect("the action is a valid identifier");
-        let request = Value::Bytes(instance.id.as_bytes());
-        let mut proposal = granted.proposal(OperationId::random(random), action, request, now)?;
+        let request = Value::Bytes(id.as_bytes());
+        let mut proposal = scope.proposal(OperationId::random(random), Some(REQUEST_ACTION), request, now)?;
         proposal.read(cooling)?;
-        let event = (event::Type::ApprovalRequested, "instance", &instance.id);
-        self.place(&mut proposal, event, instance.holder(), instance.record()?)?;
-        Ok((proposal, Plan::default(), instance))
+        let event = (event::Type::ApprovalRequested, "instance", &id);
+        let previous = earlier.as_ref().map(|record| &record.version);
+        self.place(&mut proposal, event, instance.holder(), previous, instance.record()?)?;
+        Ok((Some((proposal, Plan::default())), instance))
+    }
+
+    /// The request of the approval of `operation` of `scope`.
+    fn asks(&self, scope: &Granted, operation: &Operation) -> Result<Request, Error> {
+        scope.charges(operation).ok_or(Error::Cost)?;
+        scope.needs_approval().ok_or(Error::NotRequired)?;
+        Ok(Request {
+            authority: self.grants.authority.clone(),
+            agent: scope.agent().clone(),
+            owner: scope.owner().clone(),
+            revision: scope.revision(),
+            audience: scope.audience().clone(),
+            permissions: scope.pairs(),
+            operation: operation.clone(),
+        })
     }
 
     /// The pending instance `id` at `now`, for its status.
@@ -883,7 +908,7 @@ impl Approvals {
         let record = record.ok_or(Error::Instance)?;
         let instance = pending(&record)?;
         (instance.id == *id && instance.request.authority == self.grants.authority).ok_or(Error::Record)?;
-        (latest < instance.request.expires).ok_or(Error::Expired)?;
+        (latest < instance.expires).ok_or(Error::Expired)?;
         Ok((instance, record))
     }
 
@@ -945,11 +970,11 @@ impl Approvals {
         for (placed, _) in self.placed(store, owner).await? {
             match placed {
                 Placed::Asked(asked) if latest < asked.expires => requests.push(asked),
-                Placed::Pending(instance) if latest < instance.request.expires => instances.push(instance),
+                Placed::Pending(instance) if latest < instance.expires => instances.push(instance),
                 _ => {}
             }
         }
-        instances.sort_by_key(|instance| instance.request.expires);
+        instances.sort_by_key(|instance| instance.expires);
         requests.sort_by_key(|asked| asked.expires);
         Ok((instances, requests))
     }
@@ -962,16 +987,21 @@ impl Approvals {
     ) -> Result<Vec<(Placed, AuthorityVersion)>, Failure<S::Error>> {
         let slots = store.read_keys(self.owner_slots(owner).each_ref()).await;
         let slots = slots.map_err(Failure::Store)?;
-        let named = slots.iter().flatten().map(|slot| slotted(&slot.data));
-        let keys = named.map(|id| Some(self.key(&id?))).collect::<Option<Vec<Key>>>();
-        let keys = keys.ok_or(Error::Record)?;
+        let (mut taken, mut keys) = (Vec::new(), Vec::new());
+        for (at, slot) in (0..).zip(&slots) {
+            if let Some(slot) = slot {
+                taken.push(at);
+                keys.push(self.key(&slotted(&slot.data).ok_or(Error::Record)?));
+            }
+        }
         let records = store::read_many(store, &keys.iter().collect::<Vec<_>>()).await;
         let mut placed = Vec::new();
-        for record in records.map_err(Failure::Store)?.into_iter().flatten() {
+        for (at, record) in taken.into_iter().zip(records.map_err(Failure::Store)?) {
+            let Some(record) = record else { continue };
             match Placed::parse(&record, self.grants.limits) {
-                Ok(request) => placed.push((request, record.version)),
-                // Another commit ended the slot after its read.
-                Err(Error::Instance | Error::Denied) => {}
+                Ok(request) if request.holder().3 == at => placed.push((request, record.version)),
+                // Another commit ended the slot after its read, or an ended instance of the same request left it.
+                Ok(_) | Err(Error::Instance | Error::Denied) => {}
                 Err(error) => return Err(error.into()),
             }
         }
@@ -1076,7 +1106,7 @@ impl Approvals {
         if grant.revision != request.revision {
             return Ok(false);
         }
-        match authz::ancestors(&self.grants, store, &grant, &request.action, &request.resource).await {
+        match authz::ancestors(&self.grants, store, &grant).await {
             Ok(_) => Ok(true),
             Err(grant::Failure::Refused(grant::Error::NoGrant | grant::Error::Revision)) => Ok(false),
             Err(failure) => Err(failure.into()),
@@ -1087,9 +1117,9 @@ impl Approvals {
     /// `assertion` of the relying party `rp`, at `now`. In order: each instance that is still pending has the digest
     /// that the set names. The assertion is over the challenge of the set, of the origin of `rp`, by a passkey of the
     /// owner with user verification, and its algorithm is not retired. The agent, its grant, and each grant above a child
-    /// are current. For each pending instance: the grant has the revision of its request, its deadline did not pass, it
-    /// names the audience and the permission with the approval mark, and `policy` is at the version of the grant and
-    /// permits the owner the action on the resource now.
+    /// are current. For each pending instance: the grant has the revision of its request, so it names the audience and the
+    /// permissions of the request, its deadline did not pass, and `policy` is at the version of the grant and permits the
+    /// owner each permission now.
     ///
     /// One commit consumes each pending instance that passes its checks and records the one-use approval of its digest,
     /// at the key of the instance, until the end of the instance. An instance that ended, or that fails its own checks,
@@ -1105,7 +1135,7 @@ impl Approvals {
     ///
     /// Cost class: [`Verify`](crate::limits::Class::Verify). One signature check of the passkey, the read of each
     /// instance, the reads of the account revision, of the credential and the retired set, of the identity and the
-    /// grant, and of the grants above a child, one policy decision for each action on a resource of the set, and the
+    /// grant, and of the grants above a child, one policy decision for each permission of each instance, and the
     /// commit.
     ///
     /// # Errors
@@ -1115,9 +1145,8 @@ impl Approvals {
     /// - [`Error::Instance`] if no pending instance has the identity: no commit wrote it, an approval consumed it, or a
     ///   restore ended it. [`Error::Denied`] after its denial, and [`Error::Expired`] at or after its end.
     /// - [`Error::Grant`] with [`grant::Error::Revision`] after a change of the grant, [`grant::Error::Expired`] after
-    ///   its deadline, [`grant::Error::Audience`] and [`grant::Error::Permission`] for an audience or a marked permission
-    ///   that the grant no longer names, [`grant::Error::Policy`] for another policy version, and
-    ///   [`grant::Error::Authority`] if the owner does not hold the permission now.
+    ///   its deadline, [`grant::Error::Policy`] for another policy version, and [`grant::Error::Authority`] if the owner
+    ///   does not hold each permission now.
     ///
     /// These errors refuse the whole set:
     ///
@@ -1175,10 +1204,10 @@ impl Approvals {
         let identity_key = self.grants.agents.agent_key(&agent);
         let grant_key = grant::key(authority, &owner, &agent);
         let anchor_key = self.grants.agents.anchor_key(&owner);
-        let principal = Principal::Human(owner.clone());
-        let joined = [&identity_key, &grant_key, &anchor_key];
-        let ([identity, record, anchor], decision) =
-            authz::decide(store, policy, &asked(&principal, &head.request), joined).await?;
+        let [identity, record, anchor] = store
+            .read_keys([&identity_key, &grant_key, &anchor_key])
+            .await
+            .map_err(Failure::Store)?;
         let identity = identity.ok_or(Error::Grant(grant::Error::NotEnrolled))?;
         let current = Identity::parse(&agent, &identity, limits).ok_or(Error::Record)?;
         (current.owner == owner).ok_or(Error::Grant(grant::Error::Owner))?;
@@ -1191,27 +1220,26 @@ impl Approvals {
         let grant = Grant::parse(&record, limits)
             .filter(|grant| grant.agent == agent && grant.owner == owner)
             .ok_or(Error::Record)?;
-        let (action, resource) = (&head.request.action, &head.request.resource);
-        let ancestors = authz::ancestors(&self.grants, store, &grant, action, resource).await?;
-        // One decision for each action on a resource of the set.
-        let mut decisions = vec![(head.request.action.clone(), head.request.resource.clone(), decision)];
-        let mut approved = Vec::with_capacity(open.len());
+        let ancestors = authz::ancestors(&self.grants, store, &grant).await?;
+        let principal = Principal::Human(owner.clone());
+        let (mut approved, mut decided) = (Vec::with_capacity(open.len()), authz::Reads::new());
         for (instance, pending, digest) in open {
-            let request = &instance.request;
-            let at = decisions
+            let asked: Vec<_> = instance
+                .request
+                .permissions
                 .iter()
-                .position(|(action, resource, _)| *action == request.action && *resource == request.resource);
-            let at = match at {
-                Some(at) => at,
-                None => {
-                    let ([], decision) = authz::decide(store, policy, &asked(&principal, request), []).await?;
-                    decisions.push((request.action.clone(), request.resource.clone(), decision));
-                    decisions.len() - 1
+                .map(|(action, resource)| authz::Request {
+                    principal: &principal,
+                    action,
+                    resource,
+                })
+                .collect();
+            let ([], decisions, reads) = authz::decide_all(store, policy, &asked, []).await?;
+            match held(&grant, instance.request.revision, &asked, &decisions, latest) {
+                Ok(()) => {
+                    decided.extend(reads);
+                    approved.push((instance, pending, digest));
                 }
-            };
-            let (_, _, decision) = &decisions[at];
-            match held(&grant, request, decision, &principal, latest) {
-                Ok(()) => approved.push((instance, pending, digest)),
                 Err(error) => _ = first.get_or_insert(Failure::Refused(Error::Grant(error))),
             }
         }
@@ -1247,9 +1275,7 @@ impl Approvals {
         let value = Value::Array(vec![Value::Bytes(&challenge), Value::Array(instances.collect())]);
         let mut proposal = Proposal::new(self.operation(&challenge), audit, &value, limits)?;
         proposal.decided = Some(agent);
-        let decided = decisions
-            .iter()
-            .flat_map(|(_, _, decision)| authz::dependencies(&decision.reads));
+        let ancestors = ancestors.into_iter();
         [
             Dependency::Version(identity_key, identity.version),
             Dependency::Version(anchor_key, anchor.version),
@@ -1257,14 +1283,14 @@ impl Approvals {
             Dependency::Policy(grant.policy.clone()),
         ]
         .into_iter()
-        .chain(ancestors.iter().map(authz::Ancestor::dependency))
-        .chain(decided)
+        .chain(ancestors.map(|(key, grant)| Dependency::Version(key, grant.version)))
+        .chain(authz::dependencies(&decided))
         .try_for_each(|read| proposal.read(read))?;
         asserted.propose(rp, &mut proposal, driver)?;
         let mut until = grant.deadline;
         for ((instance, pending, _), receipt) in approved.iter().zip(&receipts) {
-            let (expires, data) = (instance.request.expires, receipt.record()?);
-            let version = self.version(2, &data);
+            let (expires, data) = (instance.expires, receipt.record()?);
+            let version = self.next(Some(&pending.version), &data)?;
             proposal.write(
                 self.key(&instance.id),
                 Some(&pending.version),
@@ -1283,8 +1309,8 @@ impl Approvals {
     /// and writes the cool-down record of the agent until [`COOL_DOWN`] after `now`. One that ended gets no denial. Its
     /// proposal reads each denied instance and its slots at their versions, so an approval and a denial of one instance
     /// commit at most once together, and the cool-down record at its version, or its absence. Its operation identity
-    /// is a digest of `ids`, so a server looks up a lost reply by it. Its audit names the owner and the denied
-    /// instances, with the action `rsauthnz:approval.deny`.
+    /// is a digest of the denied instances and their versions, so a server looks up a lost reply by it. Its audit names
+    /// the owner and the denied instances, with the action `rsauthnz:approval.deny`.
     ///
     /// Cost class: [`Verify`](crate::limits::Class::Verify). One keyed read of each instance, at most
     /// [`PENDING_MAX`], one keyed read of the cool-down record, and the commit.
@@ -1326,25 +1352,22 @@ impl Approvals {
         let audit = Audit::of(Principal::Human(owner.clone()), DENY_ACTION, now);
         let denied = held.iter().map(|(placed, _)| Value::Bytes(placed.id().as_bytes()));
         let value = Value::Array(denied.collect());
-        let mut proposal = Proposal::new(self.denial(ids), audit, &value, self.grants.limits)?;
+        let mut proposal = Proposal::new(self.denial(&held), audit, &value, self.grants.limits)?;
         proposal.decided = Some(agent.clone());
-        // A denial in a live cool-down writes a later version of its record: the count of the read version, plus one.
         let previous = cooling.as_ref().map(|record| &record.version);
-        let count = previous.map_or(Some(0), AuthorityVersion::count);
-        let count = count.and_then(|count| count.checked_add(1)).ok_or(Error::Record)?;
         let until = Duration::from_secs(now.estimate().saturating_add(COOL_DOWN).as_secs());
         let cool = cbor::form([
             Value::Text(COOL_DOWN_FORM),
             Value::Bytes(first_id.as_bytes()),
             Value::Unsigned(until.as_secs()),
         ]);
-        proposal.write(cool_key, previous, self.version(count, &cool), Some(until), cool)?;
+        proposal.write(cool_key, previous, self.next(previous, &cool)?, Some(until), cool)?;
         let mut ends = Duration::MAX;
         for (placed, version) in &held {
             let (id, holder) = (placed.id(), placed.holder());
             let (.., expires) = holder;
             let denied = cbor::form([Value::Text(DENIED_FORM), Value::Bytes(id.as_bytes())]);
-            let next = self.version(3, &denied);
+            let next = self.next(Some(version), &denied)?;
             proposal.write(self.key(id), Some(version), next, Some(expires), denied)?;
             for (slot, version, _) in self.slots(id, holder) {
                 proposal.end(slot, version)?;
@@ -1398,8 +1421,8 @@ impl Approvals {
     }
 
     /// The status of the instance `id` at `now`, for the agent that waits for the approval of its owner. The identity of
-    /// an instance is a capability for its status: it has [`INSTANCE_BYTES`] random bytes, which only the agent, the
-    /// owner, and the receivers of the events of the site know, and the status tells nothing else.
+    /// an instance is a capability for its status: it is a digest of the complete request, with the random identities of
+    /// the agent and its owner, and the status tells nothing else.
     ///
     /// Cost class: [`Verify`](crate::limits::Class::Verify). The read of [`Self::approved`], and for a pending
     /// instance the read of [`Self::instance`].
@@ -1436,6 +1459,7 @@ impl Approvals {
             .await
             .map_err(Failure::Store)?;
         let record = record.ok_or(Error::Approval)?;
+        live(&record, latest).ok_or(Error::Expired)?;
         let approved = Approved::parse(&record.data).ok_or_else(|| {
             if Instance::parse(&record.data).is_some() {
                 Error::Approval
@@ -1447,7 +1471,6 @@ impl Approvals {
         })?;
         let request = &approved.instance.request;
         (approved.instance.id == *id && request.authority == self.grants.authority).ok_or(Error::Record)?;
-        (latest < request.expires).ok_or(Error::Expired)?;
         let retired = retire::read(retired.as_ref(), self.grants.limits).map_err(|_| Error::Record)?;
         retired
             .check(approved.algorithm, Some(approved.approved))
@@ -1455,64 +1478,49 @@ impl Approvals {
         Ok((approved, record, retired.dependency(retired_key)))
     }
 
-    /// Consumes the approval of the instance `id` with the operation of `scope`, whose typed operation is `operation`:
-    /// the route builds it from its own inputs. For a permission with a budget, charge the cost of the operation first
-    /// ([`Operation::cost`], [`Granted::charge`]). The check reads the approval and the retired set in one store call. The
-    /// approval must be of the agent, the owner, the revision of the grant, the audience, and the action on the
-    /// resource of the scope, and the digest of its request with `operation` must be the approved digest. So a changed
-    /// value, type, version, or label refuses. Then the scope holds the consumption, and its proposal ([`Granted::propose`]) reads the approval at its
-    /// version and ends it with the changes of the operation, in one commit. So a second consumption, also at the same
-    /// time, conflicts, and a crash before the commit leaves the approval and no operation.
+    /// Consumes the approval of the typed operation `operation` of `scope`, which the route builds from its own inputs. For
+    /// a permission with a budget, charge the cost of the operation first ([`Operation::cost`], [`Granted::charge`]). The
+    /// request of the operation gives the identity of its approval ([`Request::instance`]): it names the agent, the owner,
+    /// the revision of the grant, the audience, and each permission of the scope, with the type and each value. The check
+    /// reads the approval and the retired set in one store call, and the digest of the instance with this request must be
+    /// the approved digest. So a changed value, type, version, or label has no approval. Then the scope holds the
+    /// consumption, and its proposal ([`Granted::propose`]) reads the approval at its version and ends it with the changes
+    /// of the operation, in one commit. So a second consumption, also at the same time, conflicts, and a crash before the
+    /// commit leaves the approval and no operation.
     ///
-    /// Cost class: [`Verify`](crate::limits::Class::Verify). One read of two keys and one SHA-256 digest of the
+    /// Cost class: [`Verify`](crate::limits::Class::Verify). One read of two keys and two SHA-256 digests of the
     /// request.
     ///
     /// # Errors
     ///
-    /// [`Error::Cost`] for a permission with a budget whose scope holds no charge of the cost of `operation` in the
-    /// unit of the budget. [`Error::NotRequired`] if the operation needs no approval ([`Granted::needs_approval`]).
-    /// The errors of [`Self::approved`]. [`Error::Operation`] if the operation is not the approved one: another agent,
-    /// owner, audience, action, resource, type, version, label, or value. [`Error::Grant`] with
-    /// [`grant::Error::Revision`] for another revision of the grant.
+    /// [`Error::Cost`] if the scope holds a charge of another cost than the cost of `operation`, and for a permission with a
+    /// budget, if the scope holds no charge or the type has no cost field. [`Error::NotRequired`] if the operation needs no
+    /// approval ([`Granted::needs_approval`]). The errors of [`Self::approved`]: after [`Error::Approval`] and
+    /// [`Error::Expired`], ask the owner ([`Self::request`]). [`Error::Denied`] if the owner denied it before its end.
     pub async fn consume<S: Store>(
         &self,
         store: &mut S,
         scope: &mut Granted,
-        id: &InstanceId,
         operation: &Operation,
         now: Reading,
     ) -> Result<(), Failure<S::Error>> {
-        if let Some(budget) = scope.budget() {
-            let charged = operation
-                .cost()
-                .filter(|(unit, _)| **unit == budget.unit)
-                .map(|(_, cost)| cost);
-            (charged.is_some() && charged == scope.cost()).ok_or(Error::Cost)?;
-        }
-        scope.needs_approval().ok_or(Error::NotRequired)?;
-        let (approved, record, retired) = self.read(store, id, now).await?;
-        let request = &approved.instance.request;
-        let same = request.agent == *scope.agent()
-            && request.owner == *scope.owner()
-            && request.audience == *scope.audience()
-            && request.action == *scope.action()
-            && request.resource == *scope.resource();
-        same.ok_or(Error::Operation)?;
-        (request.revision == scope.revision()).ok_or(Error::Grant(grant::Error::Revision))?;
-        let executed = Request {
-            operation: operation.clone(),
-            ..request.clone()
+        let request = self.asks(scope, operation)?;
+        let id = request.instance()?;
+        let (approved, record, retired) = self.read(store, &id, now).await?;
+        // The identity is a short digest, so the digest that the owner signed decides.
+        let executed = Instance {
+            request,
+            ..approved.instance
         };
-        let digest = digest(id, &approved.instance.nonce, &executed.form()?)?;
-        (digest == approved.digest).ok_or(Error::Operation)?;
-        let slots = self.slots(id, approved.instance.holder());
+        (executed.digest()? == approved.digest).ok_or(Error::Approval)?;
+        let slots = self.slots(&id, executed.holder());
         scope.consumption = Some(Consumption {
-            ends: [(self.key(id), record.version)]
+            ends: [(self.key(&id), record.version)]
                 .into_iter()
                 .chain(slots.map(|(key, version, _)| (key, version)))
                 .collect(),
             retired,
-            expires: request.expires,
+            expires: executed.expires,
         });
         Ok(())
     }
@@ -1551,15 +1559,16 @@ impl Approvals {
         })
     }
 
-    /// Adds to `proposal` the new record `data` of the request `id` of `holder` and its slot records, until its end, and
-    /// the event `kind`, whose member `name` has the identity.
+    /// Adds to `proposal` the record `data` of the request `id` of `holder`, which replaces the ended record of the version
+    /// `previous`, and its slot records, until its end, and the event `kind`, whose member `name` has the identity.
     fn place(
         &self,
         proposal: &mut Proposal,
         (kind, name, id): (event::Type, &str, &InstanceId),
         holder: Holder<'_>,
+        previous: Option<&AuthorityVersion>,
         data: Box<[u8]>,
-    ) -> Result<(), transition::Error> {
+    ) -> Result<(), Error> {
         let (agent, owner, .., expires) = holder;
         proposal.event(
             kind,
@@ -1570,8 +1579,8 @@ impl Approvals {
                 ("expires", &expires.as_secs()),
             ],
         );
-        let record = (self.key(id), self.version(1, &data), data);
-        for (key, version, data) in [record].into_iter().chain(self.slots(id, holder)) {
+        proposal.write(self.key(id), previous, self.next(previous, &data)?, Some(expires), data)?;
+        for (key, version, data) in self.slots(id, holder) {
             proposal.write(key, None, version, Some(expires), data)?;
         }
         proposal.until(expires);
@@ -1609,19 +1618,32 @@ impl Approvals {
         Kind::Approval.form_key([Value::Text(COOL_DOWN_FORM), authority, agent.to_cbor()])
     }
 
-    /// The operation identity of the denial of the instances `ids`: the SHA-256 digest of
-    /// `["rsauthnz.approval.denied.1", authority, [id, …]]`. It differs from the identity of their approval, so the
-    /// lookup of a lost reply gives the outcome of the operation that the server sent.
-    fn denial(&self, ids: &[InstanceId]) -> OperationId {
-        let ids = ids.iter().map(|id| Value::Bytes(id.as_bytes())).collect();
+    /// The operation identity of the denial of `held`: the SHA-256 digest of `["rsauthnz.approval.denied.2", authority,
+    /// [version, …]]`, with the coordinate of the version of each record, which has the digest of its data. It differs from
+    /// the identity of their approval, so the lookup of a lost reply gives the outcome of the operation that the server
+    /// sent.
+    fn denial(&self, held: &[(Placed, AuthorityVersion)]) -> OperationId {
+        let versions = held.iter().map(|(_, version)| Value::Bytes(version.coordinate()));
         let authority = self.grants.authority.to_cbor();
-        OperationId::of([Value::Text(DENIED_FORM), authority, Value::Array(ids)])
+        OperationId::of([Value::Text(DENIED_FORM), authority, Value::Array(versions.collect())])
+    }
+
+    /// The version of the record `data` that replaces the version `previous`: its count, plus one.
+    fn next(&self, previous: Option<&AuthorityVersion>, data: &[u8]) -> Result<AuthorityVersion, Error> {
+        let count = previous.map_or(Some(0), AuthorityVersion::count);
+        let count = count.and_then(|count| count.checked_add(1)).ok_or(Error::Record)?;
+        Ok(self.version(count, data))
     }
 
     /// The version `count` of the record `data`.
     fn version(&self, count: u64, data: &[u8]) -> AuthorityVersion {
         AuthorityVersion::counted(self.grants.authority.clone(), count, &crypto::sha256(data))
     }
+}
+
+/// Whether `latest` is before the end of `record`. Each approval record has an end.
+fn live(record: &Record, latest: Duration) -> bool {
+    record.end.is_some_and(|end| latest < end)
 }
 
 /// The pending instance of the approval record `record`: [`Error::Instance`] for an approval, which consumed the
@@ -1726,8 +1748,8 @@ pub enum Error {
     /// The operation needs no approval: the permission has no mark, or the cost is not over its threshold. The
     /// operation runs with its scope alone.
     NotRequired,
-    /// For a permission with a budget: the type of the operation has no cost field, or one of another unit than the
-    /// budget, or the scope holds no charge of the cost of the operation ([`Granted::charge`]).
+    /// The scope holds a charge of another cost than the operation shows ([`Operation::cost`]). Or a permission has a budget,
+    /// and the scope holds no charge ([`Granted::charge`]) or the type of the operation has no cost field.
     Cost,
     /// No declared type has the identifier and the version of a request, or two declarations of an
     /// [`Auth`](crate::auth::Auth) have them.
@@ -1763,12 +1785,9 @@ pub enum Error {
     /// The owner denied an instance of the agent, and each new request of the agent refuses until this time, as the
     /// time since the Unix epoch in whole seconds ([`COOL_DOWN`]).
     CoolDown(Duration),
-    /// The store holds no approval of the instance: it is still pending, its consumption ended it, or a restore ended
-    /// it.
+    /// The store holds no approval of the instance or of the operation: no commit wrote it, it is still pending, its
+    /// consumption ended it, or a restore ended it. Ask the owner ([`Approvals::request`]).
     Approval,
-    /// The operation is not the operation of the approval: another agent, owner, audience, action, resource, type,
-    /// version, label, or value.
-    Operation,
     /// The passkey assertion refuses. The error gives the recovery.
     Passkey(passkey::Error),
     /// The passkey, or the session of a review or an approval through an [`Auth`](crate::auth::Auth), is of another
@@ -1815,7 +1834,6 @@ impl Recover for Error {
             Self::Grant(error) => error.recovery(),
             Self::Owner
             | Self::Denied
-            | Self::Operation
             | Self::Retired(_)
             | Self::NotRequired
             | Self::Cost
@@ -1847,7 +1865,7 @@ impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::NotRequired => f.write_str("the operation needs no approval"),
-            Self::Cost => f.write_str("the cost does not fit the budget of the permission"),
+            Self::Cost => f.write_str("the scope does not charge the cost that the operation shows"),
             Self::Type => f.write_str("no declared type of operation has the identifier and the version"),
             Self::Value(at) => write!(f, "the value at index {at} is missing or outside the kind of its field"),
             Self::Lifetime => f.write_str("the lifetime is zero or too long"),
@@ -1865,10 +1883,9 @@ impl fmt::Display for Error {
                 "the owner denied a request of the agent: ask again at {}",
                 until.as_secs()
             ),
-            Self::Approval => f.write_str("the store holds no approval of the instance"),
+            Self::Approval => f.write_str("the store holds no approval of the operation"),
             Self::Passkey(error) => write!(f, "the passkey assertion refused: {error}"),
             Self::Owner => f.write_str("the passkey or the session is of another account than the owner"),
-            Self::Operation => f.write_str("the operation is not the operation of the approval"),
             Self::Grant(error) => write!(f, "the grant refused: {error}"),
             Self::Retired(primitive) => write!(f, "the authority retired {primitive:?}"),
             Self::Page => f.write_str("the path of the approval page is not a path with no query and no fragment"),

@@ -843,7 +843,7 @@ impl Bridge {
             action: &action,
             resource: &target,
         };
-        let ([], decision) = authz::decide(store, policy, &decided, []).await?;
+        let (decision, decided_reads) = authz::decide(store, policy, &decided).await?;
         let deadline = decision.valid(&decided, latest).ok_or(Error::Denied)?.expires;
         let actions: Vec<&Id<Action>> = id_jag
             .scope
@@ -879,7 +879,7 @@ impl Bridge {
             time: now,
         };
         let mut proposal = Proposal::start(operation, audit, request, self.grants.limits)?;
-        authz::dependencies(&decision.reads)
+        authz::dependencies(&decided_reads)
             .chain(authz::dependencies(&reads))
             .try_for_each(|read| proposal.read(read))?;
         held.bind(&self.grants.agents, &mut proposal, anchor)?;

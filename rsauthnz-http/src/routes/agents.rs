@@ -86,8 +86,9 @@ impl Terms {
 }
 
 impl<S: Store + Journal + Clone> Routes<S> {
-    /// The scope of the request of an agent for `action` on `resource`, for a route of the application. For the audience
-    /// of the site, the request has one of these:
+    /// The scope of the request of an agent for `permissions`, each an action on a resource, for a route of the
+    /// application. One operation can need more than one: name each of them in one call, because a signature serves one
+    /// call. For the audience of the site, the request has one of these:
     ///
     /// - The HTTP message signature of an enrolled agent.
     /// - The short secret of an enrolled agent ([`short_secret`]).
@@ -114,18 +115,14 @@ impl<S: Store + Journal + Clone> Routes<S> {
     pub async fn agent<B: SignedBody>(
         &self,
         request: &Request<B>,
-        action: &Id<Action>,
-        resource: &Id<Resource>,
+        permissions: &[(&Id<Action>, &Id<Resource>)],
     ) -> Result<Granted, Problem> {
         let evidence = self.evidence(request).await?;
-        self.auth
-            .agent(&evidence, action, resource)
-            .await
-            .map_err(Problem::from)
+        self.auth.agent(&evidence, permissions).await.map_err(Problem::from)
     }
 
-    /// The scope of [`Self::agent`], also for an action that the owner limits. The route charges the cost of the operation
-    /// and consumes its approval, or takes a hold ([`Auth::agent_limited`](rsauthnz::auth::Auth::agent_limited)).
+    /// The scope of [`Self::agent`], also for an action that the owner limits. The route executes the operation or takes a
+    /// hold ([`Auth::agent_limited`](rsauthnz::auth::Auth::agent_limited)).
     ///
     /// Cost class: [`Verify`](rsauthnz::limits::Class::Verify). The checks and the reads of [`Self::agent`].
     ///
@@ -135,12 +132,11 @@ impl<S: Store + Journal + Clone> Routes<S> {
     pub async fn agent_limited<B: SignedBody>(
         &self,
         request: &Request<B>,
-        action: &Id<Action>,
-        resource: &Id<Resource>,
+        permissions: &[(&Id<Action>, &Id<Resource>)],
     ) -> Result<Granted, Problem> {
         let evidence = self.evidence(request).await?;
         self.auth
-            .agent_limited(&evidence, action, resource)
+            .agent_limited(&evidence, permissions)
             .await
             .map_err(Problem::from)
     }
@@ -268,8 +264,8 @@ impl<S: Store + Journal + Clone> Routes<S> {
     /// A short secret of the agent of the signature of the request, for a client that cannot sign.
     pub(super) async fn agent_secret<B: AsRef<[u8]>>(&self, request: &Request<B>) -> Answer {
         let ([], asked) = grant_terms(machine_json(request, BODY_BYTES_MAX)?, [])?;
-        let permissions = asked.permissions.into_iter();
-        let permissions: Vec<_> = permissions.map(|named| (named.resource, named.action)).collect();
+        let permissions = asked.permissions.iter();
+        let permissions: Vec<_> = permissions.map(|named| (&named.action, &named.resource)).collect();
         let evidence = self.evidence(request).await?;
         let (secret, end) = self.auth.agent_secret(&evidence, &permissions).await?;
         reply(|place| {

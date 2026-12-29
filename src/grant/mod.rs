@@ -55,7 +55,7 @@ pub use self::history::History;
 pub use self::hold::{
     Ack, DEADLINE_DEFAULT, DEADLINE_MAX, Hold, PENDING_MAX, REFUSAL_BYTES_MAX, Refusal, Settle, Settlement,
 };
-pub use self::secret::{SECRET_CHARS, SECRET_LIFETIME, SECRET_PERMISSIONS_MAX, short_secret};
+pub use self::secret::{SECRET_CHARS, SECRET_LIFETIME, short_secret};
 pub use self::usage::{GRANULARITY_DEFAULT, LastUse, USES_DEFAULT, Usage};
 
 pub(crate) mod budget;
@@ -108,7 +108,7 @@ pub enum Approval {
     /// The grant alone admits the operation.
     NotRequired,
     /// The operation also needs a one-use approval of the owner. The check gives the mark
-    /// ([`Granted::approval`](crate::authz::Granted::approval)).
+    /// ([`Granted::permissions`](crate::authz::Granted::permissions)).
     Required,
     /// An operation whose cost is over this threshold, in the unit of the budget of the permission, also needs a
     /// one-use approval of the owner that binds its cost. The permission needs a budget.
@@ -239,6 +239,11 @@ pub struct Permission {
 }
 
 impl Permission {
+    /// Whether the permission is of `action` on `resource`.
+    pub(crate) fn names(&self, action: &Id<Action>, resource: &Id<Resource>) -> bool {
+        self.action == *action && self.resource == *resource
+    }
+
     /// Whether the owner limits each operation, with a budget or with an approval, so that the operation needs a commit
     /// through the store of the authority.
     pub(crate) fn limited(&self) -> bool {
@@ -354,8 +359,7 @@ impl Grant {
                     (Some(parent), Some(child)) => parent.unit == child.unit,
                     _ => true,
                 };
-                parent.resource == child.resource
-                    && parent.action == child.action
+                parent.names(&child.action, &child.resource)
                     && child.approval.covers(parent.approval)
                     && child.approval.covers(allowance.approval)
                     && units
@@ -365,6 +369,18 @@ impl Grant {
             && draft.audiences.iter().all(|audience| self.audiences.contains(audience))
             && draft.allowance.is_none_or(|child| allowance.admits(child))
             && draft.permissions.iter().all(permitted)
+    }
+
+    /// The budget of each of `permissions` that the grant limits with one, with the permission as the grant names it.
+    pub(crate) fn budgets<'a>(
+        &'a self,
+        permissions: &'a [Permission],
+    ) -> impl Iterator<Item = (&'a Permission, &'a Budget)> {
+        self.permissions.iter().filter_map(|named| {
+            let used = |permission: &Permission| permission.names(&named.action, &named.resource);
+            let budget = named.budget.as_ref().filter(|_| permissions.iter().any(used));
+            Some((named, budget?))
+        })
     }
 
     /// The grant of the record `record`, or `None` for another form, or for more audiences or permissions than
@@ -564,10 +580,8 @@ pub(crate) fn within(narrower: &Draft<'_>, wider: &Draft<'_>) -> bool {
             .iter()
             .all(|audience| wider.audiences.contains(audience))
         && narrower.permissions.iter().all(|wanted| {
-            wider
-                .permissions
-                .iter()
-                .any(|named| named.resource == wanted.resource && named.action == wanted.action)
+            let named = |named: &Permission| named.names(&wanted.action, &wanted.resource);
+            wider.permissions.iter().any(named)
         })
 }
 
@@ -1004,7 +1018,7 @@ impl Grants {
             };
             let kept = live
                 .and_then(|previous| {
-                    let same = |earlier: &&Permission| earlier.resource == *resource && earlier.action == *action;
+                    let same = |earlier: &&Permission| earlier.names(action, resource);
                     previous.permissions.iter().find(same)?.budget.as_ref()
                 })
                 .filter(|earlier| earlier.unit == budget.unit && earlier.window == budget.window);
@@ -1269,14 +1283,14 @@ impl Grants {
                 action: &permission.action,
                 resource: &permission.resource,
             };
-            let ([], decision) = authz::decide(store, policy, &request, []).await?;
+            let (decision, read) = authz::decide(store, policy, &request).await?;
             if let Some(permit) = decision.valid(&request, latest) {
                 let approval = permission.approval.under(permit);
                 permissions.push(Permission {
                     approval,
                     ..permission.clone()
                 });
-                reads.extend(decision.reads);
+                reads.extend(read);
             }
         }
         (!permissions.is_empty()).ok_or(Error::Authority)?;
@@ -1352,7 +1366,7 @@ impl Grants {
         };
         let audiences_distinct = distinct(audiences.len(), &|i, j| audiences[i] == audiences[j]);
         let permissions_distinct = distinct(permissions.len(), &|i, j| {
-            permissions[i].resource == permissions[j].resource && permissions[i].action == permissions[j].action
+            permissions[i].names(&permissions[j].action, &permissions[j].resource)
         });
         (audiences_distinct && permissions_distinct).ok_or(Error::Draft)?;
         let budget_valid = |permission: &Permission| match (&permission.budget, permission.approval) {
@@ -1501,7 +1515,8 @@ pub enum Error {
     /// The draft has no audience or no permission, names one twice, or has an allowance with no child, more than
     /// [`CHILDREN_MAX`] children, no level, or more than [`DEPTH_MAX`] levels.
     Draft,
-    /// The draft has more audiences or permissions than the limits permit.
+    /// The draft has more audiences or permissions than the limits permit. Or a request of an agent names no permission,
+    /// or more than [`PERMISSIONS_MAX`](authz::PERMISSIONS_MAX).
     Limit(Limit),
     /// The deadline is not after the time of the reading. A grant always ends.
     Deadline,
@@ -1513,7 +1528,7 @@ pub enum Error {
     /// A new budget starts at the earliest time of the reading, and that time is not after the replay floor of the
     /// store: a start or a restore set it some seconds ago. Propose again in a moment.
     Floor,
-    /// The unit of the cost of the operation is not the unit of the budget of the permission.
+    /// The unit of the cost of the operation is not the unit of each budget of its permissions.
     Unit,
     /// The cost of the operation is over the rest of the budget in its window, so nothing is charged. The next window
     /// has the full limit, or the owner can raise the limit.
@@ -1648,12 +1663,12 @@ impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Draft => f.write_str("the draft has no audience or no permission, or names one twice"),
-            Self::Limit(limit) => write!(f, "the draft passes a bound: {limit:?}"),
+            Self::Limit(limit) => write!(f, "the draft or the request passes a bound: {limit:?}"),
             Self::Deadline => f.write_str("the deadline of the grant is not after the time of the reading"),
             Self::Authority => f.write_str("the owner does not hold the permission now"),
             Self::Budget => f.write_str("the budget of a permission of the draft is not valid"),
             Self::Floor => f.write_str("a new budget starts at or before the replay floor of the store"),
-            Self::Unit => f.write_str("the unit of the cost is not the unit of the budget"),
+            Self::Unit => f.write_str("the unit of the cost is not the unit of each budget"),
             Self::Spent => f.write_str("the cost is over the rest of the budget in its window"),
             Self::Restored => f.write_str("the window of the budget started at or before the replay floor"),
             Self::Retired(primitive) => write!(f, "the authority retired {primitive:?}, an algorithm of the request"),

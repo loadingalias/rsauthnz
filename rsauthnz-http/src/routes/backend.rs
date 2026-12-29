@@ -4,11 +4,10 @@
 use core::time::Duration;
 
 use http::Request;
-use rsauthnz::approval::{InstanceId, Operation};
 use rsauthnz::authz::Granted;
 use rsauthnz::cbor::{self, Value};
 use rsauthnz::grant::{self, Hold};
-use rsauthnz::id::{Id, Kind};
+use rsauthnz::id::{Action, Id, Kind, Resource};
 use rsauthnz::limits::Limits;
 use rsauthnz::session;
 use rsauthnz::store::{Journal, Store};
@@ -53,6 +52,14 @@ fn operation(value: &Value<'_>) -> Result<OperationId, Problem> {
     OperationId::new(bytes).map_err(|_| refuse())
 }
 
+/// The permission of the CBOR array `[resource, action]`.
+fn permission(value: &Value<'_>) -> Result<(Id<Action>, Id<Resource>), Problem> {
+    match value {
+        Value::Array(pair) if let [resource, action] = pair.as_slice() => Ok((id(action)?, id(resource)?)),
+        _ => Err(refuse()),
+    }
+}
+
 /// The request of an agent as the backend received it, with the SHA-256 digest `digest` of its body.
 fn forwarded(method: &str, target: &str, headers: &[Value<'_>], digest: &[u8]) -> Result<Request<BodyDigest>, Problem> {
     let mut request = Request::builder().method(method).uri(target);
@@ -85,14 +92,16 @@ impl<S: Store + Journal + Clone> Routes<S> {
     /// `call`, the CBOR form of one array:
     ///
     /// - `["keys"]`: the assertion keys ([`Keys::to_bytes`](rsauthnz::session::assertion::Keys::to_bytes)).
-    /// - `["agent", method, target, headers, digest, action, resource]`: the signed request of an agent as the backend
+    /// - `["agent", method, target, headers, digest, permissions]`: the signed request of an agent as the backend
     ///   received it, with its path and query as the target, each header as `[name, value]`, and the SHA-256 digest of
-    ///   its body. The check takes its replay record ([`Routes::agent`]), and gives `[agent, owner, revision]`.
+    ///   its body, and each permission of its operation as `[resource, action]`. The check takes its replay record
+    ///   ([`Routes::agent`]), and gives `[agent, owner, revision]`.
     /// - `["agent_limited", …]` with the same members ([`Routes::agent_limited`]).
-    /// - `["hold", …, operation, unit, cost, deadline, approval]` after the same members: the hold of `cost` of `unit`
-    ///   until `deadline` seconds after now ([`Auth::hold`](rsauthnz::auth::Auth::hold)). `approval` is null, or
-    ///   `[instance, form]` with the canonical form of the typed operation that the backend executes
-    ///   ([`Operation::form`]).
+    /// - `["execute", …, operation, form]` after the same members: the typed operation of the canonical form `form`
+    ///   ([`Operation::form`](rsauthnz::approval::Operation::form)), which the backend builds from its own inputs
+    ///   ([`Auth::execute`](rsauthnz::auth::Auth::execute)). It gives whether this call committed it.
+    /// - `["hold", …, operation, form, deadline]` after the same members: the hold of the operation until `deadline`
+    ///   seconds after now ([`Auth::hold`](rsauthnz::auth::Auth::hold)).
     /// - `["capture", operation]`, `["void", operation, refusal]`, and `["hold_outcome", operation]`.
     ///
     /// The last four calls give the hold ([`Hold::to_cbor`]), or null for a void or a lookup of no hold.
@@ -116,29 +125,31 @@ impl<S: Store + Journal + Clone> Routes<S> {
                 return output(&Value::Bytes(&keys.map_err(session::Error::Time)?.to_bytes()));
             }
             [
-                Value::Text(name @ ("agent" | "agent_limited" | "hold")),
+                Value::Text(name @ ("agent" | "agent_limited" | "execute" | "hold")),
                 Value::Text(method),
                 Value::Text(target),
                 Value::Array(headers),
                 Value::Bytes(digest),
-                action,
-                resource,
+                Value::Array(permissions),
                 rest @ ..,
             ] => {
                 let forwarded = forwarded(method, target, headers, digest)?;
-                let (action, resource) = (id(action)?, id(resource)?);
+                let named = permissions.iter().map(permission).collect::<Result<Vec<_>, _>>()?;
+                let named: Vec<_> = named.iter().map(|(action, resource)| (action, resource)).collect();
+                let typed = |form| self.auth.operation(form).map_err(|_| refuse());
                 match (*name, rest) {
-                    ("agent", []) => return caller(&self.agent(&forwarded, &action, &resource).await?),
-                    ("agent_limited", []) => return caller(&self.agent_limited(&forwarded, &action, &resource).await?),
-                    ("hold", [held, unit, Value::Unsigned(cost), Value::Unsigned(deadline), approval]) => {
-                        let (held, unit, approval) = (operation(held)?, id(unit)?, self.approval(approval)?);
-                        let approval = approval.as_ref().map(|(instance, approved)| (instance, approved));
-                        let mut scope = self.agent_limited(&forwarded, &action, &resource).await?;
-                        let (target, deadline) = (Value::Text(target), Duration::from_secs(*deadline));
-                        let hold = self
-                            .auth
-                            .hold(&mut scope, held, target, &unit, *cost, deadline, approval);
-                        Some(hold.await?)
+                    ("agent", []) => return caller(&self.agent(&forwarded, &named).await?),
+                    ("agent_limited", []) => return caller(&self.agent_limited(&forwarded, &named).await?),
+                    ("execute", [id, Value::Bytes(form)]) => {
+                        let (id, typed) = (operation(id)?, typed(form)?);
+                        let mut scope = self.agent_limited(&forwarded, &named).await?;
+                        let receipt = self.auth.execute(&mut scope, &id, &typed).await?;
+                        return output(&Value::Bool(receipt.is_first()));
+                    }
+                    ("hold", [id, Value::Bytes(form), Value::Unsigned(deadline)]) => {
+                        let (id, typed, deadline) = (operation(id)?, typed(form)?, Duration::from_secs(*deadline));
+                        let mut scope = self.agent_limited(&forwarded, &named).await?;
+                        Some(self.auth.hold(&mut scope, &id, &typed, deadline).await?)
                     }
                     _ => return Err(refuse()),
                 }
@@ -152,19 +163,5 @@ impl<S: Store + Journal + Clone> Routes<S> {
             _ => return Err(refuse()),
         };
         output(&hold.as_ref().map_or(Value::Null, Hold::to_cbor))
-    }
-
-    /// The approval of a hold: the instance that the agent names, and the operation that the backend executes.
-    fn approval(&self, value: &Value<'_>) -> Result<Option<(InstanceId, Operation)>, Problem> {
-        let approval = match value {
-            Value::Null => return Ok(None),
-            Value::Array(approval) => approval.as_slice(),
-            _ => return Err(refuse()),
-        };
-        let [Value::Bytes(instance), Value::Bytes(form)] = approval else {
-            return Err(refuse());
-        };
-        let instance = InstanceId::from_bytes((*instance).try_into().map_err(|_| refuse())?);
-        Ok(Some((instance, self.auth.operation(form).map_err(|_| refuse())?)))
     }
 }

@@ -205,15 +205,14 @@ fn a_decision_from_one_tuple_adds_no_call_of_the_binding_to_the_agent_check() {
     grantor.issue(&fresh, &[permission("repo-x", "repo.read")], time(3600), 30);
     let released = grantor.issued(grantor.holder, API, None, 31).expect("a credential");
     let evidence = grantor.evidence(&grantor.shown(&released, API), 31);
-    let (read, x) = (action("repo.read"), resource("repo-x"));
+    let named = [(&action("repo.read"), &resource("repo-x"))];
     let calls = |grantor: &mut Grantor| {
         let mut counting = Counting::new(&mut grantor.world.site.node.memory);
         let check = authz::check_agent(
             &grantor.grants,
             &mut counting,
             &evidence,
-            &read,
-            &x,
+            &named,
             &grantor.policy,
             at(31),
         );

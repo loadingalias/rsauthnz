@@ -259,7 +259,7 @@ impl HealthRecord {
         let query = request.uri().query().unwrap_or_default();
         let name = query.strip_prefix("ward=").ok_or_else(refuse)?;
         let resource = ward(name).ok_or_else(refuse)?;
-        self.routes.agent(&request, &action(CHART_READ), &resource).await?;
+        self.routes.agent(&request, &[(&action(CHART_READ), &resource)]).await?;
         let chart = self.chart().json(name).map_err(|_| refuse())?;
         Ok(rsauthnz_http::json(chart))
     }
@@ -270,7 +270,10 @@ impl HealthRecord {
     async fn record_dose(self, request: Request<Bytes>) -> Result<Response<Vec<u8>>, Problem> {
         let dose = dose(&request)?;
         let resource = ward(&dose.ward).ok_or(ProblemKind::Recovery(Recovery::Refuse))?;
-        let scope = self.routes.agent(&request, &action(DOSE_RECORD), &resource).await?;
+        let scope = self
+            .routes
+            .agent(&request, &[(&action(DOSE_RECORD), &resource)])
+            .await?;
         // A chart never drops a dose, so a full chart refuses a new one before its commit.
         (self.chart().doses(&dose.ward) < DOSES_MAX).ok_or(ProblemKind::Recovery(Recovery::Refuse))?;
         let proposal = proposal(&scope, &dose, self.routes.auth().now())?;
@@ -294,7 +297,10 @@ impl HealthRecord {
     async fn outcome(self, request: Request<Bytes>) -> Result<Response<Vec<u8>>, Problem> {
         let dose = dose(&request)?;
         let resource = ward(&dose.ward).ok_or(ProblemKind::Recovery(Recovery::Refuse))?;
-        let scope = self.routes.agent(&request, &action(DOSE_RECORD), &resource).await?;
+        let scope = self
+            .routes
+            .agent(&request, &[(&action(DOSE_RECORD), &resource)])
+            .await?;
         let auth = self.routes.auth();
         let now = auth.now();
         let operation = proposal(&scope, &dose, now)?.operation().clone();

@@ -10,7 +10,7 @@ use rsauthnz::oidc::{self, API_BYTES_MAX, ApiCall, Config, FetchError, Security,
 use rsauthnz::session::Identifier;
 use rsauthnz_http::routes::SESSION;
 
-use super::approvals::{approval, poll};
+use super::approvals::poll;
 use super::provider::{B, config, field, id_token, set};
 use super::*;
 
@@ -320,14 +320,14 @@ fn an_agent_calls_the_api_of_a_provider_of_its_owner_and_gets_no_token() {
     let request = broker.request("GET", "invoices", &[], b"");
     let action = id(&format!("{PROVIDER}:GET"));
     let resource = id(&format!("{PROVIDER}:{B}"));
-    let scope = ready(broker.site.routes.agent(&request, &action, &resource)).expect("a scope");
+    let scope = ready(broker.site.routes.agent(&request, &[(&action, &resource)])).expect("a scope");
     let call = ApiCall {
         method: "GET",
         url: "https://evil.example/invoices",
         fields: &[],
         body: b"",
     };
-    let refused = ready(auth.provider_call(scope, &call, None));
+    let refused = ready(auth.provider_call(scope, &call));
     assert!(matches!(refused, Err(auth::Error::Provider(oidc::Error::Api))));
 
     broker.unlink();
@@ -473,8 +473,8 @@ fn a_connection_survives_an_outage_and_ends_with_its_refresh_token() {
 }
 
 /// Contract: a call that needs an approval reaches no provider before its owner approves it. The owner sees the
-/// method, the address and the body. The approval serves that call one time, and no changed call. The owner gets no
-/// request for a body that is not text, a dot segment, or an ended connection.
+/// method, the address and the body. The approval serves that call one time, and a changed call waits for its own
+/// approval. The owner gets no request for a body that is not text, a dot segment, or an ended connection.
 #[test]
 fn an_owner_approves_one_call_with_its_method_address_and_body() {
     let mut broker = Broker::new("broker-approval", "POST", r#","approval":true"#);
@@ -485,16 +485,14 @@ fn an_owner_approves_one_call_with_its_method_address_and_body() {
         assert_eq!(seen(&refused), (403, r#"{"recovery":"refuse"}"#), "{target}");
     }
 
-    let asked = broker.call("POST", "refunds", &[json], body, reply(201, "{}"));
-    assert_eq!(asked.status(), StatusCode::ACCEPTED);
-    let instance = member(seen(&asked).1, "instance").to_owned();
-    assert_eq!(
-        member(seen(&asked).1, "page"),
-        format!("{ORIGIN}/approve?instance={instance}")
-    );
-    let review = format!(r#"{{"query":"?instance={instance}"}}"#);
+    let asked = |broker: &Broker, body| {
+        let refused = Problem::of(&broker.call("POST", "refunds", &[json], body, reply(201, "{}")));
+        assert!(broker.calls().is_empty());
+        refused.as_ref().and_then(Problem::waiting).cloned()
+    };
+    let waiting = asked(&broker, body).expect("a request to the owner");
     let (alice, passkey, handle) = &mut broker.alice;
-    let reviewed = broker.site.post(alice, "/approvals/review", review.as_bytes());
+    let reviewed = broker.site.cards(alice, &waiting);
     for value in [
         r#""value":"POST""#,
         r#""value":"https://api.example/refunds""#,
@@ -503,22 +501,16 @@ fn an_owner_approves_one_call_with_its_method_address_and_body() {
     ] {
         assert!(reviewed.contains(value), "{value} is not in {reviewed}");
     }
-    let (approve, challenge) = approval(&reviewed);
-    let assertion = Get::new(passkey, RP_ID, ORIGIN, challenge, *handle).json();
-    broker.site.post(alice, &approve, &assertion);
-    assert!(broker.calls().is_empty());
+    broker.site.approve(alice, (passkey, *handle), &reviewed);
 
-    let fields = [json, ("approval-instance", &*instance)];
-    let changed = broker.call("POST", "refunds", &fields, br#"{"amount":8}"#, reply(201, "{}"));
-    assert_eq!(seen(&changed), (403, r#"{"recovery":"refuse"}"#));
+    assert!(asked(&broker, br#"{"amount":8}"#).is_some(), "a changed call");
     assert_eq!(
-        seen(&broker.call("POST", "refunds", &fields, body, reply(201, "{}"))),
+        seen(&broker.call("POST", "refunds", &[json], body, reply(201, "{}"))),
         (201, "{}")
     );
     let call = r#"POST https://api.example/refunds [("content-type", "application/json")] DPoP token-1 {"amount":7}"#;
     assert_eq!(broker.calls(), [call]);
-    let again = broker.call("POST", "refunds", &fields, body, reply(201, "{}"));
-    assert_eq!(again.status(), StatusCode::CONFLICT);
+    assert!(asked(&broker, body).is_some(), "the approval served one call");
     broker.unlink();
     let ended = broker.call("POST", "refunds", &[json], body, reply(201, "{}"));
     assert!(seen(&ended).1.contains("#provider-consent"), "{ended:?}");

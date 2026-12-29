@@ -117,8 +117,8 @@ fn an_agent_enrolls_with_a_browser_and_signs_with_a_current_credential() {
     // The memory binding refuses each signature from before its start plus the skew of an agent and twice the bound.
     site.advance(60);
     assert_eq!(read(agent), Ok(()));
-    let named = [(id("test:doc-1"), id("test:doc.read"))];
-    let (secret, end) = ready(client.short_secret(agent, &named)).expect("a short secret");
+    let (action, resource) = (id("test:doc.read"), id("test:doc-1"));
+    let (secret, end) = ready(client.short_secret(agent, &[(&action, &resource)])).expect("a short secret");
     assert_eq!(end, site.now().estimate() + grant::SECRET_LIFETIME);
     let bearer = format!("Bearer {}", secret.as_str());
     site.standard(&bearer, "test:doc.read").unwrap();

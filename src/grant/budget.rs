@@ -14,7 +14,7 @@ use alloc::vec::Vec;
 use core::num::NonZeroU64;
 use core::time::Duration;
 
-use super::{Error, Failure};
+use super::{Error, Failure, Grant, Permission};
 use crate::cbor::{self, Value};
 use crate::crypto;
 use crate::id::{Action, Authority, AuthorityVersion, Id, Resource, Unit};
@@ -178,76 +178,92 @@ pub(crate) async fn records<S: Store>(store: &mut S, keys: &[Key]) -> Result<Vec
     Ok(records)
 }
 
-/// The charge of the cost of one operation to the window of its budget, which a scope holds
-/// ([`Granted::charge`](crate::authz::Granted::charge)). Its proposal reads the window record and the replay floor, writes
-/// the new sum, and ends at the end of the window.
+/// The charge of the cost of one operation to each budget that it uses, which a scope holds
+/// ([`Granted::charge`](crate::authz::Granted::charge)). Its proposal reads each window record and the replay floor,
+/// writes each new sum, and ends at the end of the first window that ends.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Charge {
     pub(crate) unit: Id<Unit>,
     pub(crate) cost: u64,
-    /// The key of the record of the window.
-    pub(crate) window: Key,
-    /// The read of that record, and the write of the new sum. A cost of zero charges nothing, so it writes nothing.
-    read: Dependency,
-    write: Option<Change>,
-    /// The read of the replay floor.
-    floor: Dependency,
-    /// The end of the window.
+    /// The window of each budget, or none for an operation with no budget.
+    pub(crate) windows: Vec<Charged>,
+    /// The read of the replay floor, for an operation with a budget.
+    floor: Option<Dependency>,
+    /// The end of the first window that ends, or [`Duration::MAX`] with no budget.
     pub(crate) end: Duration,
 }
 
+/// The charge of one window: the key of its record, the read of that record, and the write of the new sum. A cost of zero
+/// charges nothing, so it writes nothing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Charged {
+    pub(crate) key: Key,
+    read: Dependency,
+    write: Option<Change>,
+}
+
 impl Charge {
-    /// The charge of `cost` in `unit` to the window of `budget` that holds `earliest`, of the permission of `action` on
-    /// `resource` of the grant at `grant` (`version`), which ends at `deadline`.
+    /// The charge of `cost` in `unit` to the window of each of `budgets` that holds `earliest`. A budget comes with the
+    /// key of its grant, the grant, and the permission.
     ///
     /// # Errors
     ///
     /// [`Error::Unit`], [`Error::Restored`], [`Error::Spent`], and [`Error::Record`] as for
-    /// [`Granted::charge`](crate::authz::Granted::charge), and [`Failure::Store`] if the read fails.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "the store, the budget, the permission, the grant, the cost, and the time are each one input of one charge"
-    )]
+    /// [`Granted::charge`](crate::authz::Granted::charge), and [`Failure::Store`] if a read fails.
     pub(crate) async fn new<S: Store>(
         store: &mut S,
-        budget: &Budget,
-        (resource, action): (&Id<Resource>, &Id<Action>),
-        (grant, version, deadline): (&Key, &AuthorityVersion, Duration),
+        budgets: &[(&Key, &Grant, &Permission, &Budget)],
         unit: &Id<Unit>,
         cost: u64,
         earliest: Duration,
         limits: Limits,
     ) -> Result<Self, Failure<S::Error>> {
-        (*unit == budget.unit).ok_or(Error::Unit)?;
-        let (start, end) = budget.window(earliest, deadline);
-        let key = budget.key(grant, resource, action, start);
-        let floor_key = store::floor_key();
-        let [record, floor] = store.read_keys([&key, &floor_key]).await.map_err(Failure::Store)?;
-        let floor = floor.ok_or(Error::Restored)?;
-        let floor_end = record::floor_end(&floor.data).ok_or(Error::Restored)?;
-        (start > floor_end).ok_or(Error::Restored)?;
-        let (sum, writes) = sum(record.as_ref(), limits)?;
-        let sum = sum.checked_add(cost).filter(|&sum| sum <= budget.limit.get());
-        let sum = sum.ok_or(Error::Spent)?;
-        Ok(Self {
+        let mut charge = Self {
             unit: unit.clone(),
             cost,
-            window: key.clone(),
-            read: Dependency::of(key.clone(), record.as_ref()),
-            write: (cost > 0).then(|| write(key, version.owner(), writes, sum, end)),
-            floor: Dependency::Version(floor_key, floor.version),
-            end,
-        })
+            windows: Vec::new(),
+            floor: None,
+            end: Duration::MAX,
+        };
+        let (mut keys, mut bounds) = (vec![store::floor_key()], Vec::new());
+        for &(key, grant, permission, budget) in budgets {
+            (*unit == budget.unit).ok_or(Error::Unit)?;
+            let (start, end) = budget.window(earliest, grant.deadline);
+            keys.push(budget.key(key, &permission.resource, &permission.action, start));
+            bounds.push((budget.limit.get(), grant.version.owner(), start, end));
+            charge.end = charge.end.min(end);
+        }
+        if bounds.is_empty() {
+            return Ok(charge);
+        }
+        let mut records = records(store, &keys).await?.into_iter();
+        let floor = records.next().flatten().ok_or(Error::Restored)?;
+        let floor_end = record::floor_end(&floor.data).ok_or(Error::Restored)?;
+        let mut keys = keys.into_iter();
+        charge.floor = keys.next().map(|key| Dependency::Version(key, floor.version));
+        for ((key, record), (limit, authority, start, end)) in keys.zip(records).zip(bounds) {
+            (start > floor_end).ok_or(Error::Restored)?;
+            let (sum, writes) = sum(record.as_ref(), limits)?;
+            let sum = sum.checked_add(cost).filter(|&sum| sum <= limit).ok_or(Error::Spent)?;
+            charge.windows.push(Charged {
+                read: Dependency::of(key.clone(), record.as_ref()),
+                write: (cost > 0).then(|| write(key.clone(), authority, writes, sum, end)),
+                key,
+            });
+        }
+        Ok(charge)
     }
 
-    /// Adds to `proposal` the reads of the window record and of the replay floor, the write of the new sum, the cost of
-    /// its audit, and the end of the proposal at the end of the window.
+    /// Adds to `proposal` the read of each window record and of the replay floor, the write of each new sum, the cost of
+    /// its audit, and its end at the end of the first window that ends.
     pub(crate) fn apply(&self, proposal: &mut Proposal) -> Result<(), transition::Error> {
-        match &self.write {
-            Some(write) => proposal.change(self.read.clone(), write.clone())?,
-            None => proposal.read(self.read.clone())?,
+        for Charged { read, write, .. } in &self.windows {
+            match write {
+                Some(write) => proposal.change(read.clone(), write.clone())?,
+                None => proposal.read(read.clone())?,
+            }
         }
-        proposal.read(self.floor.clone())?;
+        self.floor.iter().cloned().try_for_each(|floor| proposal.read(floor))?;
         proposal.charge(self.unit.clone(), self.cost);
         proposal.until(self.end);
         Ok(())

@@ -55,11 +55,12 @@ use core::time::Duration;
 
 use rscrypto::{ChaCha20Rng, SecretVec};
 
+use crate::approval::Waiting;
 use crate::cbor::{self, Value};
 use crate::client::Client;
 use crate::crypto;
 use crate::event::{Event, Type};
-use crate::id::{Action, Agent, AuthorityVersion, Human, Id, Principal, Unit};
+use crate::id::{Action, Agent, AuthorityVersion, Human, Id, Principal, Resource, Unit};
 use crate::limits::{Limit, Limits};
 use crate::store::{self, Kind, Record};
 use crate::time::Reading;
@@ -493,8 +494,11 @@ pub struct Proposal {
     /// The human owner of the agent of [`Audit::actor`], which the audit record names. Only this crate sets it, from
     /// the identity record of the agent, so the caller of a proposal cannot omit or substitute the owner.
     owner: Option<Id<Human>>,
-    /// The unit and the cost of an operation that charges a budget, which the audit record keeps. Only the charge of a
-    /// scope sets it ([`Granted::propose`](crate::authz::Granted::propose)).
+    /// Each action on a resource that the operation of an agent uses, which the audit record keeps. Only the scope of the
+    /// agent sets it ([`Granted::propose`](crate::authz::Granted::propose)).
+    pub(crate) permissions: Vec<(Id<Action>, Id<Resource>)>,
+    /// The unit and the cost that an operation states, which the audit record keeps. Only the charge of a scope sets it
+    /// ([`Granted::charge`](crate::authz::Granted::charge)).
     cost: Option<(Id<Unit>, u64)>,
     dependencies: Vec<Dependency>,
     changes: Vec<Change>,
@@ -547,6 +551,7 @@ impl Proposal {
             operation: Operation { id, binding },
             audit,
             owner: None,
+            permissions: Vec::new(),
             cost: None,
             dependencies: Vec::new(),
             changes: Vec::new(),
@@ -736,12 +741,12 @@ impl Proposal {
         self.owner = Some(owner);
     }
 
-    /// Records the unit and the cost of the charge of a budget, which the audit record keeps.
+    /// Records the unit and the cost that the operation states, which the audit record keeps.
     pub(crate) fn charge(&mut self, unit: Id<Unit>, cost: u64) {
         self.cost = Some((unit, cost));
     }
 
-    /// The unit and the cost of the operation, for an operation that charges a budget, or `None`.
+    /// The unit and the cost that the operation states, or `None`.
     #[must_use]
     pub fn cost(&self) -> Option<(&Id<Unit>, u64)> {
         self.cost.as_ref().map(|(unit, cost)| (unit, *cost))
@@ -772,6 +777,7 @@ impl Proposal {
             operation,
             audit,
             owner: None,
+            permissions: Vec::new(),
             cost: None,
             dependencies: Vec::new(),
             changes: Vec::new(),
@@ -970,10 +976,10 @@ pub enum Error {
     /// The application voided the operation before its hold committed ([`crate::grant::hold`]): the operation did not
     /// commit, and it can never commit.
     Voided,
-    /// The permission of the scope needs a one-use approval of its owner, and the scope holds no consumption of one.
+    /// A permission of the scope needs a one-use approval of its owner, and the scope holds no consumption of one.
     /// Consume the approval of the operation first ([`Approvals::consume`](crate::approval::Approvals::consume)).
     Approval,
-    /// The permission of the scope has a budget, and the scope holds no charge of the cost of the operation. State the
+    /// A permission of the scope has a budget, and the scope holds no charge of the cost of the operation. State the
     /// cost of the operation that executes first ([`Granted::charge`](crate::authz::Granted::charge)).
     Cost,
 }
@@ -985,7 +991,8 @@ pub enum Error {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum Cause {
-    /// The scope needs a one-use approval of the owner: request one ([`crate::approval`]).
+    /// The operation needs a one-use approval of the owner ([`crate::approval`]): send the owner to the approval page, and
+    /// send the same request again after the approval ([`Recover::waiting`]).
     ApprovalRequired,
     /// The owner denied an approval of the agent: stop the operation, or ask again after the cool-down.
     ApprovalDenied,
@@ -1043,6 +1050,12 @@ pub trait Recover {
     fn cause(&self) -> Option<Cause> {
         None
     }
+
+    /// The approval that the refused operation waits for, or `None`.
+    #[must_use]
+    fn waiting(&self) -> Option<&Waiting> {
+        None
+    }
 }
 
 impl Recover for Error {
@@ -1094,8 +1107,8 @@ impl fmt::Display for Error {
             Self::Agent => f.write_str("the actor is an agent, which acts only under the scope of its grant"),
             Self::Closed => f.write_str("recovery closed the operation, which did not commit and never commits"),
             Self::Voided => f.write_str("the application voided the operation, which did not commit and never commits"),
-            Self::Approval => f.write_str("the permission needs a one-use approval, and the scope consumes none"),
-            Self::Cost => f.write_str("the permission has a budget, and the scope holds no charge of the cost"),
+            Self::Approval => f.write_str("a permission needs a one-use approval, and the scope consumes none"),
+            Self::Cost => f.write_str("a permission has a budget, and the scope holds no charge of the cost"),
         }
     }
 }

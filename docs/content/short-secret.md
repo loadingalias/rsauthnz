@@ -20,7 +20,7 @@ In a [stored policy](policy.md#set-up-the-policy), set `secret: true` in the rul
 The [client](client.md) of a Rust agent signs the request. It names at most 8 permissions of the grant:
 
 ```rust
-let (secret, end) = client.short_secret(&agent, &[(repository, push)]).await?;
+let (secret, end) = client.short_secret(&agent, &[(&push, &repository)]).await?;
 ```
 
 An agent in another language [signs](http-signatures.md#the-form-of-a-request) this request:
@@ -45,9 +45,10 @@ docker login registry.example --username agent --password-stdin
 Your route makes the same call as for a signed request:
 
 ```rust
-let scope = routes.agent(&request, &action, &resource).await?;
+let scope = routes.agent(&request, &[(&push, &repository)]).await?;
 ```
 
+- One request of a standard client can need several actions, such as a push that also moves a tag. Name each one in this call.
 - It takes the secret as the password of HTTP Basic, with any user name, or as a bearer token.
 - It reads the grant and your policy each time. So a revocation, a new grant, a new key of the agent, a new version of the
   policy, and a [restore](restore.md) refuse the next request.
@@ -60,7 +61,7 @@ protocol, such as `WWW-Authenticate: Basic realm="registry.example"`.
 If the protocol has a token endpoint, check the request there too, and give the same secret back as the token:
 
 ```rust
-routes.agent(&request, &action, &resource).await?;
+routes.agent(&request, &[(&push, &repository)]).await?;
 let token = rsauthnz_http::bridge::short_secret(&request).ok_or(ProblemKind::Unauthorized { token: false })?;
 ```
 

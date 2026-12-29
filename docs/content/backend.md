@@ -1,4 +1,4 @@
-# Check and hold from a backend in another process
+# Check and execute from a backend in another process
 
 A backend of your application can run in another process than its `Auth`. [`Backend`](../../rsauthnz-http/src/backend.rs) is its
 client. Each method has the name and the result of its operation in the process of the `Auth`:
@@ -7,7 +7,8 @@ client. Each method has the name and the result of its operation in the process 
 | --- | --- | --- |
 | `assertion` | Check the request of a browser | About two each day |
 | `agent`, `agent_limited` | Check the request of an agent | One for each request |
-| `hold`, `capture`, `void`, `hold_outcome` | Hold and settle the cost of an operation of an agent | One for each call |
+| `execute` | Charge the cost of an operation of an agent, and consume its approval | One for each call |
+| `hold`, `capture`, `void`, `hold_outcome` | Hold and settle that cost for an effect in your database | One for each call |
 
 A call for an agent carries the request of the agent, with its signature or its [short secret](short-secret.md). So a backend
 cannot use a grant with no request of its agent.
@@ -52,37 +53,55 @@ A revocation of the backend stops the next keys. The keys that it holds serve un
 ## Check the request of an agent
 
 ```rust
-let caller = backend.agent(&request, &action, &resource).await?;
+let caller = backend.agent(&request, &[(&action, &resource)]).await?;
 ```
 
 Call it before each effect. `caller` names the agent, its owner, and the revision of its grant. An action with a budget or an
-approval refuses. For a request that comes before its operation, such as an upload, call `backend.agent_limited`.
+approval refuses: call `execute` or `hold` for it. For a request that comes before its operation, such as an upload, call
+`backend.agent_limited`.
 
 The body stays at your backend: the client sends only its digest. For a large upload, give a `Request<BodyDigest>`
 ([Check an upload before you read it](http-signatures.md#check-an-upload-before-you-read-it)). A signed request serves one
-call.
+call, so name each action of its operation in that call.
 
-## Hold the cost of an operation
+## Execute or hold an operation
 
-Do the steps of [Hold the amount for an effect in your database](budgets.md#hold-the-amount-for-an-effect-in-your-database) with
-the client. `hold` checks the request of the agent itself, so do not call `agent` before it:
+`execute` and `hold` check the request of the agent themselves, so do not call `agent` before them. Build the
+[typed operation](operation-approval.md#declare-a-type-of-operation) from your own values, and declare the same type at the
+`Auth`.
+
+For an effect outside your database, [execute the operation](operation-approval.md#execute-the-operation-in-your-route) first:
 
 ```rust
-let approval = instance.as_ref().map(|instance| (instance, &approved));
-let hold = backend.hold(&request, &action, &resource, &operation, &unit, cost, DEADLINE_DEFAULT, approval).await?;
+let first = backend.execute(&request, &[(&action, &resource)], &id, &operation).await?;
+```
+
+Run the effect after each accepted call, with `id` as the idempotency key of its service. With no such service, run it only when
+`first` is `true`.
+
+For an effect in your database, do the steps of
+[Hold the amount for an effect in your database](budgets.md#hold-the-amount-for-an-effect-in-your-database) with the client:
+
+```rust
+let hold = backend.hold(&request, &[(&action, &resource)], &id, &operation, DEADLINE_DEFAULT).await?;
 // Your database checks `hold.deadline` and commits the effect with its receipt, or commits a refusal.
 if released {
-    backend.capture(&operation).await?;
+    backend.capture(&id).await?;
 } else {
-    backend.void(&operation, Refusal::new(b"refusal:release-7")?).await?;
+    backend.void(&id, Refusal::new(b"refusal:release-7")?).await?;
 }
 ```
 
-A `Problem` of the kind `ProblemKind::Recovery(Recovery::Lookup)` means that no complete answer came. The `Auth` can have committed the call:
+When the operation needs an approval, the `Auth` asks the owner, and the problem has the approval page. Its response tells
+the agent [what to do](operation-approval.md#when-the-operation-needs-an-approval).
+
+A `Problem` of the kind `ProblemKind::Recovery(Recovery::Lookup)` means that no complete answer came. The `Auth` can have
+committed the call:
 
 - After a `capture` or a `void`, make the same call again. It gives the first outcome.
-- After a `hold`, call `backend.hold_outcome(&operation).await?`. With `None`, the hold can still arrive. Ask the agent for a
-  new signed request and hold the same operation again, or commit your refusal and call `void`.
+- After an `execute`, ask the agent for a new signed request, and execute the same operation again with the same `id`.
+- After a `hold`, call `backend.hold_outcome(&id).await?`. With `None`, the hold can still arrive. Ask the agent for a new
+  signed request and hold the same operation again, or commit your refusal and call `void`.
 
 ## Answer a problem
 
@@ -100,9 +119,10 @@ The body is the array `[credential, proof, call]` of three byte strings, and `ca
 | Call | Answer |
 | --- | --- |
 | `["keys"]` | The bytes of the assertion keys |
-| `["agent", method, target, headers, digest, action, resource]` | `[agent, owner, revision]` |
+| `["agent", method, target, headers, digest, permissions]` | `[agent, owner, revision]` |
 | `["agent_limited", …]` with the same members | `[agent, owner, revision]` |
-| `["hold", …, operation, unit, cost, deadline, approval]` after the same members | The hold |
+| `["execute", …, operation, form]` after the same members | `true` when this call committed the operation first, or `false` |
+| `["hold", …, operation, form, deadline]` after the same members | The hold |
 | `["capture", operation]` | The hold |
 | `["void", operation, refusal]` | The hold, or `null` |
 | `["hold_outcome", operation]` | The hold, or `null` |
@@ -110,19 +130,19 @@ The body is the array `[credential, proof, call]` of three byte strings, and `ca
 - Each array has the [deterministic encoding](parser-limits.md). An identifier is `[kind, namespace, value]`
   ([CBOR forms](vocabulary.md#cbor-forms)).
 - `target` is the path and the query. `headers` is an array of `[name, value]`, with each name in lowercase and each value as a
-  byte string. `digest` is the SHA-256 digest of the body.
-- `operation` has 1 to 64 bytes, and `refusal` 1 to 256 bytes. `cost` is in the smallest step of the unit. `deadline` is at most
-  300 seconds from now.
-- `approval` is `null`, or `[instance, form]`: 16 bytes, and the bytes of `approval::Operation::form`.
-- `revision` is `[clock, identity]`. A hold is `[operation, agent, owner, revision, policy, approver, unit, amount, deadline,
-  settlement]`. `policy` is `[authority, coordinate]`, `approver` can be `null`, and `settlement` is 0 for open, 1 for captured,
-  and 2 for voided.
+  byte string. `digest` is the SHA-256 digest of the body. `permissions` is an array of 1 to 8 `[resource, action]`.
+- `operation` is the identity of the operation, 1 to 64 bytes, and `refusal` has 1 to 256 bytes. `deadline` is at most 300
+  seconds from now.
+- `form` is the bytes of [`approval::Operation::form`](../../src/approval/operation.rs).
+- `revision` is `[clock, identity]`. A hold is `[operation, agent, owner, revision, policy, approver, cost, deadline,
+  settlement]`. `policy` is `[authority, coordinate]`, and `cost` is `[unit, amount]`. `approver` and `cost` can be `null`.
+  `settlement` is 0 for open, 1 for captured, and 2 for voided.
 
 `proof` is the [proof of possession](credential-format.md#prove-possession) of the credential. Its challenge is the SHA-256
 digest of the text `rsauthnz.backend.call.1` and the bytes of `call`.
 
 A status `400` or `415` refuses the backend itself. `413` is a body over 64 KiB, and `503` means that nothing committed. Each
-other status is the [problem](problems.md) of the agent or of the hold.
+other status is the [problem](problems.md) of the agent or of its operation.
 
 The bytes of the keys are, in this order:
 

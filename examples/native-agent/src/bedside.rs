@@ -157,7 +157,8 @@ async fn vitals(record: &HealthRecord, session: &Session, reading: &[u8]) -> Res
     let measure = |text: &str| (1..=3).contains(&text.len()) && text.bytes().all(|byte| byte.is_ascii_digit());
     (known && measure(&pulse) && measure(&spo2)).ok_or_else(refuse)?;
     let auth = record.routes().auth();
-    let scope = auth.agent(session.evidence(), &action(VITALS_RECORD), &resource).await;
+    let named = [(&action(VITALS_RECORD), &resource)];
+    let scope = auth.agent(session.evidence(), &named).await;
     let scope = scope.map_err(|error| error.to_string())?;
     let at = auth.now().estimate().as_secs();
     let text = format!("pulse {pulse}, SpO2 {spo2}");

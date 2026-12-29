@@ -56,7 +56,8 @@ deny.onclick = () => denyClient();
 ## Check the token in your endpoint
 
 ```rust
-let granted = routes.agent(&request, &Id::new("app", "notes.read")?, &Id::new("app", "notes")?).await?;
+let (action, resource) = (Id::new("app", "notes.read")?, Id::new("app", "notes")?);
+let granted = routes.agent(&request, &[(&action, &resource)]).await?;
 ```
 
 This is [the check of each agent](grants.md#check-each-request). It reads the current grant, so a revoked client refuses at its

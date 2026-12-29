@@ -89,8 +89,8 @@ fn short() -> Evidence {
     let secret = Secret {
         record: Key::new(b"secret").unwrap(),
         permissions: vec![(
-            Id::new("acme", "repo-x").unwrap(),
             Id::new("acme", "repo.push").unwrap(),
+            Id::new("acme", "repo-x").unwrap(),
         )],
     };
     signed().short(&secret, Duration::from_secs(1_800_004_000)).unwrap()

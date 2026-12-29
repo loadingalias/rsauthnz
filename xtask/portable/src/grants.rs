@@ -359,8 +359,7 @@ pub(super) fn run(
         &site.grants,
         &mut site.auth.store(),
         &first_evidence,
-        &read,
-        &resource,
+        &[(&read, &resource)],
         &rules,
         at(21),
     ))??;
@@ -451,8 +450,7 @@ pub(super) fn run(
             &site.grants,
             &mut site.auth.store(),
             &first_evidence,
-            &read,
-            &resource,
+            &[(&read, &resource)],
             &stored,
             time,
         ))

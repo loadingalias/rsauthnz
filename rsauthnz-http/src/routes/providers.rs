@@ -5,8 +5,7 @@ use std::sync::Arc;
 use http::header::{CACHE_CONTROL, CONTENT_SECURITY_POLICY, CONTENT_TYPE, HeaderValue, ORIGIN, REFERRER_POLICY};
 use http::{Method, Request, Response, StatusCode};
 use rsauthnz::account::{FRESH_MAX, Link, Name};
-use rsauthnz::approval::InstanceId;
-use rsauthnz::auth::{self, Auth, PROVIDER, ProviderAction, ProviderAnswer};
+use rsauthnz::auth::{self, Auth, PROVIDER, ProviderAction};
 use rsauthnz::id::Id;
 use rsauthnz::oidc::{self, Binding, Callback, Issuer, ResponseMode};
 use rsauthnz::store::{Journal, Store};
@@ -21,8 +20,6 @@ use crate::{CookieName, Error, Problem, ProblemKind, Refusal, one};
 pub(super) const CALLBACK: &str = "/provider/callback/";
 pub(super) const API: &str = "/provider/api/";
 
-/// The field of a provider call with its approved instance.
-const APPROVAL_INSTANCE: &str = "approval-instance";
 const LOGIN: CookieName = CookieName::new("provider").expect("a token");
 
 pub(super) fn check_callbacks<S: Store + Journal + Clone>(auth: &Auth<S>) -> Result<(), Error> {
@@ -137,24 +134,18 @@ impl<S: Store + Journal + Clone> Routes<S> {
         (body.len() <= oidc::API_BYTES_MAX).ok_or(Refusal::BodyBytes)?;
         let action = Id::new(PROVIDER, method)?;
         let resource = Id::new(PROVIDER, issuer.id())?;
-        let scope = self.agent_limited(request, &action, &resource).await?;
+        let scope = self.agent_limited(request, &[(&action, &resource)]).await?;
         let fields = request.headers().iter();
         let fields: Vec<_> = fields
             .filter_map(|(name, value)| Some((name.as_str(), value.to_str().ok()?)))
             .collect();
-        let approval = fields.iter().find(|(name, _)| *name == APPROVAL_INSTANCE);
-        let approval = approval.map(|(_, id)| InstanceId::parse(id)).transpose()?;
         let call = oidc::ApiCall {
             method,
             url: &url,
             fields: &fields,
             body,
         };
-        let answer = self.auth.provider_call(scope, &call, approval.as_ref()).await;
-        let reply = match answer? {
-            ProviderAnswer::Reply(reply) => reply,
-            ProviderAnswer::Approval(instance) => return self.asked(&instance),
-        };
+        let reply = self.auth.provider_call(scope, &call).await?;
         let status = reply.status();
         // RFC 9209: the status is an answer of the provider, not a refusal of the site.
         let mut response = Response::builder()

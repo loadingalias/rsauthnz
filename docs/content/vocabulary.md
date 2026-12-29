@@ -38,7 +38,7 @@ A program in another language writes an identifier as the CBOR array `[kind, nam
 | 8 | `Audience` | The service that accepts a credential |
 | 9 | `Purpose` | The purpose of a credential or a key |
 | 10 | `Unit` | The unit of a budget, such as `iso4217:EUR` |
-| 11 | `OperationType` | A [type of operation](operation-approval.md#declare-a-type-of-operation) that needs an approval |
+| 11 | `OperationType` | A [type of operation](operation-approval.md#declare-a-type-of-operation) of an agent |
 
 A version is `[authority, coordinate]`, with the identifier of its owner and a byte string. A later version has a greater
 coordinate, byte by byte, so write a counter with a fixed width. [`rsauthnz::id`](../../src/id/mod.rs) gives the types.

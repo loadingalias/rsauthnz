@@ -1,8 +1,8 @@
 //! The short secret of an enrolled agent, for a standard client that sends only an `Authorization` field, such as
 //! `docker push`.
 
-use rsauthnz::authz::Granted;
-use rsauthnz::grant::{DEADLINE_DEFAULT, SECRET_LIFETIME, SECRET_PERMISSIONS_MAX};
+use rsauthnz::authz::{Granted, PERMISSIONS_MAX};
+use rsauthnz::grant::{DEADLINE_DEFAULT, SECRET_LIFETIME};
 use rsauthnz_policy::{Change, Rule, Rules, Tuple};
 use rscodec::base64::Profile::Standard;
 
@@ -37,11 +37,8 @@ impl Site {
     pub(super) fn standard(&self, authorization: &str, action: &str) -> Result<Granted, ProblemKind> {
         let request = Request::put("https://app.example/v2/doc-1").header("authorization", authorization);
         let request = request.body(b"a layer".to_vec()).expect("a request");
-        kind(ready(self.routes.agent_limited(
-            &request,
-            &id(action),
-            &id("test:doc-1"),
-        )))
+        let (action, resource) = (id(action), id("test:doc-1"));
+        kind(ready(self.routes.agent_limited(&request, &[(&action, &resource)])))
     }
 }
 
@@ -174,7 +171,7 @@ fn a_request_outside_the_permits_for_a_secret_gives_none() {
         ([PUSH, DELETE].join(","), "one action with no permit for a secret"),
         (PUSH.replace("doc-1", "doc-2"), "outside the grant"),
         (String::new(), "no permission"),
-        ([PUSH; SECRET_PERMISSIONS_MAX + 1].join(","), "too many permissions"),
+        ([PUSH; PERMISSIONS_MAX + 1].join(","), "too many permissions"),
     ]) {
         let (status, _) = registry
             .site
@@ -266,8 +263,8 @@ fn the_end_of_a_parent_refuses_the_secret_of_its_child() {
 }
 
 /// Contract: an operation and a hold of a client with a secret take the budget of the grant, and a cost over its
-/// threshold still needs the owner. The audit record of each one names the secret, as the audit record of its issue
-/// does. No record of the store and no `Debug` output has the text of the secret.
+/// threshold still needs the owner. The audit record of each one and of the request to the owner names the secret, as
+/// the audit record of its issue does. No record of the store and no `Debug` output has the text of the secret.
 #[test]
 fn the_audit_of_each_operation_names_its_secret_and_nothing_keeps_the_text() {
     let site = publishing("secret-audit");
@@ -281,12 +278,12 @@ fn the_audit_of_each_operation_names_its_secret_and_nothing_keeps_the_text() {
         let scope = site.standard(&basic("agent", secret), "test:doc.read");
         scope.expect("a scope")
     };
-    let publish = |identity, price| site.publish(&mut scope(), identity, &published(auth, "7", price), None);
-    assert_eq!(publish("publish-1", 40), Ok(Some(true)));
-    assert_eq!(publish("publish-2", 60), Ok(None), "the owner approves first");
-    let (mut held, name, unit) = (scope(), operation("hold-1"), id("iso4217:EUR"));
-    let hold = auth.hold(&mut held, name, Value::Null, &unit, 10, DEADLINE_DEFAULT, None);
-    ready(hold).expect("a hold");
+    let publish = |identity, price| site.publish(&mut scope(), identity, "7", price);
+    assert_eq!(publish("publish-1", 40), Ok(true));
+    let refused = publish("publish-2", 60);
+    assert!(matches!(refused, Err(auth::Error::Waiting(_))), "{refused:?}");
+    let (mut held, name, release) = (scope(), operation("hold-1"), published("8", 10));
+    ready(auth.hold(&mut held, &name, &release, DEADLINE_DEFAULT)).expect("a hold");
 
     let log = site.log();
     let records: Vec<_> = log
@@ -309,7 +306,7 @@ fn the_audit_of_each_operation_names_its_secret_and_nothing_keeps_the_text() {
         .map(|[.., secret]| secret)
         .filter(|secret| **secret != Value::Null)
         .collect();
-    assert_eq!(named, [&issued[0]; 2], "the publication and the hold");
+    assert_eq!(named, [&issued[0]; 3], "the publication, the request, and the hold");
     assert_eq!(
         ready(person::held(&auth.store(), &[("the secret", secret.as_bytes())])),
         [""; 0]

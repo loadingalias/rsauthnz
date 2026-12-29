@@ -7,22 +7,20 @@
 //! grant, a rotation of the key, or a policy change refuses the next request. A restore ends each secret.
 
 use alloc::string::String;
-use alloc::vec::Vec;
 use core::time::Duration;
 
 use rscrypto::{ChaCha20Rng, SecretString};
 
 use super::{Error, Failure, Grants, read};
-use crate::authz::{self, Granted, Policy};
+use crate::authz::{self, Policy};
 use crate::cbor::{self, Value};
 use crate::clear::cleared;
 use crate::evidence::{Evidence, Secret};
-use crate::id::{Action, Id, Principal, Resource};
-use crate::limits::Limit;
+use crate::id::{Action, Id, Resource};
 use crate::store::driver::{Driver, Plan};
 use crate::store::{Kind, Store};
 use crate::time::Reading;
-use crate::transition::{Audit, OperationId, Prepared, Proposal};
+use crate::transition::{OperationId, Prepared, Proposal};
 use crate::{crypto, form};
 
 /// The characters of a short secret: the base64url text of 32 random bytes.
@@ -30,9 +28,6 @@ pub const SECRET_CHARS: usize = crypto::SECRET_CHARS;
 
 /// The longest lifetime of a short secret: 15 minutes.
 pub const SECRET_LIFETIME: Duration = Duration::from_secs(900);
-
-/// The most permissions of one short secret.
-pub const SECRET_PERMISSIONS_MAX: usize = 8;
 
 /// The action of the audit record of an issue.
 const ISSUE: &str = "grant.secret";
@@ -60,7 +55,7 @@ pub fn short_secret(authorization: &str) -> Option<SecretString> {
 }
 
 impl Grants {
-    /// Proposes a short secret for `permissions`, each a resource and an action, of the agent whose signed request gave
+    /// Proposes a short secret for `permissions`, each an action on a resource, of the agent whose signed request gave
     /// `evidence`. It serves each check of these permissions in place of a signature. It ends at the earliest of
     /// [`SECRET_LIFETIME`] after `now`, the grant deadline, and the end of each permit, in whole seconds. The proposal
     /// comes with that end, which can be after the end of the credential that signed the request.
@@ -70,11 +65,10 @@ impl Grants {
     /// store keeps the SHA-256 digest of the secret, and only the accepted commit gives its text, as the artifact of its
     /// receipt. After a lost response, sign a new request: the receipt of a lookup has no artifact.
     ///
-    /// Cost class: [`Mutate`](crate::limits::Class::Mutate). The check of each permission, and its commit.
+    /// Cost class: [`Mutate`](crate::limits::Class::Mutate). One check, and its commit.
     ///
     /// # Errors
     ///
-    /// [`Error::Draft`] for no permission, and [`Error::Limit`] for more than [`SECRET_PERMISSIONS_MAX`].
     /// [`Error::Unsigned`] if the evidence is not of a signature of the agent, or the policy permits no secret for an
     /// action, and each other refusal of the check. [`Error::Dit`] if this CPU cannot encode the secret with
     /// data-independent timing. [`Error::Driver`] if the driver does not serve, [`Error::Transition`] for the proposal,
@@ -87,37 +81,30 @@ impl Grants {
         &self,
         store: &mut S,
         evidence: &Evidence,
-        permissions: &[(Id<Resource>, Id<Action>)],
+        permissions: &[(&Id<Action>, &Id<Resource>)],
         policy: &(impl Policy + ?Sized),
         now: Reading,
         random: &mut ChaCha20Rng,
         driver: &mut Driver,
     ) -> Result<(Proposal, Plan, Duration), Failure<S::Error>> {
-        (permissions.len() <= SECRET_PERMISSIONS_MAX).ok_or(Error::Limit(Limit::Permissions))?;
         let (text, digest) = crypto::secret_text(random).map_err(|_| Error::Dit)?;
         let key = Kind::AgentSecret.hash_key(&digest);
+        let named = permissions.iter();
+        let named = named.map(|&(action, resource)| (action.clone(), resource.clone()));
         let secret = Secret {
             record: key.clone(),
-            permissions: permissions.to_vec(),
+            permissions: named.collect(),
         };
         let short = |end| evidence.short(&secret, end).ok_or(Error::Unsigned);
         let longest = short(now.estimate().saturating_add(SECRET_LIFETIME))?;
-        let mut scopes = Vec::with_capacity(permissions.len());
-        for (resource, action) in permissions {
-            scopes.push(authz::check_agent(self, store, &longest, action, resource, policy, now).await?);
-        }
-        // Each scope ends with the longest secret at the latest.
-        let end = scopes.iter().map(Granted::deadline).min();
-        let (Some(scope), Some(end)) = (scopes.first(), end) else {
-            return Err(Error::Draft.into());
-        };
-        let end = Duration::from_secs(end.as_secs());
+        // The scope ends with the longest secret at the latest.
+        let scope = authz::check_agent(self, store, &longest, permissions, policy, now).await?;
+        let end = Duration::from_secs(scope.deadline().as_secs());
         (now.latest()? < end).ok_or(Error::Expired)?;
-        let audit = Audit::of(Principal::Agent(scope.agent().clone()), ISSUE, now);
         let request = Value::Bytes(key.as_bytes());
-        let mut proposal = Proposal::start(OperationId::random(random), audit, &request, self.limits)?;
-        proposal.attribute(scope.owner().clone());
-        scopes.iter().try_for_each(|scope| scope.gate(&mut proposal))?;
+        let mut proposal = scope.proposal(OperationId::random(random), Some(ISSUE), request, now)?;
+        // The signature authenticated this request, not the secret.
+        proposal.secret = None;
         let version = driver.allocate()?.version(self.authority.clone());
         let data = cbor::encoded(&short(end)?.to_cbor());
         proposal.write(key.clone(), None, version.clone(), Some(end), data)?;

@@ -21,7 +21,8 @@
 //! settlement of each open hold that it covers. Each open hold has an index entry under the key of its grant
 //! ([`Kind::OpenHold`]), so one range read finds the holds of a grant, of an owner, or of the site. A hold of a child also
 //! counts in the budget of each ancestor that has one, and it has an index entry under the grant of each ancestor, so
-//! the acknowledgement of the end of an ancestor waits for it.
+//! the acknowledgement of the end of an ancestor waits for it. An operation with no budget can hold too: the hold counts
+//! in no budget, and each acknowledgement waits for it.
 
 use alloc::boxed::Box;
 use alloc::vec;
@@ -31,7 +32,7 @@ use alloc::vec::Vec;
 
 use super::{Error, Failure, budget};
 use crate::cbor::{self, Value};
-use crate::id::{Agent, AuthorityVersion, Human, Id, Principal, Unit};
+use crate::id::{Agent, AuthorityVersion, Human, Id, Principal, Unit, cost_to_cbor};
 use crate::limits::Limits;
 use crate::store::driver::{Stamp, record};
 use crate::store::{self, Kind, Record, Store};
@@ -58,7 +59,7 @@ const PAGES_MAX: usize = 64;
 pub const REFUSAL_BYTES_MAX: usize = 256;
 
 /// The first item of the record form of a hold, and the domain of its key.
-const FORM: &str = "rsauthnz.hold.3";
+const FORM: &str = "rsauthnz.hold.4";
 
 /// The settlement of a hold.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -133,10 +134,8 @@ pub struct Hold {
     pub policy: AuthorityVersion,
     /// The human who approved the exact operation, or `None` for an operation with no approval.
     pub approver: Option<Id<Human>>,
-    /// The unit of the budget.
-    pub unit: Id<Unit>,
-    /// The amount, in the smallest step of the unit.
-    pub amount: u64,
+    /// The unit of the cost of the operation, and the cost in its smallest step, or `None` for an operation with no cost.
+    pub cost: Option<(Id<Unit>, u64)>,
     /// The deadline, as the time since the Unix epoch in whole seconds. The transaction of the effect checks it by the
     /// clock of the store of the application, with its bound.
     pub deadline: Duration,
@@ -146,8 +145,8 @@ pub struct Hold {
 
 impl Hold {
     /// The CBOR form of the hold, in its record and in the answer to a backend: `[operation, agent, owner, revision,
-    /// policy, approver or null, unit, amount, deadline, settlement]`. The deadline is in seconds, and the settlement is
-    /// 0 for open, 1 for captured, and 2 for voided.
+    /// policy, approver or null, [unit, cost] or null, deadline, settlement]`. The deadline is in seconds, and the
+    /// settlement is 0 for open, 1 for captured, and 2 for voided.
     #[must_use]
     pub fn to_cbor(&self) -> Value<'_> {
         Value::Array(vec![
@@ -157,8 +156,7 @@ impl Hold {
             self.revision.to_cbor(),
             self.policy.to_cbor(),
             self.approver.as_ref().map_or(Value::Null, Id::to_cbor),
-            self.unit.to_cbor(),
-            Value::Unsigned(self.amount),
+            cost_to_cbor(self.cost.as_ref().map(|(unit, cost)| (unit, *cost))),
             Value::Unsigned(self.deadline.as_secs()),
             Value::Unsigned(self.settlement.number()),
         ])
@@ -182,8 +180,7 @@ impl Hold {
             revision,
             policy,
             approver,
-            unit,
-            Value::Unsigned(amount),
+            cost,
             Value::Unsigned(deadline),
             Value::Unsigned(settlement),
         ] = items.as_slice()
@@ -200,53 +197,39 @@ impl Hold {
                 Value::Null => None,
                 approver => Some(id(approver)?),
             },
-            unit: id(unit)?,
-            amount: *amount,
+            cost: match cost {
+                Value::Null => None,
+                Value::Array(cost) if let [unit, Value::Unsigned(cost)] = cost.as_slice() => Some((id(unit)?, *cost)),
+                _ => return Err(Error::Record),
+            },
             deadline: Duration::from_secs(*deadline),
             settlement: Settlement::from_number(*settlement).ok_or(Error::Record)?,
         })
     }
 }
 
-/// The record of a hold, and where its grant and each grant of its chain are.
+/// The record of a hold, and what it counts in.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Held {
     pub(crate) hold: Hold,
-    /// The grant that the hold checked.
-    own: Counted,
-    /// The grant of each ancestor of a child.
-    ancestors: Vec<Counted>,
-}
-
-/// A grant that a hold counts in: the key of its record, which is the prefix of an index entry of the hold, its
-/// revision, and the key of the record of the window of its budget, or `None` for no budget.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Counted {
-    pub(crate) grant: Key,
-    pub(crate) revision: Stamp,
-    pub(crate) window: Option<Key>,
+    /// The key and the revision of the grant that the hold checked, then of the grant of each ancestor of a child. The key
+    /// is the prefix of an index entry of the hold.
+    pub(crate) grants: Vec<(Key, Stamp)>,
+    /// The key of the record of each budget window that the hold counts in.
+    pub(crate) windows: Vec<Key>,
 }
 
 /// The key of the record of the hold of `operation`: [`Kind::Hold`] with the SHA-256 digest of
-/// `["rsauthnz.hold.3", operation]`.
+/// `["rsauthnz.hold.4", operation]`.
 pub(crate) fn key(operation: &OperationId) -> Key {
     Kind::Hold.form_key([Value::Text(FORM), Value::Bytes(operation.as_bytes())])
 }
 
 impl Held {
-    /// The hold `hold`, which counts in its grant `own` and in the grant of each ancestor of `ancestors`.
-    pub(crate) const fn new(hold: Hold, own: Counted, ancestors: Vec<Counted>) -> Self {
-        Self { hold, own, ancestors }
-    }
-
-    /// Each grant that the hold counts in: its own first.
-    fn links(&self) -> impl Iterator<Item = &Counted> {
-        core::iter::once(&self.own).chain(&self.ancestors)
-    }
-
-    /// The revision of the grant at `grant` that the hold checked, or `None` when the hold does not count in it.
+    /// The revision of the grant at `grant` that the hold checked, or `None` when the hold checked another one.
     pub(crate) fn revision(&self, grant: &Key) -> Option<Stamp> {
-        Some(self.links().find(|link| link.grant == *grant)?.revision)
+        let checked = self.grants.iter().find(|(key, _)| key == grant);
+        checked.map(|(_, revision)| *revision)
     }
 
     /// The key of the index entry of the hold under the grant at `grant`: [`Kind::OpenHold`] with the key of the grant
@@ -256,9 +239,9 @@ impl Held {
         Kind::OpenHold.key(&id).expect("a key of 65 bytes is valid")
     }
 
-    /// The keys of the index entries of the hold: one under each grant that it counts in.
+    /// The keys of the index entries of the hold: one under each grant that it checked.
     fn entries(&self) -> impl Iterator<Item = Key> + '_ {
-        self.links().map(|link| self.entry(&link.grant))
+        self.grants.iter().map(|(grant, _)| self.entry(grant))
     }
 
     /// Adds the record of the open hold and its index entries to `proposal`: each is new, and has no end before the
@@ -271,22 +254,16 @@ impl Held {
         Ok(())
     }
 
-    /// The record form: `["rsauthnz.hold.3", hold, grant, window or null, ancestors]`. The ancestors of the hold of a
-    /// child are `[[grant, revision, window or null], ...]`.
+    /// The record form: `["rsauthnz.hold.4", hold, [[grant, revision], ...], [window, ...]]`.
     fn data(&self) -> Box<[u8]> {
-        let ancestors = self.ancestors.iter().map(|link| {
-            Value::Array(vec![
-                Value::Bytes(link.grant.as_bytes()),
-                link.revision.to_cbor(),
-                window_form(link.window.as_ref()),
-            ])
-        });
+        let grants = self.grants.iter();
+        let grants = grants.map(|(key, revision)| Value::Array(vec![Value::Bytes(key.as_bytes()), revision.to_cbor()]));
+        let windows = self.windows.iter().map(|key| Value::Bytes(key.as_bytes()));
         cbor::form([
             Value::Text(FORM),
             self.hold.to_cbor(),
-            Value::Bytes(self.own.grant.as_bytes()),
-            window_form(self.own.window.as_ref()),
-            Value::Array(ancestors.collect()),
+            Value::Array(grants.collect()),
+            Value::Array(windows.collect()),
         ])
     }
 
@@ -296,51 +273,25 @@ impl Held {
         let Value::Array(items) = value else {
             return Err(Error::Record);
         };
-        let [
-            Value::Text(FORM),
-            hold,
-            Value::Bytes(grant),
-            window,
-            Value::Array(ancestors),
-        ] = items.as_slice()
-        else {
+        let [Value::Text(FORM), hold, Value::Array(grants), Value::Array(windows)] = items.as_slice() else {
             return Err(Error::Record);
         };
-        let hold = Hold::from_cbor(hold)?;
-        let own = Counted {
-            grant: Key::new(grant).map_err(|_| Error::Record)?,
-            revision: hold.revision,
-            window: window_parse(window)?,
+        let key = |value: &Value<'_>| match value {
+            Value::Bytes(key) => Key::new(key).ok(),
+            _ => None,
         };
-        let ancestors = ancestors.iter().map(|link| {
-            let Value::Array(link) = link else {
-                return Err(Error::Record);
-            };
-            let [Value::Bytes(grant), revision, key] = link.as_slice() else {
-                return Err(Error::Record);
-            };
-            Ok(Counted {
-                grant: Key::new(grant).map_err(|_| Error::Record)?,
-                revision: Stamp::from_cbor(revision).ok_or(Error::Record)?,
-                window: window_parse(key)?,
-            })
+        let grants = grants.iter().map(|checked| match checked {
+            Value::Array(checked) => match checked.as_slice() {
+                [grant, revision] => Some((key(grant)?, Stamp::from_cbor(revision)?)),
+                _ => None,
+            },
+            _ => None,
         });
-        let ancestors = ancestors.collect::<Result<_, _>>()?;
-        Ok(Self { hold, own, ancestors })
-    }
-}
-
-/// The form of the key of a window record, or null for no budget.
-fn window_form(window: Option<&Key>) -> Value<'_> {
-    window.map_or(Value::Null, |key| Value::Bytes(key.as_bytes()))
-}
-
-/// The key of the window record of the form `value`, or `None` for null.
-fn window_parse(value: &Value<'_>) -> Result<Option<Key>, Error> {
-    match value {
-        Value::Null => Ok(None),
-        Value::Bytes(key) => Key::new(key).map(Some).map_err(|_| Error::Record),
-        _ => Err(Error::Record),
+        Ok(Self {
+            hold: Hold::from_cbor(hold)?,
+            grants: grants.collect::<Option<_>>().ok_or(Error::Record)?,
+            windows: windows.iter().map(key).collect::<Option<_>>().ok_or(Error::Record)?,
+        })
     }
 }
 
@@ -391,9 +342,9 @@ pub enum Settle {
 /// outcome retention of the store, and at least for [`DEADLINE_MAX`], the longest time that a copy of the hold can still
 /// commit.
 ///
-/// The proposal reads the record of the hold at its version, writes its settlement, and ends its index entry. A void also
-/// reads the record of the window at its version, or its absence, and writes the sum less the amount, so a void and a
-/// charge of the window conflict. The audit names `actor`, and its request is `[operation, reference]`, with the reference
+/// The proposal reads the record of the hold at its version, writes its settlement, and ends its index entries. A void
+/// also reads the record of each window at its version, or its absence, and writes the sum less the amount, so a void and
+/// a charge of the window conflict. The audit names `actor`, and its request is `[operation, reference]`, with the reference
 /// of the refusal of a void: the operation links it to the audit of the hold, which names the agent and the owner.
 ///
 /// It gives the hold after the settlement, or `None` after a void of no hold, and the proposal to commit on a driver.
@@ -443,47 +394,45 @@ pub async fn settle<S: Store>(
             Some(_) => Err(Error::NoHold.into()),
         };
     };
-    let held = Held::read(&record, limits)?;
+    let mut held = Held::read(&record, limits)?;
     match held.hold.settlement {
         Settlement::Open => {}
         done if done == settlement => return Ok((Some(held.hold), None)),
         _ => return Err(Error::Settled.into()),
     }
     let writes = writes(&record)?;
-    let mut hold = held.hold.clone();
-    hold.settlement = settlement;
-    let settled = Held::new(hold.clone(), held.own.clone(), held.ancestors.clone());
+    held.hold.settlement = settlement;
     proposal.write(
         key,
         Some(&record.version),
         version(&record.version, writes.saturating_add(1)),
         end,
-        settled.data(),
+        held.data(),
     )?;
-    let entries: Vec<Key> = held.entries().collect();
-    let windows: Vec<Key> = held.links().filter_map(|link| link.window.clone()).collect();
-    let keys: Vec<&Key> = entries.iter().chain(&windows).collect();
-    let records = store::read_many(store, &keys).await.map_err(Failure::Store)?;
-    let (entry_records, window_records) = records.split_at(entries.len());
-    for (entry_key, entry) in entries.into_iter().zip(entry_records) {
-        proposal.end(entry_key, entry.as_ref().ok_or(Error::Record)?.version.clone())?;
-    }
+    let amount = held.hold.cost.as_ref().map_or(0, |(_, cost)| *cost);
+    let mut keys: Vec<Key> = held.entries().collect();
+    // A void returns the amount to each window. A capture leaves the sums as they are.
     if let Settle::Void(_) = settle {
-        for (key, window) in windows.into_iter().zip(window_records) {
+        keys.append(&mut held.windows);
+    }
+    let records = budget::records(store, &keys).await?;
+    for (key, record) in keys.into_iter().zip(records) {
+        match record {
+            Some(entry) if Kind::of(&key) == Some(Kind::OpenHold) => proposal.end(key, entry.version)?,
+            Some(window) => {
+                let (sum, writes) = budget::sum(Some(&window), limits)?;
+                let end = window.end.ok_or(Error::Record)?;
+                let returned = sum.saturating_sub(amount);
+                let write = budget::write(key.clone(), window.version.owner(), writes, returned, end);
+                proposal.change(Dependency::Version(key, window.version), write)?;
+            }
             // The record of a window goes after its end, and a restore can lose it. Then each charge of the window
             // refuses, so nothing is left to return.
-            let Some(window) = window else {
-                proposal.read(Dependency::Absent(key))?;
-                continue;
-            };
-            let (sum, writes) = budget::sum(Some(window), limits)?;
-            let end = window.end.ok_or(Error::Record)?;
-            let returned = sum.saturating_sub(hold.amount);
-            let write = budget::write(key.clone(), window.version.owner(), writes, returned, end);
-            proposal.change(Dependency::Version(key, window.version.clone()), write)?;
+            None if Kind::of(&key) == Some(Kind::Budget) => proposal.read(Dependency::Absent(key))?,
+            None => return Err(Error::Record.into()),
         }
     }
-    Ok((Some(hold), Some(proposal)))
+    Ok((Some(held.hold), Some(proposal)))
 }
 
 /// The number of writes of a hold record: the coordinate of its version.
@@ -492,7 +441,7 @@ fn writes(record: &Record) -> Result<u64, Error> {
     Ok(u64::from_be_bytes(coordinate))
 }
 
-/// The identity of the settlement `action` of the hold of `operation`: the SHA-256 digest of `["rsauthnz.hold.3",
+/// The identity of the settlement `action` of the hold of `operation`: the SHA-256 digest of `["rsauthnz.hold.4",
 /// action, operation]`. A repeated settlement has the same identity, so the store answers it from its outcome record.
 fn settlement_id(operation: &OperationId, action: &str) -> OperationId {
     OperationId::of([

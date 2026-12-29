@@ -156,7 +156,7 @@ impl Approval {
 }
 
 /// The bank with an attacker, the tenant owners, and their agents. Each agent has a weekly budget of 500.00 EUR and a threshold of
-/// 100.00 EUR. Each pending instance asks to pay the same amount over the threshold to the same payee.
+/// 100.00 EUR. Each pending instance asks to pay another amount over the threshold to the same payee.
 struct World {
     host: Host,
     /// The approval of the one instance of the attacker, with a signature of another key over its challenge: the bank
@@ -202,7 +202,7 @@ impl World {
 
         let id = PaymentId::draw(&mut ChaCha20Rng::from_seed([0; 32]));
         let payment = Payment::new(id, "120.00", PAYEE).expect("a payment");
-        let instance = asked(attacker_agent.pay(&payment, None).await);
+        let instance = asked(attacker_agent.pay(&payment).await);
         let review = attacker.review(&router, &instance).await;
         let mut forger = Passkey::new(Algorithm::Es256, -7, 200);
         forger.id.clone_from(&attacker.passkey.id);
@@ -211,7 +211,12 @@ impl World {
         let mut approvals = Vec::with_capacity(instances);
         for index in 0..instances {
             let agent = &mut tenant_agents[index / PENDING_MAX];
-            let instance = asked(agent.pay(&payment, None).await);
+            let cents = payment.cents + u64::try_from(index).expect("a small number");
+            let payment = Payment {
+                cents,
+                ..payment.clone()
+            };
+            let instance = asked(agent.pay(&payment).await);
             let tenant = &mut tenants[index / OWNER_PENDING_MAX];
             let review = tenant.review(&router, &instance).await;
             approvals.push(Approval::new(
@@ -253,7 +258,7 @@ impl World {
 /// The instance of the answer of the bank to a payment over the threshold.
 fn asked(answer: Result<Answer, operation_approval::Error>) -> String {
     let instance = match answer.expect("an answer") {
-        Answer::Asked(asked) => Some(asked.instance),
+        Answer::Asked(asked) => Some(asked.instance.text()),
         Answer::Paid(_) | Answer::Refused(..) => None,
     };
     instance.expect("the bank asks the owner to approve a payment over the threshold")
@@ -390,7 +395,7 @@ async fn concurrent_payments_of_one_agent_charge_only_the_payments_that_commit()
     let mut random = ChaCha20Rng::from_seed([0; 32]);
     for payer in &payers {
         let payment = Payment::new(PaymentId::draw(&mut random), "1.00", PAYEE).expect("a payment");
-        let answer = payer.pay(&payment, None).await.expect("an answer");
+        let answer = payer.pay(&payment).await.expect("an answer");
         assert!(matches!(answer, Answer::Paid(_)), "{answer:?}");
     }
     let before = owner.spent(&router).await;
@@ -407,9 +412,9 @@ async fn concurrent_payments_of_one_agent_charge_only_the_payments_that_commit()
                 let planned = start + PAYMENT_INTERVAL * number;
                 tokio::time::sleep_until(planned).await;
                 let payment = Payment::new(PaymentId::draw(&mut random), "1.00", PAYEE).expect("a payment");
-                let status = match payer.pay(&payment, None).await.expect("an answer") {
+                let status = match payer.pay(&payment).await.expect("an answer") {
                     Answer::Paid(_) => StatusCode::OK,
-                    Answer::Asked(_) => StatusCode::ACCEPTED,
+                    Answer::Asked(_) => StatusCode::FORBIDDEN,
                     Answer::Refused(status, _) => status,
                 };
                 samples.push((status, planned.elapsed()));

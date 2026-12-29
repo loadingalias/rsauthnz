@@ -123,9 +123,10 @@ fn paid(amount: &str) -> Answer {
 /// 100.00 EUR. A payment under the threshold commits with no approval, and the spent sum grows by its amount. For a
 /// payment over the threshold, the bank asks the owner. The notifier gives the address of the approval page of that
 /// payment one time, also after a restart, and never after the end of the approval. The review gives the typed card of
-/// the payment. After the passkey approval, a changed amount or payee refuses, and the approved payment commits once:
-/// the same payment again gets its answer, and another payment with the approval refuses. A payment over the rest of the
-/// budget refuses with no approval and charges nothing.
+/// the payment. After the passkey approval, a changed amount or payee has no approval, so the bank asks the owner about
+/// it, and the approved payment commits once: the same payment again gets its answer, and the bank asks the owner again
+/// for another payment of the same amount to the same payee. A payment over the rest of the budget refuses with no
+/// approval and charges nothing.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_payment_under_the_threshold_needs_no_approval_and_one_over_it_needs_the_approval_of_its_card() {
     let mut site = Site::start("journey").await;
@@ -143,14 +144,14 @@ async fn a_payment_under_the_threshold_needs_no_approval_and_one_over_it_needs_t
     notifier().await;
 
     let small = payment(&mut random, "40.00");
-    assert_eq!(agent.pay(&small, None).await.expect("an answer"), paid("40.00"));
+    assert_eq!(agent.pay(&small).await.expect("an answer"), paid("40.00"));
     assert_eq!(site.spent().await, 4_000);
 
     let large = payment(&mut random, "120.00");
-    let Answer::Asked(asked) = agent.pay(&large, None).await.expect("an answer") else {
+    let Answer::Asked(asked) = agent.pay(&large).await.expect("an answer") else {
         panic!("the bank asks the owner to approve a payment over the threshold");
     };
-    let instance = asked.instance.as_str();
+    let instance = &*asked.instance.text();
     assert_eq!(asked.page, format!("{ORIGIN}/approve?instance={instance}"));
     let now = Duration::from_secs(site.seconds.load(Ordering::SeqCst));
     let ended = notifier().await.pages(now + LIFETIME_MAX).await;
@@ -173,7 +174,7 @@ async fn a_payment_under_the_threshold_needs_no_approval_and_one_over_it_needs_t
         site.owner.browser.accepted(&site.router, &approve, &approval).await,
         format!(r#"{{"instances":["{instance}"]}}"#)
     );
-    agent.wait(instance).await.expect("the approval");
+    agent.wait(&asked.instance).await.expect("the approval");
 
     let more = Payment {
         cents: 12_100,
@@ -184,29 +185,19 @@ async fn a_payment_under_the_threshold_needs_no_approval_and_one_over_it_needs_t
         ..large.clone()
     };
     for changed in [more, elsewhere] {
-        let answer = agent.pay(&changed, Some(instance)).await.expect("an answer");
-        assert_matches!(
-            answer,
-            Answer::Refused(StatusCode::FORBIDDEN, _),
-            "a changed payment: {changed:?}"
-        );
+        let answer = agent.pay(&changed).await.expect("an answer");
+        assert_matches!(answer, Answer::Asked(_), "a changed payment: {changed:?}");
     }
     for _ in 0..2 {
-        let answer = agent.pay(&large, Some(instance)).await.expect("an answer");
-        assert_eq!(answer, paid("120.00"));
+        assert_eq!(agent.pay(&large).await.expect("an answer"), paid("120.00"));
     }
-    let another = payment(&mut random, "120.00");
-    let refused = agent.pay(&another, Some(instance)).await.expect("an answer");
-    assert_matches!(
-        refused,
-        Answer::Refused(StatusCode::CONFLICT, _),
-        "the approval served one payment"
-    );
+    let another = agent.pay(&payment(&mut random, "120.00")).await;
+    assert_matches!(another, Ok(Answer::Asked(_)), "the approval served one payment");
     assert_eq!(site.spent().await, 16_000);
 
     // 340.00 EUR of the week stay. The bank refuses the payment before it asks the owner.
     let over = payment(&mut random, "340.01");
-    let refused = agent.pay(&over, None).await.expect("an answer");
+    let refused = agent.pay(&over).await.expect("an answer");
     assert_matches!(refused, Answer::Refused(StatusCode::FORBIDDEN, _));
     assert_eq!(site.spent().await, 16_000);
 }
@@ -226,7 +217,7 @@ async fn two_concurrent_payments_cannot_both_spend_the_last_unit_of_the_budget()
     let mut random = ChaCha20Rng::from_seed([9; 32]);
     // Each process takes its credential with a payment of 10.00 EUR, so 80.00 EUR of the week stay.
     for agent in [&first, &second] {
-        let answer = agent.pay(&payment(&mut random, "10.00"), None).await;
+        let answer = agent.pay(&payment(&mut random, "10.00")).await;
         assert_eq!(answer.expect("an answer"), paid("10.00"));
     }
 
@@ -235,8 +226,8 @@ async fn two_concurrent_payments_cannot_both_spend_the_last_unit_of_the_budget()
     let mut twice = |agent: Agent| {
         let payment = payment(&mut random, "80.00");
         tokio::spawn(async move {
-            let first = agent.pay(&payment, None).await.expect("an answer");
-            (first, agent.pay(&payment, None).await.expect("an answer"))
+            let first = agent.pay(&payment).await.expect("an answer");
+            (first, agent.pay(&payment).await.expect("an answer"))
         })
     };
     let (a, b) = (twice(first), twice(second));
@@ -268,10 +259,10 @@ async fn the_owner_denies_a_payment_and_the_agent_stops() {
     let agent = site.agent(50_000, 10_000).await;
     let mut random = ChaCha20Rng::from_seed([10; 32]);
     let large = payment(&mut random, "120.00");
-    let Answer::Asked(asked) = agent.pay(&large, None).await.expect("an answer") else {
+    let Answer::Asked(asked) = agent.pay(&large).await.expect("an answer") else {
         panic!("the bank asks the owner to approve a payment over the threshold");
     };
-    let instance = asked.instance.as_str();
+    let instance = &*asked.instance.text();
     let review = site.owner.review(&site.router, instance).await;
     let body = format!(r#"{{"set":"{}"}}"#, member(&review, "set"));
     let denied = site
@@ -279,10 +270,10 @@ async fn the_owner_denies_a_payment_and_the_agent_stops() {
         .browser
         .accepted(&site.router, "/approvals/deny", body.as_bytes());
     assert_eq!(denied.await, "{}");
-    let stopped = agent.wait(instance).await.expect_err("a denial");
+    let stopped = agent.wait(&asked.instance).await.expect_err("a denial");
     assert_eq!(stopped.to_string(), "the owner denied the payment");
     assert_eq!(site.spent().await, 0);
     let again = payment(&mut random, "130.00");
-    let refused = agent.pay(&again, None).await.expect("an answer");
+    let refused = agent.pay(&again).await.expect("an answer");
     assert_matches!(refused, Answer::Refused(StatusCode::CONFLICT, _));
 }

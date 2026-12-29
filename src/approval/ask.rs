@@ -313,7 +313,7 @@ impl Approvals {
         .into_iter()
         .try_for_each(|read| proposal.read(read))?;
         let event = (Type::GrantRequested, "request", &id);
-        self.place(&mut proposal, event, asked.holder(), asked.record())?;
+        self.place(&mut proposal, event, asked.holder(), None, asked.record())?;
         Ok((proposal, Plan::default(), asked))
     }
 
@@ -379,7 +379,7 @@ impl Approvals {
         // A change of the allowance between the two reads refuses here.
         proposal.read(held)?;
         let granted = cbor::form([Value::Text(GRANTED_FORM), Value::Bytes(id.as_bytes())]);
-        let next = self.version(2, &granted);
+        let next = self.next(Some(&version), &granted)?;
         proposal.write(self.key(id), Some(&version), next, Some(asked.expires), granted)?;
         for (slot, version, _) in self.slots(id, asked.holder()) {
             proposal.end(slot, version)?;

@@ -10,7 +10,7 @@ use crate::authz::{self, Policy};
 use crate::cbor::Value;
 use crate::custody::Handle;
 use crate::evidence::Evidence;
-use crate::grant::{self, Approval, Grant, Grants};
+use crate::grant::{self, Grant, Grants};
 use crate::id::{Action, Agent, Audience, Authority, AuthorityVersion, Human, Id, Principal, Resource};
 use crate::limits::Limits;
 use crate::retire::{self, Retired};
@@ -177,12 +177,9 @@ impl Trust {
             resource,
         };
         let decision = authz::unread(policy, &request).map_err(grant::Error::Undecided)?;
-        let (permission, approval, end) =
-            member
-                .grant
-                .permission(artifact, action, resource, &decision, now, view.latest)?;
-        let limited = permission.budget.is_some() || approval != Approval::NotRequired;
-        (!limited).ok_or(OfflineError::Online)?;
+        let permitted = member.grant.permission(artifact, &request, &decision, now, view.latest);
+        let (permission, end) = permitted?;
+        (!permission.limited()).ok_or(OfflineError::Online)?;
         Ok(Read {
             agent: &member.grant.agent,
             owner: &member.grant.owner,

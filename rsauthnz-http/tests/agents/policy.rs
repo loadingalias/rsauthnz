@@ -12,14 +12,13 @@
 use std::io::Write as _;
 use std::process::{Command, Stdio};
 
-use rsauthnz::approval::InstanceId;
 use rsauthnz::authz::{Checked, Refusal, Undecided};
 use rsauthnz::id::Principal;
 use rsauthnz::transition;
 use rsauthnz_http::routes::{DECISION_METADATA, EVALUATION, EVALUATIONS, EVALUATIONS_MAX};
 use rsauthnz_policy::{By, Change, LINK_MAX, PATH_MAX, RULES_MAX, Relation, Rule, Rules, Stored, Tuple};
 
-use super::approvals::{approval, publish, publish_type, published};
+use super::approvals::publish_type;
 use super::*;
 
 /// The secret of the enforcement point of the site.
@@ -261,7 +260,10 @@ fn a_path_follows_its_links_and_a_decision_over_a_bound_refuses_with_its_error()
     }
     assert!(!site.decides(&alice, "test:doc.audit", "test:wide"));
     let bound = auth::Error::Authorization(Refusal::Undecided(Undecided::Bound));
-    assert_eq!(site.scope(&alice, "test:doc.audit", "test:wide").err(), Some(bound));
+    assert_eq!(
+        site.scope(&alice, "test:doc.audit", "test:wide").err(),
+        Some(bound.clone())
+    );
 
     let by = By::Host(&console());
     let wide: Vec<Id<Resource>> = (0..=LINK_MAX).map(|n| id(&format!("test:f{n}"))).collect();
@@ -467,20 +469,11 @@ fn a_rule_that_demands_an_approval_marks_each_grant_and_holds_at_each_request() 
     site.advance(60);
     assert!(!site.limited(&key, &credential, 1).needs_approval());
     site.changed(Change::Remove(tuple(&documents[0])));
-    let mut scope = site.limited(&key, &credential, 2);
-    let operation = published(site.routes.auth(), "7", 0);
-    assert_eq!(site.publish(&mut scope, "publish-1", &operation, None), Ok(None));
-    let (_, asked) = site.ask(&key, &credential, publish("7", 0), 3);
-    let instance = member(&asked, "instance");
-    let review = format!(r#"{{"query":"?instance={instance}"}}"#);
-    let (approve, challenge) = approval(&site.post(&mut alice, "/approvals/review", review.as_bytes()));
-    let approved = Get::new(&passkey, RP_ID, ORIGIN, challenge, handle).json();
-    site.post(&mut alice, &approve, &approved);
-    let instance = InstanceId::parse(instance).expect("an identity");
-    assert_eq!(
-        site.publish(&mut scope, "publish-1", &operation, Some(&instance)),
-        Ok(Some(true))
-    );
+    let asked = site.ask(&key, &credential, "7", 0, 2);
+    let reviewed = site.cards(&mut alice, &asked);
+    site.approve(&mut alice, (&passkey, handle), &reviewed);
+    let scope = &mut site.limited(&key, &credential, 3);
+    assert_eq!(site.publish(scope, "publish-1", "7", 0), Ok(true));
 }
 
 /// Contract: the evaluation endpoints answer only an enforcement point of the site. An evaluation takes its missing

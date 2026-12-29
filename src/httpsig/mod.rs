@@ -723,8 +723,7 @@ impl Checked {
         self,
         grants: &Grants,
         store: &mut S,
-        action: &Id<Action>,
-        resource: &Id<Resource>,
+        permissions: &[(&Id<Action>, &Id<Resource>)],
         policy: &(impl Policy + ?Sized),
         now: Reading,
     ) -> Result<Pending, Failure<S::Error>> {
@@ -735,7 +734,7 @@ impl Checked {
             .ok_or(Error::Floor)?;
         let end = store::driver::record::floor_end(&floor.data).ok_or(Error::Floor)?;
         (self.insert.origin() > end).ok_or(Error::Floor)?;
-        let scope = authz::check_agent(grants, store, &self.evidence, action, resource, policy, now)
+        let scope = authz::check_agent(grants, store, &self.evidence, permissions, policy, now)
             .await
             .map_err(|failure| match failure {
                 store::Failure::Refused(error) => Failure::Refused(Error::Grant(error)),
@@ -762,7 +761,7 @@ pub struct Pending {
 
 impl Pending {
     /// The scope of the request, for the consumption of the approval of its operation before the proposal
-    /// ([`Approvals::consume`](crate::approval::Approvals::consume)), when its permission has the approval mark.
+    /// ([`Approvals::consume`](crate::approval::Approvals::consume)), when the operation needs one.
     ///
     /// Cost class: [`Parse`](crate::limits::Class::Parse).
     pub const fn scope_mut(&mut self) -> &mut Granted {

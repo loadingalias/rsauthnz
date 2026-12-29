@@ -143,8 +143,9 @@ fn parameter<'a>(location: &'a str, name: &str) -> &'a str {
         .expect("the parameter")
 }
 
-/// The authorization policy of the site: each human holds `test:doc.read` on `test:doc-1`, which a short secret serves
-/// too, and may retire an algorithm or rotate the issuer key of the site within 30 seconds of a sign-in.
+/// The authorization policy of the site: each human holds `test:doc.read` on `test:doc-1` and `test:tag.move` on
+/// `test:tag-1`, which a short secret serves too, and may retire an algorithm or rotate the issuer key of the site within
+/// 30 seconds of a sign-in.
 struct Docs {
     version: AuthorityVersion,
 }
@@ -155,17 +156,19 @@ impl Policy for Docs {
     }
 
     fn resolve(&self, request: &rsauthnz::authz::Request<'_>) -> Option<Permit> {
-        let read = *request.action == id::<Action>("test:doc.read") && *request.resource == id("test:doc-1");
+        let named = (request.action.value(), request.resource.value());
+        let own =
+            request.action.namespace() == "test" && matches!(named, ("doc.read", "doc-1") | ("tag.move", "tag-1"));
         let operator = *request.action == retire::action() || *request.action == auth::issuer::action();
         let retire = operator && *request.resource == auth::invite_resource();
         let max_age = Duration::from_secs(if retire { 30 } else { 24 * 60 * 60 });
-        (read || retire).then(|| Permit {
+        (own || retire).then(|| Permit {
             requires: Requirements {
                 max_age,
                 ..Requirements::PASSKEY
             },
             expires: Duration::from_secs(START + 365 * 24 * 60 * 60),
-            secret: read,
+            secret: own,
             ..request.permit(&self.version)
         })
     }
@@ -628,7 +631,7 @@ impl Site {
     /// The scope of the request `request` of an agent for the read of `test:doc-1`.
     fn agent(&self, request: &Request<Vec<u8>>) -> Result<(), ProblemKind> {
         let (action, resource) = (id::<Action>("test:doc.read"), id::<Resource>("test:doc-1"));
-        kind(ready(self.routes.agent(request, &action, &resource))).map(|_| ())
+        kind(ready(self.routes.agent(request, &[(&action, &resource)]))).map(|_| ())
     }
 
     /// The access token of the client `CLIENT` at `resource` for the read of `test:doc-1`, which the owner of `browser`
@@ -809,7 +812,7 @@ fn an_agent_that_its_owner_approves_and_grants_calls_the_site_until_the_owner_re
     let (action, resource) = (id::<Action>("test:doc.read"), id::<Resource>("test:doc-1"));
     let auth = site.routes.auth();
     let slot = ready(auth.slot()).expect("the only slot");
-    let scope = ready(site.routes.agent(&first, &action, &resource)).expect("a scope");
+    let scope = ready(site.routes.agent(&first, &[(&action, &resource)])).expect("a scope");
     drop(slot);
     assert_eq!(ready(auth.agent_enforce(&scope, &action, &resource)), Ok(()));
     assert!(site.agent(&first).is_err(), "a signature serves once");

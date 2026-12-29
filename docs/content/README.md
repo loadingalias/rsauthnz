@@ -41,7 +41,7 @@ cargo doc --locked --no-deps --workspace --all-features --open
 - [Call the site from a page](browser-adapter.md)
 - [Authorize an operation](authorization.md)
 - [Store the policy as data](policy.md)
-- [Check and hold from a backend in another process](backend.md)
+- [Check and execute from a backend in another process](backend.md)
 - [Commit a change with a proposal](transitions.md)
 - [Send security events to other services](events.md)
 - [Prove the audit log to an auditor](receipts.md)

@@ -48,7 +48,7 @@ use core::time::Duration;
 use crate::cbor::{self, Value};
 use crate::crypto;
 use crate::event::Event;
-use crate::id::{Action, Authority, AuthorityVersion, Id};
+use crate::id::{Action, Authority, AuthorityVersion, Id, cost_to_cbor, permissions_to_cbor};
 use crate::limits::Limits;
 use crate::time::{Reading, ReadingSource, TimeError};
 use crate::transition::{self, Cause, Change, Key, Operation, OperationId, Proposal, Recover, Recovery};
@@ -138,7 +138,7 @@ impl<R: fmt::Display, S: fmt::Display> fmt::Display for Failure<R, S> {
 impl<R: core::error::Error, S: core::error::Error> core::error::Error for Failure<R, S> {}
 
 /// The first item of the CBOR form of an audit record. Its number changes with the form.
-const AUDIT_FORM: &str = "rsauthnz.store.audit.6";
+const AUDIT_FORM: &str = "rsauthnz.store.audit.7";
 
 /// The kind of a record in the store. The first byte of the key of a record names its kind ([`Kind::key`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -426,7 +426,8 @@ impl Kind {
     /// Whether a key of this kind can name a record again after a commit ended it, such as the grant of one agent by
     /// one owner. Journal replay ends each version of a key at or below its dead version, so the commit driver checks a
     /// new record of such a kind, and of each anchor, against the dead-version record of its key ([`Kind::Ended`]).
-    /// The keys of the other kinds hold fresh random bytes or a fresh counter value.
+    /// The keys of the other kinds hold fresh random bytes or a fresh counter value, or a restore ends each record of the
+    /// kind with no journal entry ([`Self::lapses`]).
     #[must_use]
     pub const fn repeats(&self) -> bool {
         matches!(
@@ -1449,8 +1450,8 @@ pub fn outcome_of(id: &OperationId, record: &Record) -> Option<Operation> {
     })
 }
 
-/// The audit record of `proposal`, which its commit writes ([`retained`]): the CBOR array `["rsauthnz.store.audit.6",
-/// actor, owner, action, time, keys, cost, state, events, secret]`:
+/// The audit record of `proposal`, which its commit writes ([`retained`]): the CBOR array `["rsauthnz.store.audit.7",
+/// actor, owner, action, time, keys, cost, state, events, secret, permissions]`:
 ///
 /// - `actor` and `action` are the canonical forms of [`Audit::actor`](transition::Audit::actor) and
 ///   [`Audit::action`](transition::Audit::action).
@@ -1460,7 +1461,7 @@ pub fn outcome_of(id: &OperationId, record: &Record) -> Option<Operation> {
 ///   and the bound is null when it is unknown. The source is 1 for the system clock, 2 for the caller, and 0 for
 ///   another source.
 /// - `keys` is the key of each change of the proposal, in order.
-/// - `cost` is `[unit, cost]` of an operation that charges a budget ([`Proposal::cost`]), or null.
+/// - `cost` is `[unit, cost]` of an operation that states its cost ([`Proposal::cost`]), or null.
 /// - `state` is the changed authority of the proposal, in order: `[key, version, data]` for each write of a
 ///   [`Kind::Grant`], [`Kind::Policy`], or [`Kind::Tuple`] record, `[key, version, null]` for each write of a
 ///   [`Kind::Agent`] record, whose data can name a person, and `[key, null, null]` for each end of one. [`audit_state`] reads it back, so a replay of the audit log gives the
@@ -1469,6 +1470,8 @@ pub fn outcome_of(id: &OperationId, record: &Record) -> Option<Operation> {
 ///   text of each member.
 /// - `secret` is the key of the record of the short secret that authenticated the agent ([`Kind::AgentSecret`]), or
 ///   null. The commit that issued the secret names the same key in its `keys`.
+/// - `permissions` is `[resource, action]` for each permission that the operation of an agent uses
+///   ([`Granted::permissions`](crate::authz::Granted::permissions)), and empty for each other commit.
 ///
 /// Cost class: [`Parse`](crate::limits::Class::Parse).
 #[must_use]
@@ -1503,9 +1506,7 @@ pub fn audit_record(proposal: &Proposal) -> Vec<u8> {
                 .map(|change| Value::Bytes(change.key().as_bytes()))
                 .collect(),
         ),
-        proposal.cost().map_or(Value::Null, |(unit, cost)| {
-            Value::Array(vec![unit.to_cbor(), Value::Unsigned(cost)])
-        }),
+        cost_to_cbor(proposal.cost()),
         Value::Array(
             proposal
                 .changes()
@@ -1529,6 +1530,7 @@ pub fn audit_record(proposal: &Proposal) -> Vec<u8> {
             .secret
             .as_ref()
             .map_or(Value::Null, |secret| Value::Bytes(secret.as_bytes())),
+        permissions_to_cbor(&proposal.permissions),
     ])
     .into_vec()
 }
@@ -1613,11 +1615,11 @@ pub async fn settled<S: Store>(store: &mut S, cursor: Option<&Key>, limit: NonZe
 pub type Changed = (Key, Option<Record>);
 
 /// The audit time and each item of an audit record of [`audit_record`], or `None` for a record of another form.
-fn audit_items(record: &Record, limits: Limits) -> Option<(Duration, [Value<'_>; 10])> {
+fn audit_items(record: &Record, limits: Limits) -> Option<(Duration, [Value<'_>; 11])> {
     let Ok(Value::Array(items)) = cbor::decode(&record.data, limits) else {
         return None;
     };
-    let items: [Value<'_>; 10] = items.try_into().ok()?;
+    let items: [Value<'_>; 11] = items.try_into().ok()?;
     let [Value::Text(AUDIT_FORM), _, _, _, Value::Array(time), ..] = &items else {
         return None;
     };
@@ -1632,7 +1634,7 @@ fn audit_items(record: &Record, limits: Limits) -> Option<(Duration, [Value<'_>;
 
 /// The audit time, the action, and the security events of an audit record, or `None` for a record of another form.
 pub(crate) fn audit_events(record: &Record, limits: Limits) -> Option<(Duration, Id<Action>, Vec<Event>)> {
-    let (time, [_, _, _, action, _, _, _, _, Value::Array(events), _]) = audit_items(record, limits)? else {
+    let (time, [_, _, _, action, _, _, _, _, Value::Array(events), _, _]) = audit_items(record, limits)? else {
         return None;
     };
     let events = events.iter().map(Event::from_cbor).collect::<Option<_>>()?;
@@ -1645,7 +1647,7 @@ pub(crate) fn audit_events(record: &Record, limits: Limits) -> Option<(Duration,
 /// Cost class: [`Parse`](crate::limits::Class::Parse).
 #[must_use]
 pub fn audit_state(record: &Record, limits: Limits) -> Option<(Duration, Vec<Changed>)> {
-    let (time, [_, _, _, _, _, _, _, Value::Array(state), _, _]) = audit_items(record, limits)? else {
+    let (time, [_, _, _, _, _, _, _, Value::Array(state), ..]) = audit_items(record, limits)? else {
         return None;
     };
     let changes = state.iter().map(|change| {

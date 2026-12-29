@@ -35,7 +35,7 @@ For a key in no custody, [`signature_draft`](../../rsauthnz-http/src/signature.r
 
 ## Verify a request
 
-`routes.agent(&request, &action, &resource).await?` checks the signature, takes its replay record, and checks the grant
+`routes.agent(&request, &[(&action, &resource)]).await?` checks the signature, takes its replay record, and checks the grant
 ([Check each request](grants.md#check-each-request)). Call it before each effect of the route.
 
 ### Check an upload before you read it
@@ -45,7 +45,7 @@ The signature covers the SHA-256 digest of the body. So your route can refuse an
 ```rust
 let digest = BodyDigest::stated(request.headers())?;
 let (parts, body) = request.into_parts();
-let scope = routes.agent(&Request::from_parts(parts, digest), &action, &resource).await?;
+let scope = routes.agent(&Request::from_parts(parts, digest), &[(&action, &resource)]).await?;
 ```
 
 Then read `body` with a limit into a temporary place, and compute its digest. Refuse the upload if it is not `digest.0`: the

@@ -1,4 +1,5 @@
-//! The responses of the binding. Each one has `Cache-Control: no-store`, and a problem body holds only its recovery.
+//! The responses of the binding. Each one has `Cache-Control: no-store`. A problem body holds only its recovery, its
+//! type, and the approval that an operation waits for.
 
 use core::fmt;
 use std::sync::Arc;
@@ -6,10 +7,11 @@ use std::sync::Arc;
 use http::header::{CACHE_CONTROL, CONTENT_TYPE, HeaderValue, LOCATION, RETRY_AFTER, WWW_AUTHENTICATE};
 use http::{Response, StatusCode};
 use rsauthnz::agent::POLL_INTERVAL;
+use rsauthnz::approval::{InstanceId, Waiting};
 use rsauthnz::passkey::RelyingParty;
 use rsauthnz::transition::{Cause, Recover, Recovery};
 
-use crate::routes::{FIELDS, SESSION, optional_fields};
+use crate::routes::{ANSWER, SESSION, reply, timed};
 use crate::{CookieName, Error, Refusal, Site};
 
 /// The `Cache-Control` value of each response of the binding.
@@ -227,6 +229,7 @@ impl Refusal {
 #[derive(Clone, Debug)]
 pub struct Problem {
     kind: ProblemKind,
+    waiting: Option<Arc<Waiting>>,
     source: Option<Arc<dyn core::error::Error + Send + Sync>>,
 }
 
@@ -261,8 +264,10 @@ impl Problem {
     /// A problem of `kind` that `source` caused. `?` and `From` give each other problem.
     #[must_use]
     pub fn new(kind: ProblemKind, source: impl core::error::Error + Send + Sync + 'static) -> Self {
-        let source = Some(Arc::new(source) as _);
-        Self { kind, source }
+        Self {
+            source: Some(Arc::new(source)),
+            ..kind.into()
+        }
     }
 
     /// What the client learns.
@@ -271,15 +276,86 @@ impl Problem {
         self.kind
     }
 
+    /// The approval that the operation of an agent waits for, or `None`. The response has it. An application that
+    /// reaches the owner in another way, such as a chat, sends them to its page.
+    #[must_use]
+    pub fn waiting(&self) -> Option<&Waiting> {
+        self.waiting.as_deref()
+    }
+
     /// The response: [`Refusal::response`] of a refusal, [`problem`] of a recovery, and for [`ProblemKind::SignedOut`] the
     /// response of [`Recovery::SignIn`] that clears the cookie ([`Site::clear_cookie`]) and the assertion cookie.
-    /// [`ProblemKind::Unauthorized`] gives `401` with the challenge of the site. The extensions of the response hold the
-    /// problem.
+    /// [`ProblemKind::Unauthorized`] gives `401` with the challenge of the site. The body of an operation that waits for its
+    /// approval ([`Self::waiting`]) also has `instance`, `expires` in seconds since the Unix epoch, and `page`. The
+    /// extensions of the response hold the problem.
     #[must_use]
     pub fn response(self, site: &Site) -> Response<Vec<u8>> {
         let mut response = self.kind.response(site);
+        let members = |waiting: &Waiting| {
+            reply(|place| {
+                place.object(|out| {
+                    out.member("instance").str(&waiting.instance.text())?;
+                    out.member("expires").u64(waiting.expires.as_secs())?;
+                    out.member("page").str(&waiting.page)
+                })
+            })
+        };
+        if let Some(Ok(members)) = self.waiting().map(members) {
+            let body = response.body_mut();
+            body.pop();
+            body.push(b',');
+            body.extend_from_slice(&members.body()[1..]);
+        }
         response.extensions_mut().insert(self);
         response
+    }
+
+    /// The problem of the response `response` of a site ([`Self::response`]), for an agent program or a backend, or `None`
+    /// for an accepted request and for the response of another server, such as a proxy. [`Self::waiting`] gives the
+    /// approval that the operation of an agent waits for. A cause that this version does not know gives its recovery.
+    ///
+    /// Cost class: [`Parse`](rsauthnz::limits::Class::Parse).
+    #[must_use]
+    pub fn of(response: &Response<Vec<u8>>) -> Option<Self> {
+        let status = response.status();
+        if status == StatusCode::UNAUTHORIZED {
+            let challenge = response.headers().get(WWW_AUTHENTICATE)?.to_str().ok()?;
+            let token = challenge.contains("invalid_token");
+            let kind = challenge
+                .starts_with("Bearer")
+                .then_some(ProblemKind::Unauthorized { token });
+            return kind.map(Self::from);
+        }
+        let names = ["recovery", "type", "instance", "page"];
+        let ([name, kind, instance, page], expires) = timed(response.body(), &ANSWER, names, "expires").ok()?;
+        let recovery = [
+            Recovery::Restart,
+            Recovery::Lookup,
+            Recovery::Verify,
+            Recovery::Forget,
+            Recovery::Refuse,
+        ];
+        let recovery = recovery
+            .into_iter()
+            .find(|known| name.as_deref() == Some(named(*known).1))?;
+        let cause = kind.as_deref().and_then(|kind| kind.strip_prefix(TYPES));
+        let cause = Cause::ALL.into_iter().find(|known| cause == Some(known.name()));
+        let waiting = instance.zip(expires).zip(page).and_then(|((instance, expires), page)| {
+            let instance = InstanceId::parse(&instance).ok()?;
+            Some(Arc::new(Waiting {
+                instance,
+                expires,
+                page,
+            }))
+        });
+        let kind = match (status, cause) {
+            (StatusCode::SERVICE_UNAVAILABLE, _) => ProblemKind::Recovery(Recovery::Wait),
+            (StatusCode::BAD_REQUEST | StatusCode::UNSUPPORTED_MEDIA_TYPE, _) => ProblemKind::Backend,
+            (StatusCode::PAYLOAD_TOO_LARGE, _) => ProblemKind::Refusal(Refusal::BodyBytes),
+            (_, Some(cause)) => ProblemKind::Caused(recovery, cause),
+            (_, None) => ProblemKind::Recovery(recovery),
+        };
+        Some(Self { waiting, ..kind.into() })
     }
 }
 
@@ -306,37 +382,6 @@ impl ProblemKind {
             Self::Backend => problem(Recovery::Wait),
             Self::Unauthorized { token } => crate::bridge::unauthorized(site.metadata.as_deref(), token),
         }
-    }
-
-    /// The problem of `response` ([`Self::response`]) to a call of a backend, or `None` for the response of another
-    /// server, such as a proxy. A cause that this version does not know gives its recovery.
-    pub(crate) fn of(response: &Response<Vec<u8>>) -> Option<Self> {
-        let status = response.status();
-        if status == StatusCode::UNAUTHORIZED {
-            let challenge = response.headers().get(WWW_AUTHENTICATE)?.to_str().ok()?;
-            let token = challenge.contains("invalid_token");
-            return challenge.starts_with("Bearer").then_some(Self::Unauthorized { token });
-        }
-        let [name, kind] = optional_fields(response.body(), &FIELDS, ["recovery", "type"]).ok()?;
-        let recovery = [
-            Recovery::Restart,
-            Recovery::Lookup,
-            Recovery::Verify,
-            Recovery::Forget,
-            Recovery::Refuse,
-        ];
-        let recovery = recovery
-            .into_iter()
-            .find(|known| name.as_deref() == Some(named(*known).1))?;
-        let cause = kind.as_deref().and_then(|kind| kind.strip_prefix(TYPES));
-        let cause = Cause::ALL.into_iter().find(|known| cause == Some(known.name()));
-        Some(match (status, cause) {
-            (StatusCode::SERVICE_UNAVAILABLE, _) => Self::Recovery(Recovery::Wait),
-            (StatusCode::BAD_REQUEST | StatusCode::UNSUPPORTED_MEDIA_TYPE, _) => Self::Backend,
-            (StatusCode::PAYLOAD_TOO_LARGE, _) => Self::Refusal(Refusal::BodyBytes),
-            (_, Some(cause)) => Self::Caused(recovery, cause),
-            (_, None) => Self::Recovery(recovery),
-        })
     }
 }
 
@@ -374,7 +419,11 @@ impl core::error::Error for Problem {
 
 impl From<ProblemKind> for Problem {
     fn from(kind: ProblemKind) -> Self {
-        Self { kind, source: None }
+        Self {
+            kind,
+            waiting: None,
+            source: None,
+        }
     }
 }
 
@@ -392,7 +441,11 @@ impl<E: Recover + core::error::Error + Send + Sync + 'static> From<E> for Proble
             (recovery, Some(cause)) => ProblemKind::Caused(recovery, cause),
             (recovery, None) => ProblemKind::Recovery(recovery),
         };
-        Self::new(kind, error)
+        let waiting = error.waiting().cloned().map(Arc::new);
+        Self {
+            waiting,
+            ..Self::new(kind, error)
+        }
     }
 }
 

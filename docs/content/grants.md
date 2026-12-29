@@ -83,12 +83,13 @@ In your route, one call checks the signature, the credential, the grant, and you
 
 ```rust
 let (action, resource) = (Id::new("app", "repo.read")?, Id::new("app", "repo-x")?);
-let scope = routes.agent(&request, &action, &resource).await?;
+let scope = routes.agent(&request, &[(&action, &resource)]).await?;
 ```
 
 `scope.agent()` and `scope.owner()` name the agent and its owner. In a handler that gives a
 [`Problem`](../../rsauthnz-http/src/response.rs), `?` turns each error into its response.
 
+- Name each action that the request uses, at most 8. The call refuses when one of them refuses.
 - `routes.agent` refuses an action that the owner limits with a budget or an approval, because the route would ignore the
   limit. A route that serves these limits calls `routes.agent_limited` ([Charge the cost](budgets.md#charge-the-cost)).
 - Before each part of a long response, call `auth.agent_enforce(&scope, &action, &resource).await?`. Then a revocation stops

@@ -28,6 +28,7 @@ mod version;
 use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::vec;
+use alloc::vec::Vec;
 use core::fmt;
 use core::marker::PhantomData;
 use core::str::FromStr;
@@ -286,6 +287,37 @@ impl Recover for IdError {
     fn recovery(&self) -> Recovery {
         Recovery::Refuse
     }
+}
+
+/// The CBOR form `[unit, cost]` of a cost in the smallest step of its unit, or null for no cost.
+pub(crate) fn cost_to_cbor(cost: Option<(&Id<Unit>, u64)>) -> Value<'_> {
+    cost.map_or(Value::Null, |(unit, cost)| {
+        Value::Array(vec![unit.to_cbor(), Value::Unsigned(cost)])
+    })
+}
+
+/// The CBOR form `[[resource, action], ...]` of `permissions`, each an action on a resource.
+pub(crate) fn permissions_to_cbor(permissions: &[(Id<Action>, Id<Resource>)]) -> Value<'_> {
+    let permissions = permissions.iter();
+    let permissions = permissions.map(|(action, resource)| Value::Array(vec![resource.to_cbor(), action.to_cbor()]));
+    Value::Array(permissions.collect())
+}
+
+/// The permissions of the CBOR form `value` ([`permissions_to_cbor`]), or `None` for another form.
+pub(crate) fn permissions_from_cbor(value: &Value<'_>) -> Option<Vec<(Id<Action>, Id<Resource>)>> {
+    let Value::Array(permissions) = value else {
+        return None;
+    };
+    let permissions = permissions.iter().map(|permission| {
+        let Value::Array(permission) = permission else {
+            return None;
+        };
+        let [resource, action] = permission.as_slice() else {
+            return None;
+        };
+        Some((Id::from_cbor(action).ok()?, Id::from_cbor(resource).ok()?))
+    });
+    permissions.collect()
 }
 
 pub(crate) fn is_namespace(namespace: &str) -> bool {

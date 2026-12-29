@@ -80,7 +80,7 @@
 //!     chunks: &[&[u8]],
 //!     mut send: impl FnMut(&[u8]),
 //! ) -> Result<(), Failure<S::Error>> {
-//!     let scope = authz::check_agent(grants, store, evidence, action, resource, policy, now()).await?;
+//!     let scope = authz::check_agent(grants, store, evidence, &[(action, resource)], policy, now()).await?;
 //!     for chunk in chunks {
 //!         scope.enforce(store, action, resource, policy, now()).await?;
 //!         send(chunk);
@@ -150,9 +150,9 @@
 use core::fmt;
 use core::time::Duration;
 
-pub(crate) use self::agent::{Ancestor, ancestors};
-pub use self::agent::{Granted, check_agent};
-pub(crate) use self::step::{Decision, Reads, decide, dependencies, unread};
+pub(crate) use self::agent::ancestors;
+pub use self::agent::{Granted, PERMISSIONS_MAX, check_agent};
+pub(crate) use self::step::{Decision, Reads, decide, decide_all, dependencies, unread};
 pub use self::step::{Records, STEP_KEYS_MAX, STEPS_MAX, Step, Undecided};
 use crate::evidence::Evidence;
 use crate::id::{Action, AuthorityVersion, Id, Principal, Resource};
@@ -232,6 +232,17 @@ pub struct Permit {
     pub secret: bool,
 }
 
+impl Permit {
+    /// Whether the permit is of `request` and of the policy version `version`, and ends after `latest`.
+    fn serves(&self, request: &Request<'_>, version: &AuthorityVersion, latest: Duration) -> bool {
+        self.principal == *request.principal
+            && self.action == *request.action
+            && self.resource == *request.resource
+            && self.version == *version
+            && latest < self.expires
+    }
+}
+
 /// What an operation requires: the evidence of a person, and the approval of the operation of an agent.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Requirements {
@@ -290,7 +301,7 @@ pub fn check(
     now: Reading,
 ) -> Result<Checked, Refusal> {
     let request = Request::of(evidence, action, resource)?;
-    Checked::new(evidence, &request, step::unread(policy, &request)?, now)
+    Checked::new(evidence, &request, step::unread(policy, &request)?, Reads::new(), now)
 }
 
 /// The check of [`check`] for a policy that reads records of the store ([`Policy::step`]). It reads the keys of each
@@ -315,8 +326,8 @@ pub async fn check_stored<S: Store>(
     now: Reading,
 ) -> Result<Checked, Failure<S::Error>> {
     let request = Request::of(evidence, action, resource)?;
-    let ([], decision) = step::decide(store, policy, &request, []).await?;
-    Ok(Checked::new(evidence, &request, decision, now)?)
+    let (decision, reads) = step::decide(store, policy, &request).await?;
+    Ok(Checked::new(evidence, &request, decision, reads, now)?)
 }
 
 /// The authentication of a principal as an enforcement point in another process states it ([`evaluate`]). The
@@ -368,7 +379,7 @@ pub async fn evaluate<S: Store>(
     if let Principal::Agent(_) = request.principal {
         return Err(Refusal::Agent.into());
     }
-    let ([], decision) = step::decide(store, policy, request, []).await?;
+    let (decision, _) = step::decide(store, policy, request).await?;
     let version = decision.version;
     let (permit, deadline) = permitted(request, decision.permit, stated, now)?;
     Ok(current(&permit.version, version, deadline, now)?)
@@ -450,8 +461,14 @@ pub struct Checked {
 }
 
 impl Checked {
-    /// The scope of `decision` for `request` of the subject of `evidence` at `now`.
-    fn new(evidence: &Evidence, request: &Request<'_>, decision: Decision<'_>, now: Reading) -> Result<Self, Refusal> {
+    /// The scope of `decision`, which read `reads`, for `request` of the subject of `evidence` at `now`.
+    fn new(
+        evidence: &Evidence,
+        request: &Request<'_>,
+        decision: Decision<'_>,
+        reads: Reads,
+        now: Reading,
+    ) -> Result<Self, Refusal> {
         let stated = Stated {
             user_verified: evidence.user_verified(),
             phishing_resistant: evidence.phishing_resistant(),
@@ -464,7 +481,7 @@ impl Checked {
             evidence: evidence.clone(),
             permit,
             deadline,
-            reads: decision.reads,
+            reads,
         };
         current(&checked.permit.version, decision.version, deadline, now)?;
         Ok(checked)

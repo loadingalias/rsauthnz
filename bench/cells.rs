@@ -161,7 +161,7 @@ fn native_request() -> Vec<Value> {
     let proof = agent.sign(&statement.expect("a statement"));
     let session = ready(site.auth.native_session(challenge, &Tls, &agent.credential, &proof)).expect("a session");
     let (action, resource) = (read(), document());
-    let ours = move |()| ready(site.auth.agent(session.evidence(), &action, &resource)).expect("a scope");
+    let ours = move |()| ready(site.auth.agent(session.evidence(), &[(&action, &resource)])).expect("a scope");
 
     let pair = Pair::new(Algorithm::Es256);
     let token = [7; 512];
@@ -195,7 +195,7 @@ fn signed_request() -> Vec<Value> {
     };
     let (action, resource) = (read(), document());
     let run = move |signed: httpsig::Signed| {
-        ready(site.auth.agent(&proved(site, &signed), &action, &resource)).expect("a scope")
+        ready(site.auth.agent(&proved(site, &signed), &[(&action, &resource)])).expect("a scope")
     };
     time(side(make, run), Some(least))
 }
@@ -256,7 +256,7 @@ fn bearer_request() -> Vec<Value> {
     let (action, resource) = (read(), document());
     let run = move |()| {
         let evidence = ready(site.auth.bearer_agent(&token)).expect("the evidence");
-        ready(site.auth.agent(&evidence, &action, &resource)).expect("a scope")
+        ready(site.auth.agent(&evidence, &[(&action, &resource)])).expect("a scope")
     };
     let least = floor(Pair::new(Algorithm::Rs256), vec![7; 512], 1, 0);
     time(side(|| (), run), Some(least))
@@ -270,11 +270,10 @@ fn secret_request() -> Vec<Value> {
     let draft = draft(&agent.key, &agent.credential, &[7; httpsig::NONCE_BYTES]);
     let evidence = proved(site, &signed(draft, |message| agent.sign(message)));
     let (action, resource) = (read(), document());
-    let named = [(resource.clone(), action.clone())];
-    let (secret, _) = ready(site.auth.agent_secret(&evidence, &named)).expect("a short secret");
+    let (secret, _) = ready(site.auth.agent_secret(&evidence, &[(&action, &resource)])).expect("a short secret");
     let run = move |()| {
         let evidence = ready(site.auth.secret_agent(secret.as_str())).expect("the evidence");
-        ready(site.auth.agent(&evidence, &action, &resource)).expect("a scope")
+        ready(site.auth.agent(&evidence, &[(&action, &resource)])).expect("a scope")
     };
     let least = floor(Pair::new(Algorithm::Rs256), vec![7; 512], 1, 0);
     time(side(|| (), run), Some(least))

@@ -76,11 +76,11 @@ async fn main() -> Result<(), Error> {
             let agent = Agent::open(&directory, connection, clock).await?;
             let (amount, id) = (payment.amount(), payment.id.text());
             println!("Payment {id}: {amount} EUR to {}.", payment.payee);
-            let mut answer = agent.pay(&payment, None).await?;
+            let mut answer = agent.pay(&payment).await?;
             if let Answer::Asked(asked) = &answer {
                 println!("The payment is over the threshold. Approve it on {}", asked.page);
                 agent.wait(&asked.instance).await?;
-                answer = agent.pay(&payment, Some(&asked.instance)).await?;
+                answer = agent.pay(&payment).await?;
             }
             match answer {
                 Answer::Paid(paid) => println!("The bank paid: {paid}"),

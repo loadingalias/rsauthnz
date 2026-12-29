@@ -21,7 +21,7 @@
 //! | `GET /.well-known/openid-federation` | | The signed Entity Configuration of the site. Needs [`Builder::federation_entity`](rsauthnz::auth::Builder::federation_entity) |
 //! | `GET /provider/links` | | `{"links":[{"issuer","subject"}]}` of this account |
 //! | `POST /provider/unlink` | `{"issuer","subject"}` | `{}` after fresh verification. The last sign-in method stays |
-//! | Each method on `/provider/api/{name}/{path}` | The body of an agent, of at most [`API_BYTES_MAX`](rsauthnz::oidc::API_BYTES_MAX) bytes | The answer of the provider API at `{path}` with the connection of the owner ([`Auth::provider_call`]) and `Proxy-Status`. When the call needs an approval, `202` with `{"instance","expires","page"}`: call again with the field `Approval-Instance` |
+//! | Each method on `/provider/api/{name}/{path}` | The body of an agent, of at most [`API_BYTES_MAX`](rsauthnz::oidc::API_BYTES_MAX) bytes | The answer of the provider API at `{path}` with the connection of the owner ([`Auth::provider_call`]) and `Proxy-Status`. A call that needs an approval refuses with the approval page ([`Problem::waiting`]). After the approval, the agent sends the same call again |
 //! | `POST /sign-out` | `{}` | `{}`, and the cookie ends |
 //! | `GET /session` | | `{"rpId":…,"userId":…,"name":…,"displayName":…,"renew":…}` of the session. `"renew"` is true when the session is due for `POST /sessions/renew` ([`Access::renewal_due`]) |
 //! | `GET /sessions`, or `GET /sessions?after=…` with the `next` of the page before | | `{"sessions":[{"key":…,"current":…,"client":…,"started":…,"used":…}],"next":…}`: one page of the sessions of the account ([`Auth::list`]), each with the client label of its sign-in, such as `"Chrome on macOS"`, its start, and its last use within half the idle time, in seconds since the Unix epoch. `"next"` is the cursor of the next page, or `null` |
@@ -82,9 +82,8 @@
 //! | `POST /oauth/token` | The form of a token request | The token response, or the error of OAuth with its code |
 //! | `POST /oauth/introspect` | The form `token=…`, with the HTTP Basic credentials of a resource of reference tokens | The introspection answer of RFC 7662, or `401` with `WWW-Authenticate: Basic` |
 //! | `GET /approvals` | | What waits for the decision of the account, each in the order of its end: `{"approvals":[…],"requests":[…]}`, with at most [`OWNER_PENDING_MAX`](rsauthnz::approval::OWNER_PENDING_MAX) items together. Each approval has the members of an operation of `POST /approvals/review`, and each request has the members of `POST /grant-requests/review` with no `"held"` |
-//! | `POST /approvals` | JSON of an agent: `{"resource","action","type","version","values"}`, with each value of a declared type as a string under the name of its field, and a number in its decimal digits | `202` with `{"instance","expires","page"}` after the commit of the pending instance ([`Routes::ask_owner`]), with the address of the approval page for it ([`Auth::approval_page`]). Each value passes its kind before any commit, and the request of the agent passes the checks of [`Routes::agent`] for the action on the resource. `409` when the agent or its owner has the most pending instances ([`OWNER_PENDING_MAX`](rsauthnz::approval::OWNER_PENDING_MAX)), and in the cool-down after a denial |
 //! | `POST /approvals/status` | JSON of an agent: `{"instance":…}` | `{"status":"pending"}`, `{"status":"approved"}`, or `{"status":"denied"}`, and `409` for an instance that ended. The identity of the instance is a capability for its status |
-//! | `POST /approvals/review` | `{"query":"?instance=…&instance=…"}`, the query of the approval page | The pending instances of one agent for their owner, at most [`PENDING_MAX`](rsauthnz::approval::PENDING_MAX): `{"agent","expires","set","operations","options"}`, with each operation `{"instance","audience","action","resource","operation","expires"}` and its card data, and the request options of the passkey assertion over the challenge of the set |
+//! | `POST /approvals/review` | `{"query":"?instance=…&instance=…"}`, the query of the approval page | The pending instances of one agent for their owner, at most [`PENDING_MAX`](rsauthnz::approval::PENDING_MAX): `{"agent","expires","set","operations","options"}`, with each operation `{"instance","audience","permissions","operation","expires"}` and its card data, and the request options of the passkey assertion over the challenge of the set |
 //! | `POST /approvals/approve?set=…` | `credential.toJSON()` | `{"instances":[…]}` after the commit of the approval of the set of a review by the owner, with user verification: each approved instance |
 //! | `POST /approvals/deny` | `{"set":…}` | `{}` after the commit of the denial of the set of a review by the owner. Each new request of the agent refuses with `409` until the end of [`COOL_DOWN`](rsauthnz::approval::COOL_DOWN) |
 //! | `POST /grant-requests` | JSON of an agent with no credential: `{"agent","key","deadline","permissions","reason","nonce","proof"}`, whose proof covers `approval::ask_statement` for the audience of the site | `{"request","expires","page"}` after the commit, with the address of the approval page for it. The request shares the slots, the denial, and the cool-down of `/approvals` |
@@ -114,8 +113,8 @@
 //! [`machine_cbor`](crate::machine_cbor) and no session. The agent routes need [`Builder::issuer`](rsauthnz::auth::Builder::issuer)
 //! and [`Builder::authorization`](rsauthnz::auth::Builder::authorization), and the OAuth routes also
 //! [`Builder::bridge`](rsauthnz::auth::Builder::bridge). A route of the application checks the request of an agent with
-//! [`Routes::agent`] and the call of a CLI with [`Routes::cli`], and consumes an approval with
-//! [`Auth::approval_consume`]. The application serves the pages
+//! [`Routes::agent`] and the call of a CLI with [`Routes::cli`], and executes an operation that the owner limits with
+//! [`Auth::execute`]. The application serves the pages
 //! [`AGENT_PAGE`] and [`CONSENT_PAGE`], and the approval page
 //! ([`Builder::approval_page`](rsauthnz::auth::Builder::approval_page)).
 
@@ -173,6 +172,14 @@ pub(crate) const FIELDS: json::Limits = json::Limits {
     members_max: MEMBERS_MAX,
     elements_max: 0,
     number_digits_max: 1,
+};
+
+/// The limits of a JSON answer of the site that a client reads: a credential is its longest string.
+pub(crate) const ANSWER: json::Limits = json::Limits {
+    input_bytes_max: 16 * 1024,
+    string_bytes_max: 16 * 1024,
+    number_digits_max: 20,
+    ..FIELDS
 };
 
 /// The most bytes of a JSON answer. The longest one is a page of an export with 32 agents with 32 permissions each. With
@@ -314,7 +321,6 @@ impl<S: Store + Journal + Clone> Routes<S> {
             "/oauth/approve" => boxed(|| self.approve_client(&request)).await,
             "/oauth/deny" => boxed(|| self.deny_client(&request)).await,
             "/approvals" if get => boxed(|| self.approval_list(&request)).await,
-            "/approvals" => boxed(|| self.approval_request(&request)).await,
             "/approvals/status" => boxed(|| self.approval_status(&request)).await,
             "/approvals/review" => boxed(|| self.approval_review(&request)).await,
             "/approvals/approve" => boxed(|| self.approval_approve(&request)).await,
@@ -770,6 +776,27 @@ pub(crate) fn optional_fields<const N: usize>(
     found.map_err(invalid)
 }
 
+/// The string members `names` that the JSON object `body` has within `limits`, as in [`optional_fields`], and its member
+/// `time`, in seconds since the Unix epoch.
+pub(crate) fn timed<const N: usize>(
+    body: &[u8],
+    limits: &json::Limits,
+    names: [&str; N],
+    time: &str,
+) -> Result<([Option<String>; N], Option<Duration>), Problem> {
+    let (mut at, mut scratch) = (None, [Slot::EMPTY; 1 + MEMBERS_MAX as usize]);
+    let found = json::read(body, limits, Rfc8259, &mut scratch, |reader| {
+        texts(reader.value(), names, |name, value| {
+            if *name != time {
+                return value.skip();
+            }
+            at = Some(Duration::from_secs(value.number()?.to_u64()?));
+            Ok(())
+        })
+    });
+    Ok((found.map_err(invalid)?, at))
+}
+
 /// Each text of `found`. A missing one refuses.
 fn required<const N: usize>(found: [Option<String>; N]) -> Result<[String; N], Problem> {
     found.iter().all(Option::is_some).ok_or_else(refuse)?;
@@ -907,7 +934,7 @@ fn done() -> Response<Vec<u8>> {
 
 /// A JSON answer that `value` writes. It writes again into a buffer of twice the size until the answer fits
 /// [`REPLY_BYTES_MAX`]. A route writes it after its commit, so a refused write gives [`Recovery::Lookup`].
-fn reply(value: impl Fn(json::Place<'_>) -> Result<(), json::Error>) -> Answer {
+pub(crate) fn reply(value: impl Fn(json::Place<'_>) -> Result<(), json::Error>) -> Answer {
     let mut out = vec![0; 4 * 1024];
     loop {
         match json::write(&mut out, &value) {

@@ -1,16 +1,17 @@
-//! Operation approval through the route set: an agent asks for the approval of each operation, its owner reviews a set
-//! of them and approves the set with one passkey assertion, and each operation of the application consumes its own
+//! Operation approval through the route set: the site asks the owner about each operation that its agent sends, the
+//! owner reviews a set of them and approves the set with one passkey assertion, and each operation consumes its own
 //! approval in its own commit.
 
 use core::pin::Pin;
 
-use rsauthnz::approval::{self, Field, FieldKind, FieldValue, InstanceId, Operation, PENDING_MAX, Type};
+use rsauthnz::approval::{self, Field, FieldKind, FieldValue, Operation, PENDING_MAX, Type, Waiting};
 use rsauthnz::authz::Granted;
-use rsauthnz::cbor::Value;
 use rsauthnz::grant::DEADLINE_DEFAULT;
 use rsauthnz::id::{OperationType, Unit};
-use rsauthnz::transition::{self, OperationId};
+use rsauthnz::transition;
+use rsauthnz_http::TYPES;
 
+use super::holds::operation;
 use super::*;
 
 /// The type of a publication that the site declares: the document, its release, and its price in EUR, which is its
@@ -36,24 +37,15 @@ pub(super) fn publishing(name: &str) -> Site {
     Site::with(name, |build| build.operation(publish_type()))
 }
 
-/// The body of the approval request of the publication of the release `release` of `doc-1` for `price` cents.
-pub(super) fn publish(release: &str, price: u64) -> String {
-    format!(
-        r#"{{"resource":"test:doc-1","action":"test:doc.read","type":"test:publish","version":1,"values":{{"doc":"test:doc-1","release":"{release}","price":"{price}"}}}}"#
-    )
-}
-
-/// The publication of [`publish`], as the route of the application builds it from its own inputs.
-pub(super) fn published(auth: &rsauthnz::auth::Auth<Memory>, release: &str, price: u64) -> Operation {
-    let declared = auth
-        .operation_type(&id::<OperationType>("test:publish"), 1)
-        .expect("the declared type");
+/// The publication of the release `release` of `doc-1` for `price` cents, as the route of the application builds it from
+/// its own inputs.
+pub(super) fn published(release: &str, price: u64) -> Operation {
     let values = vec![
         FieldValue::Text("test:doc-1".into()),
         FieldValue::Text(release.into()),
         FieldValue::Number(price),
     ];
-    Operation::new(declared, values).expect("an operation")
+    Operation::new(&publish_type(), values).expect("an operation")
 }
 
 /// The permission of an approval of the read of `doc-1`.
@@ -63,33 +55,56 @@ pub(super) const PERMISSIONS: &str = r#"{"resource":"test:doc-1","action":"test:
 pub(super) const THRESHOLD: &str =
     r#"{"resource":"test:doc-1","action":"test:doc.read","budget":{"unit":"iso4217:EUR","limit":1000,"threshold":50}}"#;
 
+/// The approval that the operation of `executed` waits for.
+fn waits<T>(executed: Result<T, auth::Error<memory::Error>>) -> Option<Waiting> {
+    match executed {
+        Err(auth::Error::Waiting(waiting)) => Some(*waiting),
+        _ => None,
+    }
+}
+
 impl Site {
-    /// The scope of a request of the agent with `key` and `credential` for the action on `doc-1`, signed with the nonce
+    /// The scope of a request of the agent with `key` and `credential` for the read of `doc-1`, signed with the nonce
     /// `nonce`.
     pub(super) fn limited(&self, key: &AgentKey, credential: &[u8], nonce: u8) -> Granted {
         let request = Request::post("https://app.example/docs/doc-1/publish").body(Vec::new());
         let request = self.signed(key, credential, request.expect("a request"), nonce);
         let (action, resource) = (id::<Action>("test:doc.read"), id::<Resource>("test:doc-1"));
-        ready(self.routes.agent_limited(&request, &action, &resource)).expect("a scope")
+        ready(self.routes.agent_limited(&request, &[(&action, &resource)])).expect("a scope")
     }
 
-    /// Executes `operation` in `scope` under the identity `identity` with the approval `instance`. It gives `None` when
-    /// the owner approves first, and else whether the receipt is the first one.
+    /// Executes the publication of `release` for `price` cents in `scope` under the identity `identity`. It gives whether
+    /// the receipt is the first one.
     pub(super) fn publish(
         &self,
         scope: &mut Granted,
         identity: &str,
-        operation: &Operation,
-        instance: Option<&InstanceId>,
-    ) -> Result<Option<bool>, auth::Error<memory::Error>> {
-        let identity = OperationId::new(identity.as_bytes()).expect("an operation identity");
-        let receipt = ready(self.routes.auth().execute(scope, &identity, operation, instance))?;
-        Ok(receipt.map(|receipt| receipt.is_first()))
+        release: &str,
+        price: u64,
+    ) -> Result<bool, auth::Error<memory::Error>> {
+        let (id, typed) = (operation(identity), published(release, price));
+        Ok(ready(self.routes.auth().execute(scope, &id, &typed))?.is_first())
     }
 
-    /// The answer to the approval request `body` of the agent with `key` and `credential`, signed with the nonce `nonce`.
-    pub(super) fn ask(&self, key: &AgentKey, credential: &[u8], body: String, nonce: u8) -> (StatusCode, String) {
-        self.signed_post(key, credential, "/approvals", body, nonce)
+    /// The approval that the publication of `release` for `price` cents waits for, after the request of the agent with
+    /// `key` and `credential`, signed with the nonce `nonce`.
+    pub(super) fn ask(&self, key: &AgentKey, credential: &[u8], release: &str, price: u64, nonce: u8) -> Waiting {
+        let scope = &mut self.limited(key, credential, nonce);
+        waits(self.publish(scope, release, release, price)).expect("a request to the owner")
+    }
+
+    /// The review of the operation that waits as `waiting`, by its owner of `browser`.
+    pub(super) fn cards(&self, browser: &mut Browser, waiting: &Waiting) -> String {
+        let query = format!(r#"{{"query":"?instance={}"}}"#, waiting.instance.text());
+        self.post(browser, "/approvals/review", query.as_bytes())
+    }
+
+    /// The approval of the set of the review `reviewed` by its owner of `browser`, with the passkey and the user handle of
+    /// `account`.
+    pub(super) fn approve(&self, browser: &mut Browser, account: (&Passkey, [u8; 32]), reviewed: &str) {
+        let (path, challenge) = approval(reviewed);
+        let assertion = Get::new(account.0, RP_ID, ORIGIN, challenge, account.1).json();
+        self.post(browser, &path, &assertion);
     }
 }
 
@@ -107,14 +122,14 @@ pub(super) fn poll<F: Future>(future: &mut Pin<Box<F>>) -> Option<F::Output> {
     }
 }
 
-/// Contract: through the routes, an agent asks for the approval of two typed operations, its owner reviews their cards
-/// from one page link and approves the set with one passkey assertion, the agent reads the status `approved` of each,
-/// and each operation of the application consumes its own approval in its own commit. The same operation under the same
-/// identity gets the receipt of the first commit, so a lost answer needs no second approval, and only the first receipt
-/// says that it is the first. A value outside its kind, a number that is not a string of its digits, and a type that the
-/// site does not declare refuse before any commit. A page link of more than [`PENDING_MAX`] instances refuses. A session
-/// of another account cannot review or approve the set, a second approval refuses, a changed operation or another
-/// identity refuses, and the status of an unknown or consumed instance refuses with `restart`.
+/// Contract: an operation that needs an approval refuses with the approval page, for the agent to give to its owner, and a
+/// repeated request asks the owner once. The owner reviews the cards of two operations from one page link and approves
+/// the set with one passkey assertion, the agent reads the status `approved` of each, and each operation consumes its
+/// own approval in its own commit. The same operation under the same identity gets the receipt of the first commit, so a
+/// lost answer needs no second approval, and only the first receipt says that it is the first. A page link of more than
+/// [`PENDING_MAX`] instances refuses. A session of another account cannot review or approve the set, and a second approval
+/// refuses. A changed operation waits for its own approval, and so does a second operation with the same content. The
+/// status of an unknown or consumed instance refuses with `restart`.
 #[test]
 fn an_agent_asks_its_owner_who_approves_with_a_passkey_and_the_operation_consumes_the_approval() {
     let site = publishing("approvals");
@@ -125,25 +140,26 @@ fn an_agent_asks_its_owner_who_approves_with_a_passkey_and_the_operation_consume
     // The memory binding refuses each signature from before its start plus the skew of an agent and twice the bound.
     site.advance(60);
 
-    let ask = |body, nonce| site.ask(&key, &credential, body, nonce);
-    let unknown = publish("7", 0).replace(r#""version":1"#, r#""version":2"#);
-    // A JavaScript agent rounds a JSON number above 2^53 − 1, so a number travels only as its digits.
-    let rounded = publish("7", 0).replace(r#""price":"0""#, r#""price":0"#);
-    for (body, nonce) in [(publish("7\\u202Elave", 0), 1), (unknown, 2), (rounded, 4)] {
-        assert_eq!(
-            ask(body, nonce),
-            (StatusCode::FORBIDDEN, r#"{"recovery":"refuse"}"#.to_owned())
-        );
-    }
-    let (_, asked) = ask(publish("7", 0), 3);
-    let instance = member(&asked, "instance").to_owned();
-    assert_eq!(
-        member(&asked, "page"),
+    let ask = |release, nonce| site.ask(&key, &credential, release, 0, nonce);
+    let asked = ask("7", 1);
+    let instance = asked.instance.text();
+    let (page, expires) = (
         format!("https://app.example/approve?instance={instance}"),
-        "{asked}"
+        asked.expires.as_secs(),
     );
-    let (_, asked) = ask(publish("9", 0), 5);
-    let second = member(&asked, "instance").to_owned();
+    assert_eq!(asked.page, page);
+    let refused = auth::Error::<memory::Error>::Waiting(Box::new(asked.clone()));
+    let refused = Problem::from(refused).response(site.routes.site());
+    assert_eq!(refused.status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        String::from_utf8_lossy(refused.body()),
+        format!(
+            r#"{{"type":"{TYPES}approval-required","recovery":"refuse","instance":"{instance}","expires":{expires},"page":"{page}"}}"#
+        )
+    );
+    site.advance(1);
+    assert_eq!(ask("7", 2), asked, "a repeated request asks the owner once");
+    let second = ask("9", 3).instance.text();
     let status = |site: &Site, instance: &str| {
         let body = format!(r#"{{"instance":"{instance}"}}"#);
         site.machine("/approvals/status", "application/json", body.as_bytes())
@@ -164,18 +180,10 @@ fn an_agent_asks_its_owner_who_approves_with_a_passkey_and_the_operation_consume
     );
 
     let reviewed = site.post(&mut alice, "/approvals/review", review.as_bytes());
-    let shown = [
-        member(&reviewed, "agent"),
-        member(&reviewed, "action"),
-        member(&reviewed, "resource"),
-        member(&reviewed, "title"),
-        member(&reviewed, "userVerification"),
-    ];
-    assert_eq!(
-        shown,
-        [agent.as_str(), "test:doc.read", "test:doc-1", "Publish", "required"]
-    );
+    let shown = ["agent", "title", "userVerification"].map(|name| member(&reviewed, name));
+    assert_eq!(shown, [agent.as_str(), "Publish", "required"]);
     for field in [
+        r#""permissions":[{"resource":"test:doc-1","action":"test:doc.read"}]"#,
         r#"{"name":"doc","label":"Document","kind":"resource","value":"test:doc-1"}"#,
         r#"{"name":"release","label":"Release","max":32,"kind":"text","value":"7"}"#,
         r#"{"name":"release","label":"Release","max":32,"kind":"text","value":"9"}"#,
@@ -203,43 +211,25 @@ fn an_agent_asks_its_owner_who_approves_with_a_passkey_and_the_operation_consume
     }
 
     // The route of the application: the check of the request of the agent, and the publication in one commit.
-    let execute = |nonce, identity, release, instance| {
+    let execute = |nonce, identity, release| {
         let scope = &mut site.limited(&key, &credential, nonce);
-        site.publish(scope, identity, &published(site.routes.auth(), release, 0), instance)
+        site.publish(scope, identity, release, 0)
     };
-    let first = InstanceId::parse(&instance).expect("an identity");
-    let refused = |error| Err(auth::Error::Approval(error));
+    assert!(waits(execute(4, "publish-1", "8")).is_some(), "a changed operation");
+    assert_eq!(execute(5, "publish-1", "7"), Ok(true));
+    assert_eq!(execute(6, "publish-1", "7"), Ok(false), "a repeat");
     assert_eq!(
-        execute(6, "publish-1", "7", None),
-        Ok(None),
-        "no instance: ask the owner"
-    );
-    assert_eq!(
-        execute(7, "publish-1", "8", Some(&first)),
-        refused(approval::Error::Operation)
-    );
-    assert_eq!(execute(8, "publish-1", "7", Some(&first)), Ok(Some(true)));
-    assert_eq!(execute(9, "publish-1", "7", Some(&first)), Ok(Some(false)), "a repeat");
-    assert_eq!(
-        execute(10, "publish-1", "7", None),
-        Ok(Some(false)),
-        "a repeat with no instance"
-    );
-    assert_eq!(
-        execute(11, "publish-2", "7", Some(&first)),
-        refused(approval::Error::Approval)
-    );
-    assert_eq!(
-        execute(12, "publish-1", "9", Some(&first)),
+        execute(7, "publish-1", "9"),
         Err(auth::Error::Transition(transition::Error::Reuse))
     );
-
     let (ended, answer) = status(&site, &instance);
     assert_eq!(
         (ended, answer.as_str()),
         (StatusCode::CONFLICT, r#"{"recovery":"restart"}"#),
         "the operation consumed the approval"
     );
+    assert!(waits(execute(8, "publish-2", "7")).is_some(), "an approval serves once");
+    assert_eq!(execute(9, "publish-3", "9"), Ok(true));
     let unknown = site.machine(
         "/approvals/status",
         "application/json",
@@ -266,9 +256,8 @@ fn an_owner_finds_each_decision_that_waits_and_only_those() {
 
     let mut operations = Vec::new();
     for release in 1..=3 {
-        let (_, asked) = site.ask(&key, &credential, publish(&release.to_string(), 0), release);
-        let review = format!(r#"{{"query":"?instance={}"}}"#, member(&asked, "instance"));
-        let reviewed = site.post(&mut alice, "/approvals/review", review.as_bytes());
+        let asked = site.ask(&key, &credential, &release.to_string(), 0, release);
+        let reviewed = site.cards(&mut alice, &asked);
         let (_, operation) = reviewed.split_once(r#""operations":["#).expect("the operations");
         let (operation, _) = operation.split_once(r#"],"options""#).expect("the options");
         operations.push((operation.to_owned(), reviewed));
@@ -288,9 +277,7 @@ fn an_owner_finds_each_decision_that_waits_and_only_those() {
     );
     assert_eq!(list(&mut bob), nothing);
 
-    let (approve, challenge) = approval(reviewed);
-    let assertion = Get::new(&passkey, RP_ID, ORIGIN, challenge, handle).json();
-    site.post(&mut alice, &approve, &assertion);
+    site.approve(&mut alice, (&passkey, handle), reviewed);
     let decided = site.now().estimate().as_secs();
     site.advance(1);
     site.post(&mut alice, "/grant-requests/deny", request.as_bytes());
@@ -316,9 +303,11 @@ fn an_owner_finds_each_decision_that_waits_and_only_those() {
 fn the_end_of_an_agent_or_a_change_of_its_grant_frees_the_places_of_its_requests() {
     const JSON: &str = "application/json";
     // The requests that the agent with `key` and `credential` places until one refuses.
-    let ask = |site: &Site, key: &AgentKey, credential: &[u8]| -> Vec<String> {
-        let asked = (1..).map(|nonce| site.ask(key, credential, publish("1", 0), nonce));
-        let placed = asked.map_while(|(status, asked)| (status == StatusCode::ACCEPTED).then_some(asked));
+    let ask = |site: &Site, key: &AgentKey, credential: &[u8]| -> Vec<Waiting> {
+        let placed = (1..).map_while(|nonce: u8| {
+            let scope = &mut site.limited(key, credential, nonce);
+            waits(site.publish(scope, "publish-1", &nonce.to_string(), 0))
+        });
         placed.collect()
     };
     let others = |site: &Site, owner: &mut Browser, seeds: [u8; 2]| {
@@ -358,10 +347,8 @@ fn the_end_of_an_agent_or_a_change_of_its_grant_frees_the_places_of_its_requests
         let asked = ask(&site, &key, &parent);
         assert_eq!((asked.len(), ask(&site, &worker, &worked).len()), (7, 8));
         assert_eq!(others(&site, &mut alice, [20, 21]), 0, "each place has a request");
-        let review = format!(r#"{{"query":"?instance={}"}}"#, member(&asked[0], "instance"));
-        let (approve, challenge) = approval(&site.post(&mut alice, "/approvals/review", review.as_bytes()));
-        let assertion = Get::new(&passkey, RP_ID, ORIGIN, challenge, handle).json();
-        site.post(&mut alice, &approve, &assertion);
+        let reviewed = site.cards(&mut alice, &asked[0]);
+        site.approve(&mut alice, (&passkey, handle), &reviewed);
 
         if path == "/agents/child/end" {
             let (status, _) = site.machine(path, JSON, site.end_body(&key, &agent, child, 9).as_bytes());
@@ -412,9 +399,8 @@ fn the_approval_after_the_share_of_a_passkey_gets_503_and_another_passkey_waits(
     site.advance(60);
     // The browser, the path, and the body of the approval of the instance of the agent of each owner.
     let [alice, bob] = owners.map(|(passkey, mut browser, handle, key, credential)| {
-        let (_, asked) = site.ask(&key, &credential, publish("7", 0), 1);
-        let review = format!(r#"{{"query":"?instance={}"}}"#, member(&asked, "instance"));
-        let (path, challenge) = approval(&site.post(&mut browser, "/approvals/review", review.as_bytes()));
+        let asked = site.ask(&key, &credential, "7", 0, 1);
+        let (path, challenge) = approval(&site.cards(&mut browser, &asked));
         let body = Get::new(&passkey, RP_ID, ORIGIN, challenge, handle).json();
         (browser, path, body)
     });
@@ -444,12 +430,12 @@ fn the_approval_after_the_share_of_a_passkey_gets_503_and_another_passkey_waits(
 }
 
 /// Contract: through the routes, the owner grants a budget with a threshold, and the route charges the cost of each
-/// operation. An operation at the threshold commits with no approval. An operation over it asks with a typed operation
-/// whose cost field holds its cost, the review shows that field, and the approval serves the operation whose charge is
-/// that cost. The hold of that operation consumes the approval, a repeated call gives the first hold with no second
-/// approval, and another operation gets nothing under the same identity. The agents page gives the spent sum.
+/// operation. An operation at the threshold commits with no approval. An operation over it waits for the approval of a
+/// typed operation whose cost field holds its cost, the review shows that field, and the approval serves the operation
+/// whose charge is that cost. The hold of that operation consumes the approval, a repeated call gives the first hold with
+/// no second approval, and another operation gets nothing under the same identity. The agents page gives the spent sum.
 #[test]
-fn a_budget_charges_each_operation_and_an_operation_over_its_threshold_asks_with_its_cost() {
+fn a_budget_charges_each_operation_and_an_operation_over_its_threshold_waits_with_its_cost() {
     let site = publishing("budget");
     let passkey = Passkey::new(Algorithm::Ed25519, -8, 1);
     let (mut alice, handle) = site.signed_in("alice", &passkey);
@@ -459,43 +445,26 @@ fn a_budget_charges_each_operation_and_an_operation_over_its_threshold_asks_with
     site.advance(60);
     let auth = site.routes.auth();
     let scope = |nonce| site.limited(&key, &credential, nonce);
-    assert_eq!(
-        site.publish(&mut scope(1), "publish-1", &published(auth, "6", 50), None),
-        Ok(Some(true))
-    );
+    assert_eq!(site.publish(&mut scope(1), "publish-1", "6", 50), Ok(true));
 
-    let hold = |scope: &mut Granted, approval| {
-        let publication = OperationId::new(b"publish-2").expect("an operation identity");
-        let eur = id::<Unit>("iso4217:EUR");
-        ready(auth.hold(scope, publication, Value::Null, &eur, 60, DEADLINE_DEFAULT, approval))
+    let hold = |nonce, release| {
+        let (id, typed) = (operation("publish-2"), published(release, 60));
+        ready(auth.hold(&mut scope(nonce), &id, &typed, DEADLINE_DEFAULT))
     };
-    let mut large = scope(2);
-    let refused = grant::Error::Transition(transition::Error::Approval);
-    assert_eq!(hold(&mut large, None), Err(auth::Error::Grant(refused)));
-    assert!(large.needs_approval());
-    let (_, asked) = site.ask(&key, &credential, publish("7", 60), 3);
-    let instance = member(&asked, "instance");
-    let review = format!(r#"{{"query":"?instance={instance}"}}"#);
-    let reviewed = site.post(&mut alice, "/approvals/review", review.as_bytes());
+    let asked = waits(hold(2, "7")).expect("a request to the owner");
+    let reviewed = site.cards(&mut alice, &asked);
     assert!(
         reviewed.contains(
             r#""name":"price","label":"Price","unit":"iso4217:EUR","decimals":2,"kind":"amount","value":"60""#
         ),
         "{reviewed}"
     );
-    let (approve, challenge) = approval(&reviewed);
-    let by_alice = Get::new(&passkey, RP_ID, ORIGIN, challenge, handle).json();
-    assert_eq!(
-        site.post(&mut alice, &approve, &by_alice),
-        format!(r#"{{"instances":["{instance}"]}}"#)
-    );
-    let id = InstanceId::parse(instance).expect("an identity");
-    let [approved, other] = ["7", "8"].map(|release| published(auth, release, 60));
-    let held = hold(&mut large, Some((&id, &approved))).expect("a hold");
+    site.approve(&mut alice, (&passkey, handle), &reviewed);
+    let held = hold(3, "7").expect("a hold");
     assert!(held.approver.is_some());
-    assert_eq!(hold(&mut scope(4), Some((&id, &approved))), Ok(held));
+    assert_eq!(hold(4, "7"), Ok(held));
     let reused = Err(auth::Error::Transition(transition::Error::Reuse));
-    assert_eq!(hold(&mut scope(5), Some((&id, &other))), reused);
+    assert_eq!(hold(5, "8"), reused);
 
     let (status, list) = site.send(&mut alice, "GET", "/agents", b"");
     assert_eq!(status, StatusCode::OK);

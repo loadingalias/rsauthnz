@@ -240,7 +240,8 @@ fn an_owner_approves_a_workload_once_and_each_run_gets_a_credential_for_its_own_
         runs.each_ref().map(|(key, credential)| {
             let request = Request::get("https://app.example/docs/doc-1").body(Vec::new());
             let request = site.signed(key, credential, request.expect("a request"), nonce);
-            ready(site.routes.agent(&request, &id(action), &id("test:doc-1"))).is_ok()
+            let (action, resource) = (id(action), id("test:doc-1"));
+            ready(site.routes.agent(&request, &[(&action, &resource)])).is_ok()
         })
     };
     assert_eq!(serves("test:doc.read", 1), [true; 2]);

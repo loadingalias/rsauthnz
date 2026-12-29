@@ -57,7 +57,7 @@ Run each command from the root of the repository.
 
 8. Open the address. The [approval component](browser-adapter.md#show-an-approval-with-the-component) shows the amount
    and the payee. Select **Approve with a passkey** in the 5 minutes after the request.
-9. The agent sends the payment again with the approval, and prints `The bank paid:`. The page of the bank shows
+9. The agent sends the payment again, and prints `The bank paid:`. The page of the bank shows
    `160.00 EUR of 500.00 EUR spent this week`.
 
 To deny the payment, select **Deny** in step 8. The bank charges nothing. For 5 minutes, the agent cannot ask you again.
@@ -74,8 +74,7 @@ seconds after its start.
 | Payment | Answer |
 | --- | --- |
 | Over the rest of the current week | `403`, before any approval |
-| With another amount or payee than the approved one | `403`. The approval stays for the approved payment |
-| With an approval that ended, or that paid another payment | `409`. Send the payment with no approval |
+| Over the threshold, with no approval for this amount and payee | `403` with the approval page. An approval of another payment stays |
 | At the same time as another payment of the agent | `409` for one of the two, which charged nothing. Send it again |
 
 The bank pays each payment identity at most one time. After a lost answer, the same payment with the same identity gets the

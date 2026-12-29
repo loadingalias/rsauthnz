@@ -349,13 +349,12 @@ impl Mcp {
             .profile(self.grantor.issuer.key(), configured)
             .expect("a profile");
         let evidence = bridge::bearer(token, &profile, at(seconds), &mut budget()).map_err(Refused::Token)?;
-        let (read, repository) = (action("repo.read"), resource("repo-x"));
+        let named = [(&action("repo.read"), &resource("repo-x"))];
         let check = authz::check_agent(
             &self.grantor.grants,
             &mut self.grantor.world.site.node.memory,
             &evidence,
-            &read,
-            &repository,
+            &named,
             &self.grantor.policy,
             at(seconds),
         );
@@ -1096,13 +1095,12 @@ impl Mcp {
             rsauthnz::store::Failure::Refused(error) => Refused::Token(error),
             rsauthnz::store::Failure::Store(error) => panic!("the insert failed: {error:?}"),
         })?;
-        let (read, repository) = (action("repo.read"), resource("repo-x"));
+        let named = [(&action("repo.read"), &resource("repo-x"))];
         let check = authz::check_agent(
             &self.grantor.grants,
             &mut self.grantor.world.site.node.memory,
             &evidence,
-            &read,
-            &repository,
+            &named,
             &self.grantor.policy,
             at(seconds),
         );

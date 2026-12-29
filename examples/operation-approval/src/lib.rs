@@ -5,8 +5,8 @@
 //! the IBAN of the payee. The payment route builds the typed operation from its own inputs and charges its amount to the
 //! budget of the grant. A payment at or under the threshold commits with no approval. For a payment over it, the bank
 //! asks the owner, who reads the card of the payment on the approval page and approves it with a passkey. The payment
-//! then consumes the approval in its own commit. A changed amount or payee refuses, as the dynamic linking of PSD2
-//! strong customer authentication requires. The [`notifier`] tells the owner of each payment that waits. The bank keeps
+//! then consumes the approval in its own commit. A changed amount or payee has no approval, as the dynamic linking of
+//! PSD2 strong customer authentication requires. The [`notifier`] tells the owner of each payment that waits. The bank keeps
 //! each account, grant, approval, and payment in the memory binding, so a restart loses them.
 
 pub mod agent;
@@ -20,7 +20,7 @@ use axum::body::{Body, Bytes};
 use axum::extract::Request as AxumRequest;
 use axum::http::{Request, Response, header};
 use axum::routing::{get, post};
-use rsauthnz::approval::{self, Field, FieldKind, FieldValue, InstanceId, Operation, Type};
+use rsauthnz::approval::{self, Field, FieldKind, FieldValue, Operation, Type};
 use rsauthnz::auth::{self, Auth};
 use rsauthnz::authz::{Permit, Policy};
 use rsauthnz::bridge::introspection_secret;
@@ -292,33 +292,25 @@ impl Bank {
         response.map(Body::from)
     }
 
-    /// The payment of a signed request of an agent: `{"payment","amount","payee"}`, with `"instance"` for a payment that
-    /// the owner approved. The route builds the typed operation of the payment from these inputs, checks the request for
-    /// the action on the account, and executes the payment ([`Auth::execute`]): one commit charges its amount to the
-    /// budget of the grant and consumes the approval. For a payment over the threshold with no instance, it asks the
-    /// owner ([`Routes::ask_owner`]). A payment over the rest of the budget, or that is not the approved one, refuses. A
-    /// repeated payment gets the answer of the first one.
+    /// The payment of a signed request of an agent: `{"payment","amount","payee"}`. The route builds the typed operation
+    /// of the payment from these inputs, checks the request for the action on the account, and executes the payment
+    /// ([`Auth::execute`]): one commit charges its amount to the budget of the grant and consumes the approval. For a
+    /// payment over the threshold with no approval, that call asks the owner, and its problem gives the agent the approval
+    /// page. A payment over the rest of the budget refuses. A repeated payment gets the answer of the first one.
     async fn pay(self, request: Request<Bytes>) -> Result<Response<Vec<u8>>, Problem> {
         let refuse = || Problem::from(ProblemKind::Recovery(Recovery::Refuse));
         let body = machine_json(&request, BODY_BYTES_MAX)?;
-        let found = members(body, ["payment", "amount", "payee", "instance"]).ok_or_else(refuse)?;
-        let [Some(id), Some(amount), Some(payee), instance] = found else {
-            return Err(refuse());
-        };
+        let [id, amount, payee] = strings(body, ["payment", "amount", "payee"]).ok_or_else(refuse)?;
         let id = PaymentId::parse(&id).ok_or_else(refuse)?;
         let payment = Payment::new(id, &amount, &payee).ok_or_else(refuse)?;
-        let instance = instance.as_deref().map(InstanceId::parse).transpose()?;
         let auth = self.routes.auth();
         let (namespace, value, version) = PAYMENT;
         let declared = auth.operation_type(&Id::new(namespace, value)?, version)?;
         let operation = payment.operation(declared)?;
         let (action, resource) = (Id::new(SEND.0, SEND.1)?, Id::new(ACCOUNT.0, ACCOUNT.1)?);
-        let mut scope = self.routes.agent_limited(&request, &action, &resource).await?;
+        let mut scope = self.routes.agent_limited(&request, &[(&action, &resource)]).await?;
         let id = OperationId::new(&[b"payment:".as_slice(), &payment.id.0].concat())?;
-        let paid = auth.execute(&mut scope, &id, &operation, instance.as_ref()).await?;
-        if paid.is_none() {
-            return self.routes.ask_owner(&scope, &operation).await;
-        }
+        auth.execute(&mut scope, &id, &operation).await?;
         // A bank with real money calls its payment service here, with `id` as the idempotency key.
         let paid = format!(
             r#"{{"paid":{{"amount":"{}","payee":"{}"}}}}"#,
@@ -358,17 +350,6 @@ fn private_directory(directory: &Path) -> std::io::Result<()> {
 /// form.
 #[must_use]
 pub fn strings<const N: usize>(json: &[u8], names: [&str; N]) -> Option<[String; N]> {
-    let found = members(json, names)?;
-    found
-        .iter()
-        .all(Option::is_some)
-        .then(|| found.map(Option::unwrap_or_default))
-}
-
-/// The string members `names` of the JSON object `json`, in their order, each `None` when it is missing, or `None`
-/// for another form.
-#[must_use]
-pub fn members<const N: usize>(json: &[u8], names: [&str; N]) -> Option<[Option<String>; N]> {
     let mut scratch = [Slot::EMPTY; 64];
     let found = json::read(json, &JSON, Rfc8259, &mut scratch, |reader| {
         let mut found: [Option<String>; N] = [const { None }; N];
@@ -381,5 +362,6 @@ pub fn members<const N: usize>(json: &[u8], names: [&str; N]) -> Option<[Option<
         }
         Ok(found)
     });
-    found.ok()
+    let found = found.ok().filter(|found| found.iter().all(Option::is_some))?;
+    Some(found.map(Option::unwrap_or_default))
 }

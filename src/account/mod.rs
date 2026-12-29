@@ -491,11 +491,11 @@ impl RelyingParty {
                 resource: &invitation.resource,
             };
             let policy = policy.ok_or(passkey::Error::Issuer)?;
-            let ([], decision) = authz::decide(store, policy, &request, []).await?;
+            let (decision, read) = authz::decide(store, policy, &request).await?;
             let latest = now.latest()?;
             permitted = decision.valid(&request, latest).ok_or(passkey::Error::Issuer)?.expires;
             reads.push(Dependency::Policy(decision.version.clone()));
-            reads.extend(authz::dependencies(&decision.reads));
+            reads.extend(authz::dependencies(&read));
         }
 
         let credential_key = epoch.credential(credential.id());

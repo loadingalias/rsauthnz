@@ -21,7 +21,7 @@ use rsauthnz_http::bridge::KEY_SET;
 use rsauthnz_http::routes::TRANSMITTER_METADATA;
 use rsauthnz_policy::{Change, Rules, Tuple};
 
-use super::approvals::{PERMISSIONS, approval, publish, publish_type};
+use super::approvals::{PERMISSIONS, approval, publish_type};
 use super::policy::{relation, rules, stored};
 use super::*;
 
@@ -572,7 +572,8 @@ fn a_request_that_waits_gives_one_event_whose_page_needs_the_passkey_of_the_owne
     let push = format!(r#"{{"delivery":{{"method":"urn:ietf:rfc:8935","endpoint_url":"{PUSH}"}}}}"#);
     let pushed = Feed::new(&site, "es256", &push);
 
-    let (_, asked) = site.ask(&key, &credential, publish("7", 0), 1);
+    let asked = site.ask(&key, &credential, "7", 0, 1);
+    let instance = asked.instance.text();
     let body = site.ask_body(&key, &agent, 2);
     let send = || site.machine("/grant-requests", "application/json", body.as_bytes()).1;
     let requested = send();
@@ -586,22 +587,22 @@ fn a_request_that_waits_gives_one_event_whose_page_needs_the_passkey_of_the_owne
     // An operation waits for 5 minutes, and a grant request until the end of its grant, at most 24 hours.
     let expected = [
         (
-            &asked,
+            [&*instance, &*asked.page],
             "instance",
             time + 300,
             "approval-requested-1",
             "approval.request",
         ),
         (
-            &requested,
+            ["request", "page"].map(|name| member(&requested, name)),
             "request",
             START + 3_600,
             "grant-requested-1",
             "approval.ask",
         ),
     ]
-    .map(|(answer, name, end, kind, action)| {
-        let (id, page, end) = (member(answer, name), member(answer, "page"), end.to_string());
+    .map(|([id, page], name, end, kind, action)| {
+        let end = end.to_string();
         assert_eq!(page, format!("{ORIGIN}/agents/decide?{name}={id}"));
         let members = [(name, id), ("page", page), ("expires", &end)];
         claims(&(&subject, kind, &members, &format!("rsauthnz:{action}")), time)
@@ -622,7 +623,7 @@ fn a_request_that_waits_gives_one_event_whose_page_needs_the_passkey_of_the_owne
     let other = Passkey::new(Algorithm::Ed25519, -8, 2);
     let (refused, _) = site.send(&mut alice, "POST", &approve, &by(&other));
     assert_ne!(refused, StatusCode::OK, "another passkey approves nothing");
-    let approved = format!(r#"{{"instances":["{}"]}}"#, member(&asked, "instance"));
+    let approved = format!(r#"{{"instances":["{instance}"]}}"#);
     assert_eq!(site.post(&mut alice, &approve, &by(&passkey)), approved);
 }
 

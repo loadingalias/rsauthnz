@@ -78,8 +78,12 @@ fn an_open_hold_counts_and_of_two_holds_of_the_last_units_one_commits() {
     let (outcome, hold) = grantor.held(&scope, "release-1", DEADLINE_DEFAULT, 40);
     assert!(matches!(outcome, Outcome::Accepted(_)), "{outcome:?}");
     assert_eq!(
-        (hold.amount, hold.settlement, hold.revision),
-        (60, Settlement::Open, scope.revision())
+        (&hold.cost, hold.settlement, hold.revision),
+        (
+            &Some((Id::new("iso4217", "EUR").expect("a unit"), 60)),
+            Settlement::Open,
+            scope.revision()
+        )
     );
     assert_eq!(grantor.spent(&access, 41).0.sum, 60);
 

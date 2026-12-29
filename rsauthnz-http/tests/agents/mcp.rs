@@ -155,7 +155,7 @@ fn serve(site: &Site, mut stream: TcpStream) -> bool {
 fn resource(site: &Site, request: &Request<Vec<u8>>) -> http::Response<Vec<u8>> {
     let token = request.headers().contains_key("authorization");
     let (action, doc) = (id::<Action>("test:doc.read"), id::<Resource>("test:doc-1"));
-    let Ok(_) = ready(site.routes.agent(request, &action, &doc)) else {
+    let Ok(_) = ready(site.routes.agent(request, &[(&action, &doc)])) else {
         let metadata = "https://app.example/.well-known/oauth-protected-resource/mcp";
         return rsauthnz_http::bridge::unauthorized(Some(metadata), token);
     };

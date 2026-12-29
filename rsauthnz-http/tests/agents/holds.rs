@@ -8,6 +8,7 @@ use rsauthnz::store;
 use rsauthnz::store::driver::Plan;
 use rsauthnz::transition::{self, Audit, Proposal};
 
+use super::approvals::{published, publishing};
 use super::*;
 
 /// The permission of the agent: a budget of 100 EUR for the read of `test:doc-1`.
@@ -55,26 +56,18 @@ impl Shop {
     /// The scope of the request [`Self::request`].
     fn scope(&self, nonce: u8) -> Granted {
         let (action, resource) = (id("test:doc.read"), id("test:doc-1"));
-        ready(self.site.routes.agent_limited(&self.request(nonce), &action, &resource)).expect("a scope")
+        let request = self.request(nonce);
+        ready(self.site.routes.agent_limited(&request, &[(&action, &resource)])).expect("a scope")
     }
 
-    /// The hold of `cost` for the operation `name` of a new signed request, with the request `request`.
-    fn hold_for(
-        &self,
-        nonce: u8,
-        name: &str,
-        request: Value<'_>,
-        cost: u64,
-    ) -> Result<Hold, auth::Error<memory::Error>> {
-        let (mut scope, operation, unit) = (self.scope(nonce), operation(name), id::<Unit>("iso4217:EUR"));
-        ready(
-            self.auth()
-                .hold(&mut scope, operation, request, &unit, cost, DEADLINE_DEFAULT, None),
-        )
+    /// The hold of the publication of `release` for `cost` cents, under the identity `name`, for a new signed request.
+    fn hold_for(&self, nonce: u8, name: &str, release: &str, cost: u64) -> Result<Hold, auth::Error<memory::Error>> {
+        let (id, typed) = (operation(name), published(release, cost));
+        ready(self.auth().hold(&mut self.scope(nonce), &id, &typed, DEADLINE_DEFAULT))
     }
 
     fn hold(&self, nonce: u8, name: &str, cost: u64) -> Result<Hold, auth::Error<memory::Error>> {
-        self.hold_for(nonce, name, Value::Null, cost)
+        self.hold_for(nonce, name, "1", cost)
     }
 }
 
@@ -92,22 +85,23 @@ pub(super) fn refusal(reference: &str) -> Refusal {
 /// void after a capture refuses, and the capture keeps the charge.
 #[test]
 fn a_repeated_hold_capture_or_void_through_auth_gives_the_first_outcome() {
-    let shop = Shop::new(Site::new("holds"));
+    let shop = Shop::new(publishing("holds"));
     let (auth, release) = (shop.auth(), operation("release-1"));
-    let held = shop.hold(1, "release-1", 60).expect("a hold");
+    let held = shop.hold(1, "release-1", 40).expect("a hold");
+    let cost = Some((id::<Unit>("iso4217:EUR"), 40));
     assert_eq!(
-        (held.amount, held.settlement, held.approver.is_none()),
-        (60, Settlement::Open, true)
+        (&held.cost, held.settlement, held.approver.is_none()),
+        (&cost, Settlement::Open, true)
     );
     for nonce in [2, 5] {
         // A second hold of the identity, from a new request, gives the first hold, and counts nothing more.
         assert_eq!(shop.hold(nonce, "release-1", 40), Ok(held.clone()));
         assert_eq!(
-            shop.hold_for(nonce + 1, "release-1", Value::Text("release 2"), 40),
+            shop.hold_for(nonce + 1, "release-1", "2", 40),
             Err(auth::Error::Transition(transition::Error::Reuse))
         );
-        // This hold takes the last 40 units, so each charge of the second pass refuses.
-        shop.hold(nonce + 2, "release-2", 40)
+        // This hold takes the last 60 units, so each charge of the second pass refuses.
+        shop.hold(nonce + 2, "release-2", 60)
             .expect("the hold of the last units");
     }
 
@@ -130,20 +124,17 @@ fn a_repeated_hold_capture_or_void_through_auth_gives_the_first_outcome() {
 /// application settled the operation as late.
 #[test]
 fn two_holds_of_one_operation_at_the_same_time_give_the_hold_of_the_store() {
-    let shop = Shop::new(Site::new("hold-race"));
+    let shop = Shop::new(publishing("hold-race"));
     let (auth, peer) = (shop.auth(), shop.site.peer(2, |build| build));
-    let (mut scopes, unit) = ([1, 2].map(|nonce| shop.scope(nonce)), id::<Unit>("iso4217:EUR"));
+    let (mut scopes, typed) = ([1, 2].map(|nonce| shop.scope(nonce)), published("1", 10));
     let [first, second] = &mut scopes;
     // The first call waits for the driver of its server, and the call on the other server commits.
     let slot = ready(auth.slot()).expect("the driver");
     let release = operation("release-1");
-    let mut waiting = pin!(auth.hold(first, release.clone(), Value::Null, &unit, 10, DEADLINE_MAX, None));
+    let mut waiting = pin!(auth.hold(first, &release, &typed, DEADLINE_MAX));
     let polled = waiting.as_mut().poll(&mut Context::from_waker(Waker::noop()));
     assert!(polled.is_pending());
-    let held = peer
-        .routes
-        .auth()
-        .hold(second, release, Value::Null, &unit, 10, DEADLINE_DEFAULT, None);
+    let held = peer.routes.auth().hold(second, &release, &typed, DEADLINE_DEFAULT);
     let held = ready(held).expect("a hold");
     drop(slot);
     assert_eq!(ready(waiting), Ok(held));
@@ -154,7 +145,7 @@ fn two_holds_of_one_operation_at_the_same_time_give_the_hold_of_the_store() {
 /// budget counts nothing.
 #[test]
 fn a_hold_after_the_void_of_its_operation_is_voided_and_counts_nothing() {
-    let shop = Shop::new(Site::new("hold-voided"));
+    let shop = Shop::new(publishing("hold-voided"));
     let auth = shop.auth();
     for _ in 0..2 {
         assert_eq!(
@@ -163,7 +154,7 @@ fn a_hold_after_the_void_of_its_operation_is_voided_and_counts_nothing() {
         );
     }
     let late = shop.hold(1, "release-1", 100).expect("the outcome of the operation");
-    assert_eq!((late.amount, late.settlement), (100, Settlement::Voided));
+    assert_eq!(late.settlement, Settlement::Voided);
     assert_eq!(ready(auth.hold_outcome(&operation("release-1"))), Ok(None));
     assert_eq!(
         shop.hold(2, "release-2", 100).map(|hold| hold.settlement),
@@ -178,7 +169,7 @@ fn a_hold_after_the_void_of_its_operation_is_voided_and_counts_nothing() {
 /// store loses its records at each start, so its acknowledgements wait 300 s after the replay floor of the start.
 #[test]
 fn a_revocation_waits_for_each_open_hold_of_the_grant() {
-    let shop = Shop::new(Site::new("hold-acks"));
+    let shop = Shop::new(publishing("hold-acks"));
     let (auth, agent) = (shop.auth(), &shop.agent);
     let access = access(&shop.site, &shop.alice);
     // The floor of the start: no hold, and a covered effect can still commit for 300 s.
@@ -209,12 +200,12 @@ fn a_revocation_waits_for_each_open_hold_of_the_grant() {
 /// the next version and a server that has it, where the owner grants the agent again.
 #[test]
 fn a_policy_change_waits_for_each_open_hold_of_the_earlier_version() {
-    let site = Site::new("policy-acks");
+    let site = publishing("policy-acks");
     // The floor of the start: past it, only open holds keep an acknowledgement pending.
     site.advance(DEADLINE_MAX.as_secs());
     let shop = Shop::new(site);
     // The digest of this operation sorts its entry after the entries of the later holds.
-    let open = shop.hold(90, "release-90", 10).expect("a hold");
+    let open = shop.hold(90, "release-78", 10).expect("a hold");
 
     let [earlier, version] = [1, 2].map(|n| AuthorityVersion::new(auth::authority(), &[n]).expect("a version"));
     let now = shop.site.now();

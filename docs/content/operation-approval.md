@@ -1,8 +1,8 @@
 # Approve the operations of an agent
 
-Some operations of an agent need the decision of a person each time, such as a large payment or a release. The agent asks.
-Its owner reads the exact operation, and approves it with a passkey. The agent then runs it one time. A changed amount or
-payee refuses.
+Some operations of an agent need the decision of a person each time, such as a large payment or a release. The agent sends the
+operation, and your site asks its owner. The owner reads the exact operation, and approves it with a passkey. The agent then
+sends the operation again, and it runs one time. A changed amount or payee needs its own approval.
 
 The owner asks for this in the [grant](grants.md#give-a-grant): `approval: true` on a permission, or a `threshold` in a
 [budget](budgets.md#set-a-budget). Your [policy](authorization.md#check-an-agent) can also demand it for an action, and then no
@@ -10,7 +10,8 @@ grant can leave it out. [Run the operation approval example](operation-approval-
 
 ## Declare a type of operation
 
-Declare each type of operation that a person can approve. The owner sees its title, its labels, and the value of each field:
+Declare each type of operation that has a cost or that a person can approve. The owner sees its title, its labels, and the
+value of each field:
 
 ```rust
 use rsauthnz::approval::{Field, FieldKind, FieldValue, Operation, Type};
@@ -30,24 +31,25 @@ resource, a time, and a text. The approval page shows a text as a quote of the a
 
 A new label or field needs a new version. Declare each version that a route still runs.
 
-## Ask the owner in your route
+## Execute the operation in your route
 
-One route serves both requests of the agent: the first one with no approval, and the second one with it.
+One call charges the budget, consumes the approval, and keeps the audit record:
 
 ```rust
 let declared = auth.operation_type(&Id::new("bank", "payment")?, 1)?;
 let operation = Operation::new(declared, vec![FieldValue::Number(cents), FieldValue::Text(payee.into())])?;
-let mut scope = routes.agent_limited(&request, &action, &resource).await?;
-let Some(receipt) = auth.execute(&mut scope, &id, &operation, instance.as_ref()).await? else {
-    return routes.ask_owner(&scope, &operation).await;
-};
+let mut scope = routes.agent_limited(&request, &[(&action, &resource)]).await?;
+let receipt = auth.execute(&mut scope, &id, &operation).await?;
 ```
 
 - Build the operation from the values that the route executes, never from a text of the agent.
 - `id` is an [`OperationId`](../../src/transition/mod.rs) that names this one operation, such as a payment ID of the agent.
-  `instance` is `InstanceId::parse(text)?` from the second request.
-- `execute` charges the budget, consumes the approval, and keeps the audit record in one commit.
-- The same operation with the same `id` gets the receipt of that commit again. Nothing is charged or approved a second time.
+  The same operation with the same `id` gets the receipt of the first commit again. Nothing is charged or approved a second
+  time.
+- An operation can need several actions, such as the push of a release and the move of a tag. Name each one:
+  `&[(&push, &image), (&tag, &latest)]`. The call refuses when one of them refuses.
+- An agent has one open request for the same values, and one approval serves one operation. So give the type a field that
+  tells two equal operations apart, such as the number of the invoice.
 
 Run the effect after `execute`:
 
@@ -57,10 +59,13 @@ Run the effect after `execute`:
 | A call of another service | Makes the call only if `receipt.is_first()`. It never runs twice, but a crash can lose it |
 | A write in your own database | Takes a [hold](budgets.md#hold-the-amount-for-an-effect-in-your-database) in place of `execute` |
 
-`routes.ask_owner` answers `202`:
+### When the operation needs an approval
+
+With no approval, `execute` asks the owner and refuses. `?` then answers the agent `403` with the approval page:
 
 ```json
-{"instance":"…","expires":1800000300,"page":"https://bank.example/approve?instance=…"}
+{"type":"…problems.md#approval-required","recovery":"refuse",
+ "instance":"…","expires":1800000300,"page":"https://bank.example/approve?instance=…"}
 ```
 
 The agent then does this:
@@ -69,8 +74,10 @@ The agent then does this:
    [`approval-requested-1`](events.md#approval-requested-1).
 2. It sends `{"instance":"…"}` to `POST /approvals/status` until the answer is `{"status":"approved"}`. After
    `{"status":"denied"}`, it stops the operation.
-3. It signs the operation again with the instance, in the 5 minutes after the first request. After a lost answer, it does
-   this again with the same `id`.
+3. It sends the same operation again before `expires`, which is 5 minutes after the first request. After a lost answer, it
+   does this again with the same `id`.
+
+In Rust, `Problem::of(&response)` reads this answer, and `problem.waiting()` gives its three members.
 
 ## Show the approval page
 
@@ -104,32 +111,22 @@ for (const { instance, expires } of operations) link(`/approve?instance=${instan
 
 ### Approve several operations with one touch
 
-The agent asks for each operation, and gives its owner one link with at most 8 instances of this agent:
+The agent sends each operation, and gives its owner one link with the instances of the refusals, at most 8:
 
 ```text
 https://bank.example/approve?instance=<first>&instance=<second>
 ```
 
-One passkey assertion approves the set. The agent then sends each operation with its own instance.
-
-An agent can also ask before it sends an operation. `POST /approvals` takes the operation in a signed request, and answers
-as `routes.ask_owner`. Each value is a string, also a number:
-
-```json
-{"resource":"bank:account-1","action":"bank:payments.send","type":"bank:payment","version":1,
- "values":{"amount":"12000","payee":"DE89370400440532013000"}}
-```
+One passkey assertion approves the set. The agent then sends each operation again.
 
 ## When a request refuses
 
 | Answer to the agent | Cause | What the agent does |
 | --- | --- | --- |
-| `403`, type `#approval-required` | The route takes no approval with this request | Ask at `POST /approvals` |
-| `403` | The operation is not the approved one | Send the approved values |
-| `403`, type `#approval-denied` | The owner denied the operation | Stop the operation |
-| `409`, type `#approval-denied` | The owner denied a request in the last 5 minutes | Wait, then ask again |
-| `409` | The instance ended, or another operation used it | Ask again |
-| `409` | Too many requests wait: 8 of one agent, or 16 for one owner | Ask again after one of them ends |
+| `403`, type `#approval-required` | The operation waits for its owner | Gives `page` to the owner, and sends the operation again after the approval |
+| `403`, type `#approval-denied` | The owner denied the operation | Stops the operation |
+| `409`, type `#approval-denied` | The owner denied a request in the last 5 minutes | Waits, then sends the operation again |
+| `409` | Too many requests wait: 8 of one agent, or 16 for one owner | Sends it again after one of them ends |
 
 An instance ends 5 minutes after the request. These events end it earlier, also after its approval:
 

@@ -17,7 +17,7 @@ use core::time::Duration;
 use crate::cbor::Value;
 use crate::credential::{Claims, Serial, Subject};
 use crate::crypto::{Algorithm, Authentication, Primitive};
-use crate::id::{Action, Id, IdError, Principal, Resource};
+use crate::id::{Action, Id, IdError, Principal, Resource, permissions_from_cbor, permissions_to_cbor};
 use crate::store::driver::Stamp;
 use crate::time::{Reading, ReadingSource};
 use crate::transition::Key;
@@ -76,8 +76,8 @@ pub struct Artifact {
 pub(crate) struct Secret {
     /// The key of its record.
     pub(crate) record: Key,
-    /// Each resource and action that it serves.
-    pub(crate) permissions: Vec<(Id<Resource>, Id<Action>)>,
+    /// Each action on a resource that it serves.
+    pub(crate) permissions: Vec<(Id<Action>, Id<Resource>)>,
 }
 
 impl Artifact {
@@ -406,12 +406,9 @@ impl Evidence {
                     Value::Unsigned(algorithm.number()),
                     Value::Bytes(issuer),
                     secret.as_ref().map_or(Value::Null, |secret| {
-                        let permissions = secret.permissions.iter();
-                        let permissions = permissions
-                            .map(|(resource, action)| Value::Array(vec![resource.to_cbor(), action.to_cbor()]));
                         Value::Array(vec![
                             Value::Bytes(secret.record.as_bytes()),
-                            Value::Array(permissions.collect()),
+                            permissions_to_cbor(&secret.permissions),
                         ])
                     }),
                 ])
@@ -582,21 +579,12 @@ fn secret_from_cbor(value: &Value<'_>) -> Option<Secret> {
     let Value::Array(items) = value else {
         return None;
     };
-    let [Value::Bytes(record), Value::Array(permissions)] = items.as_slice() else {
+    let [Value::Bytes(record), permissions] = items.as_slice() else {
         return None;
     };
-    let permissions = permissions.iter().map(|permission| {
-        let Value::Array(permission) = permission else {
-            return None;
-        };
-        let [resource, action] = permission.as_slice() else {
-            return None;
-        };
-        Some((Id::from_cbor(resource).ok()?, Id::from_cbor(action).ok()?))
-    });
     Some(Secret {
         record: Key::new(record).ok()?,
-        permissions: permissions.collect::<Option<_>>()?,
+        permissions: permissions_from_cbor(permissions)?,
     })
 }
 

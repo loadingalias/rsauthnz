@@ -92,11 +92,11 @@ The site follows no redirect: for a `link` or a `location`, the agent sends a ne
 | Answer | Meaning | The agent |
 | --- | --- | --- |
 | With `Proxy-Status: rsauthnz; received-status=…` | The provider gave this answer. Each other answer is of the site | Reads it. For `401`, asks its owner to connect again |
-| `202` with `{"instance","expires","page"}` | The call needs an approval | Gives `page` to its owner. After the approval, sends the same call with `Approval-Instance: {instance}` |
+| `403` [`approval-required`](problems.md#approval-required) with `page` | The call waits for its owner | Gives `page` to its owner. After the approval, sends the same call again |
 | `403` [`provider-consent`](problems.md#provider-consent) | The owner has no usable connection, or two | Asks its owner to connect |
 | `403` [`budget-spent`](problems.md#budget-spent) | The budget is spent | Waits for the next window |
-| `403` with only `{"recovery":"refuse"}` | The grant does not permit this call, or the approval is for another one | Does not send it again |
-| `409` | Another commit came first, or the approval ended | Sends the call again, without an approval that ended |
+| `403` with only `{"recovery":"refuse"}` | The grant does not permit this call | Does not send it again |
+| `409` | Another commit came first | Sends the call again |
 | `413` | The body is over 1 MiB | Sends a smaller body |
 | `500` with `{"recovery":"check"}` | The answer is lost, too large, or repeats the token. The provider can have run the call, and the charge stays | Looks up the result at the provider |
 | `503` with `Retry-After` | The token waits for its [refresh](#refresh-a-grant) | Sends the call again |

@@ -7,13 +7,13 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use http::header::HeaderMap;
 use http::{Request, Response, StatusCode};
-use rsauthnz::approval::{InstanceId, Operation};
+use rsauthnz::approval::Operation;
 use rsauthnz::auth::call_challenge;
 use rsauthnz::cbor::{self, Value};
 use rsauthnz::credential;
 use rsauthnz::custody::{self, Custody, Handle};
 use rsauthnz::grant::{self, Hold};
-use rsauthnz::id::{Action, Agent, Audience, Human, Id, Resource, Unit};
+use rsauthnz::id::{Action, Agent, Audience, Human, Id, Resource};
 use rsauthnz::session::assertion::{Checked, Keys};
 use rsauthnz::store::driver::Stamp;
 use rsauthnz::time::Reading;
@@ -40,6 +40,8 @@ type Answer = Pin<Box<dyn Future<Output = Option<Response<Vec<u8>>>> + Send>>;
 ///   a call only a few times each day.
 /// - [`Self::agent`] and [`Self::agent_limited`] check the signed request or the token of an agent
 ///   ([`Routes::agent`](crate::Routes::agent)).
+/// - [`Self::execute`] charges the cost of an operation of an agent and consumes its approval
+///   ([`Auth::execute`](rsauthnz::auth::Auth::execute)).
 /// - [`Self::hold`], [`Self::capture`], [`Self::void`], and [`Self::hold_outcome`] hold and settle the cost of an
 ///   operation of an agent, whose effect commits in the store of the application
 ///   ([`Auth::hold`](rsauthnz::auth::Auth::hold)).
@@ -77,7 +79,7 @@ type Answer = Pin<Box<dyn Future<Output = Option<Response<Vec<u8>>>> + Send>>;
 /// async fn read(backend: &Backend, request: Request<Vec<u8>>) -> Result<Response<Vec<u8>>, Problem> {
 ///     let action = Id::new("acme", "doc.read").expect("an identifier");
 ///     let resource = Id::new("acme", "doc-1").expect("an identifier");
-///     let caller = backend.agent(&request, &action, &resource).await?;
+///     let caller = backend.agent(&request, &[(&action, &resource)]).await?;
 ///     Ok(rsauthnz_http::json(format!(r#"{{"reader":"{}"}}"#, caller.agent).into_bytes()))
 /// }
 /// # struct HttpClient;
@@ -202,9 +204,9 @@ impl Backend {
             })
     }
 
-    /// The agent of `request` for `action` on `resource`, for an operation with no budget and no approval. The check takes
-    /// the replay record of the request, so a request serves one call. The request of an upload that is not in memory has
-    /// a [`BodyDigest`](crate::BodyDigest) as its body.
+    /// The agent of `request` for `permissions`, each an action on a resource, for an operation with no budget and no
+    /// approval. The check takes the replay record of the request, so a request serves one call: name each permission of
+    /// its operation. The request of an upload that is not in memory has a [`BodyDigest`](crate::BodyDigest) as its body.
     ///
     /// Cost class: [`External`](rsauthnz::limits::Class::External). One call.
     ///
@@ -215,16 +217,15 @@ impl Backend {
     pub async fn agent<B: SignedBody>(
         &self,
         request: &Request<B>,
-        action: &Id<Action>,
-        resource: &Id<Resource>,
+        permissions: &[(&Id<Action>, &Id<Resource>)],
     ) -> Result<Caller, Problem> {
         let digest = request.body().covered().digest();
-        let call = forward("agent", request, &digest, action, resource);
+        let call = forward("agent", request, &digest, permissions);
         self.call(call, ProblemKind::Recovery(Recovery::Wait), caller).await
     }
 
     /// The agent of [`Self::agent`], also for an action that the owner limits. Use it for a request that comes before its
-    /// operation, such as an upload: the hold of the operation serves the limits.
+    /// operation, such as an upload: the call of the operation serves the limits.
     ///
     /// Cost class: [`External`](rsauthnz::limits::Class::External). One call.
     ///
@@ -234,18 +235,50 @@ impl Backend {
     pub async fn agent_limited<B: SignedBody>(
         &self,
         request: &Request<B>,
-        action: &Id<Action>,
-        resource: &Id<Resource>,
+        permissions: &[(&Id<Action>, &Id<Resource>)],
     ) -> Result<Caller, Problem> {
         let digest = request.body().covered().digest();
-        let call = forward("agent_limited", request, &digest, action, resource);
+        let call = forward("agent_limited", request, &digest, permissions);
         self.call(call, ProblemKind::Recovery(Recovery::Wait), caller).await
     }
 
-    /// The hold of `cost` in the smallest step of `unit` for `operation`, which `request` of an agent asks for with
-    /// `action` on `resource`, until `deadline` after now. `approval` is the instance that the agent names, with the typed
-    /// operation that the application builds from its own inputs. [`Auth::hold`](rsauthnz::auth::Auth::hold) gives the
-    /// rules of the hold and of its settlement.
+    /// Executes the typed operation `operation` once, under the identity `id`, which `request` of an agent asks for with
+    /// `permissions` ([`Auth::execute`](rsauthnz::auth::Auth::execute)). The application builds the operation from its own
+    /// inputs. One commit charges its cost and consumes its approval. An operation that needs an approval and has none asks
+    /// the owner, and the problem names the approval page ([`Problem::waiting`]): the agent sends the same request again
+    /// after the approval.
+    ///
+    /// Run the effect after each accepted call, with `id` as the idempotency key of its service: a lost answer then never
+    /// loses the effect or repeats it. With no such service, run it only for `true`, which at most one call of the
+    /// operation gives: then it runs at most one time.
+    ///
+    /// Cost class: [`External`](rsauthnz::limits::Class::External). One call.
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`Self::agent_limited`] and of [`Auth::execute`](rsauthnz::auth::Auth::execute).
+    /// [`Recovery::Lookup`] for no complete answer: the agent sends the same operation again with a new signature.
+    pub async fn execute<B: SignedBody>(
+        &self,
+        request: &Request<B>,
+        permissions: &[(&Id<Action>, &Id<Resource>)],
+        id: &OperationId,
+        operation: &Operation,
+    ) -> Result<bool, Problem> {
+        let digest = request.body().covered().digest();
+        let mut call = forward("execute", request, &digest, permissions);
+        call.extend([Value::Bytes(id.as_bytes()), Value::Bytes(operation.form())]);
+        let first = |value: &Value<'_>| match value {
+            Value::Bool(first) => Some(*first),
+            _ => None,
+        };
+        self.call(call, UNKNOWN, first).await
+    }
+
+    /// The hold of the typed operation `operation` under the identity `id`, which `request` of an agent asks for with
+    /// `permissions`, until `deadline` after now, for an effect that commits in the store of the application. As
+    /// [`Self::execute`] does, it charges the cost and consumes the approval, or it asks the owner.
+    /// [`Auth::hold`](rsauthnz::auth::Auth::hold) gives the rules of the hold and of its settlement.
     ///
     /// Cost class: [`External`](rsauthnz::limits::Class::External). One call.
     ///
@@ -253,30 +286,22 @@ impl Backend {
     ///
     /// The errors of [`Self::agent_limited`] and of [`Auth::hold`](rsauthnz::auth::Auth::hold).
     /// [`Recovery::Lookup`] for no complete answer: look the hold up with [`Self::hold_outcome`].
-    #[expect(clippy::too_many_arguments, reason = "each argument is one fact of the hold")]
     pub async fn hold<B: SignedBody>(
         &self,
         request: &Request<B>,
-        action: &Id<Action>,
-        resource: &Id<Resource>,
-        operation: &OperationId,
-        unit: &Id<Unit>,
-        cost: u64,
+        permissions: &[(&Id<Action>, &Id<Resource>)],
+        id: &OperationId,
+        operation: &Operation,
         deadline: Duration,
-        approval: Option<(&InstanceId, &Operation)>,
     ) -> Result<Hold, Problem> {
         let digest = request.body().covered().digest();
-        let mut call = forward("hold", request, &digest, action, resource);
+        let mut call = forward("hold", request, &digest, permissions);
         call.extend([
-            Value::Bytes(operation.as_bytes()),
-            unit.to_cbor(),
-            Value::Unsigned(cost),
+            Value::Bytes(id.as_bytes()),
+            Value::Bytes(operation.form()),
             Value::Unsigned(deadline.as_secs()),
-            approval.map_or(Value::Null, |(instance, approved)| {
-                Value::Array(vec![Value::Bytes(instance.as_bytes()), Value::Bytes(approved.form())])
-            }),
         ]);
-        Ok(self.settled(operation, call).await?.ok_or(UNKNOWN)?)
+        Ok(self.settled(id, call).await?.ok_or(UNKNOWN)?)
     }
 
     /// Captures the hold of `operation` after the application committed its effect
@@ -365,7 +390,7 @@ impl Backend {
         let body = encode([credential, &proof, &call].map(|part| Value::Bytes(part)).into())?;
         let answer = (self.post)(body).await.ok_or(lost)?;
         if answer.status() != StatusCode::OK {
-            return Err(ProblemKind::of(&answer).unwrap_or(lost).into());
+            return Err(Problem::of(&answer).unwrap_or_else(|| lost.into()));
         }
         let value = cbor::decode(answer.body(), limits()).ok();
         Ok(value.as_ref().and_then(read).ok_or(lost)?)
@@ -405,9 +430,10 @@ fn forward<'a, B>(
     name: &'a str,
     request: &'a Request<B>,
     digest: &'a [u8],
-    action: &'a Id<Action>,
-    resource: &'a Id<Resource>,
+    permissions: &[(&'a Id<Action>, &'a Id<Resource>)],
 ) -> Vec<Value<'a>> {
+    let permissions = permissions.iter();
+    let permissions = permissions.map(|(action, resource)| Value::Array(vec![resource.to_cbor(), action.to_cbor()]));
     let headers = request.headers().iter();
     let headers = headers.map(|(name, value)| {
         let pair = vec![Value::Text(name.as_str()), Value::Bytes(value.as_bytes())];
@@ -419,8 +445,7 @@ fn forward<'a, B>(
         Value::Text(request.uri().path_and_query().map_or("", |target| target.as_str())),
         Value::Array(headers.collect()),
         Value::Bytes(digest),
-        action.to_cbor(),
-        resource.to_cbor(),
+        Value::Array(permissions.collect()),
     ]
 }
 

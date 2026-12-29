@@ -13,11 +13,12 @@ use rscrypto::SecretVec;
 
 use super::{Auth, Builder, Error, SignUp, authority, manage, site_id};
 use crate::account::{Account, FRESH_MAX, Fresh, Link, Name};
-use crate::approval::{self, Field, FieldKind, FieldValue, Instance, InstanceId, Operation, Type};
+use crate::approval::{self, Field, FieldKind, FieldValue, Operation, Type};
 use crate::authz::Granted;
 use crate::cbor::Value;
 use crate::client::Client;
 use crate::custody::Custody;
+use crate::grant::Permission;
 use crate::id::{AuthorityVersion, Human, Id, Principal};
 use crate::oidc::{self, Authorization, Binding, Callback, FetchError, Fetched, Intent, Issuer, Purpose, Refresh};
 use crate::passkey::{self, User};
@@ -152,16 +153,6 @@ impl fmt::Debug for ProviderReply {
             .field("status", &self.status)
             .finish_non_exhaustive()
     }
-}
-
-/// The outcome of [`Auth::provider_call`].
-#[derive(Debug)]
-pub enum ProviderAnswer {
-    /// The complete reply of the provider API. A reply that repeats the provider token is an error.
-    Reply(ProviderReply),
-    /// The call needs the approval of the owner. Send them to [`Auth::approval_page`]. Then call again with the
-    /// identity of this instance.
-    Approval(Box<Instance>),
 }
 
 /// One bounded request of the host. Its deadline includes the body.
@@ -1031,15 +1022,16 @@ impl<S: Store + Journal + Clone> Auth<S> {
     }
 
     /// Call a provider API for the agent of `scope`, with the connection of its owner. The agent never receives the
-    /// provider token. The scope is the check of the request of the agent for a permission of [`PROVIDER`]: its action
+    /// provider token. The scope is the check of the request of the agent for one permission of [`PROVIDER`]: its action
     /// names the method of `call`, and its resource names the issuer. The issuer has a [`Builder::provider_api`]
     /// registration, and its origin starts the URL of `call`. The owner has one link with a grant at the issuer.
     ///
     /// The call charges one `rsauthnz.provider:call`. When the permission needs an approval, the owner sees the
-    /// method, the address and the body, which is then a text of at most 512 bytes. Give the approved instance as
-    /// `approval`. One commit takes the charge and the approval, with the agent and the method in its audit, and then
-    /// the host sends the request. The provider receives only the fields `accept`, `content-type`, `idempotency-key`,
-    /// `if-match`, `if-none-match`, `prefer` and `range` of `call`.
+    /// method, the address and the body, which is then a text of at most 512 bytes. A call with no approval asks the owner
+    /// and refuses with [`Error::Waiting`]: after the approval, send the same call again. One commit takes the charge and
+    /// the approval, with the agent and the method in its audit, and then the host sends the request. The provider
+    /// receives only the fields `accept`, `content-type`, `idempotency-key`, `if-match`, `if-none-match`, `prefer` and
+    /// `range` of `call`. A reply that repeats the provider token is an error.
     ///
     /// Cost class: [`External`](crate::limits::Class::External). The reads of the budget, the approval, the account and
     /// at most [`LINKS_MAX`](crate::account::LINKS_MAX) links, one commit and one request, and one more only for a DPoP
@@ -1047,19 +1039,22 @@ impl<S: Store + Journal + Clone> Auth<S> {
     ///
     /// # Errors
     ///
-    /// Before the request: [`oidc::Error::Api`] for another method, issuer or origin, or a body over
-    /// [`API_BYTES_MAX`](oidc::API_BYTES_MAX), [`Error::Grant`] for a spent budget, [`Error::Approval`] for an approval
-    /// of another call, [`oidc::Error::Consent`] for no grant or two of them, [`oidc::Error::Refreshing`] with no
+    /// Before the request: [`oidc::Error::Api`] for another method, issuer or origin, more than one permission, or a body
+    /// over [`API_BYTES_MAX`](oidc::API_BYTES_MAX), [`Error::Grant`] for a spent budget, [`Error::Waiting`] for a call with
+    /// no approval, [`Error::Approval`] for each other refusal of an approval, such as a denial,
+    /// [`oidc::Error::Consent`] for no grant or two of them, [`oidc::Error::Refreshing`] with no
     /// access token before the reply of a refresh, and the errors of the commit. After it:
     /// [`oidc::Error::AnswerUnknown`]. The charge stays, and a repeat can run the call twice.
     pub async fn provider_call(
         &self,
         mut scope: Granted,
         call: &oidc::ApiCall<'_>,
-        approval: Option<&InstanceId>,
-    ) -> Result<ProviderAnswer, Error<<S as Store>::Error>> {
-        let (action, resource) = (scope.action(), scope.resource().clone());
-        let named = [action.namespace(), resource.namespace()] == [PROVIDER; 2] && action.value() == call.method;
+    ) -> Result<ProviderReply, Error<<S as Store>::Error>> {
+        let [Permission { action, resource, .. }] = scope.permissions() else {
+            return Err(oidc::Error::Api.into());
+        };
+        let (named, resource) = ([action.namespace(), resource.namespace()], resource.clone());
+        let named = named == [PROVIDER; 2] && action.value() == call.method;
         (named && call.body.len() <= oidc::API_BYTES_MAX).ok_or(oidc::Error::Api)?;
         let fields = call.fields.iter().copied();
         let fields: Vec<_> = fields.filter(|(name, _)| REQUEST_FIELDS.contains(name)).collect();
@@ -1085,15 +1080,15 @@ impl<S: Store + Journal + Clone> Auth<S> {
         // The charge reads its window with the driver in hand, so the parallel calls on one driver do not conflict.
         let mut slot = self.slot().await?;
         let unit = Id::new(PROVIDER, "call").expect("a valid identifier");
-        self.charge(&mut scope, &unit, 1).await?;
+        let (mut store, now) = (self.store(), self.now());
+        scope.charge(&mut store, &unit, 1, now).await?;
         if scope.needs_approval() {
-            let operation = operation(&call, unit)?;
-            let Some(id) = approval else {
+            let (approvals, operation) = (self.approvals(), operation(&call, unit)?);
+            if let Err(refused) = approvals.consume(&mut store, &mut scope, &operation, now).await {
+                // The request to the owner takes its own driver.
                 drop(slot);
-                let instance = self.approval_request(&scope, &operation).await?;
-                return Ok(ProviderAnswer::Approval(Box::new(instance)));
-            };
-            self.approval_consume(&mut scope, id, &operation).await?;
+                return Err(self.ask(&scope, &operation, refused.into()).await);
+            }
         }
         let operation = OperationId::random(&mut self.random()?);
         let mut proposal = scope.propose(operation, Value::Text(call.url), self.now())?;
@@ -1114,7 +1109,7 @@ impl<S: Store + Journal + Clone> Auth<S> {
         let body = reply.body.as_bytes();
         let leaks = body.len() > oidc::API_BYTES_MAX || request.echoed(body) || texts.any(|text| request.echoed(text));
         (!leaks).ok_or(lost)?;
-        Ok(ProviderAnswer::Reply(reply))
+        Ok(reply)
     }
 
     /// The provider identities of the account of an authenticated session.

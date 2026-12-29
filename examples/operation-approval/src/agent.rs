@@ -10,8 +10,9 @@ use core::time::Duration;
 use std::path::Path;
 
 use http::{Request, StatusCode, header};
-use rsauthnz::approval::LIFETIME_MAX;
+use rsauthnz::approval::{InstanceId, LIFETIME_MAX, Waiting};
 use rsauthnz::id::{Agent as AgentId, Id};
+use rsauthnz_http::Problem;
 use rsauthnz_http::client::Client;
 use rscodec::json;
 
@@ -50,24 +51,14 @@ fn object(members: &[(&str, &str)]) -> Result<Vec<u8>, Error> {
     Ok(out)
 }
 
-/// An approval that the bank asked the owner for: the identity of its instance, and the address of the approval page
-/// for the owner.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Asked {
-    /// The text of the identity of the instance.
-    pub instance: String,
-    /// The address of the approval page of the instance.
-    pub page: String,
-}
-
 /// The answer of the bank to a payment.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Answer {
     /// `200 OK`: the bank paid. The body of the answer.
     Paid(String),
-    /// `202 Accepted`: the payment is over the threshold of the budget, and the bank asked the owner for an approval.
-    /// Wait for it ([`Agent::wait`]), then send the payment again with the instance.
-    Asked(Asked),
+    /// The payment is over the threshold of the budget, and the bank asked the owner for an approval on its page. Wait
+    /// for it ([`Agent::wait`]), then send the payment again.
+    Asked(Waiting),
     /// The bank refused: the status and the body of the answer.
     Refused(StatusCode, String),
 }
@@ -110,10 +101,10 @@ impl Agent {
     /// # Errors
     ///
     /// An instance that the owner denied, an instance that ended with no approval, and the errors of the bank.
-    pub async fn wait(&self, instance: &str) -> Result<(), Error> {
+    pub async fn wait(&self, instance: &InstanceId) -> Result<(), Error> {
         let polls = LIFETIME_MAX.as_secs() / POLL_INTERVAL.as_secs() + 1;
         for _ in 0..polls {
-            let body = object(&[("instance", instance)])?;
+            let body = object(&[("instance", &instance.text())])?;
             let answer = self.connection.send(json_request("/approvals/status", body)?).await?;
             (answer.status() == StatusCode::OK).ok_or("the approval ended: ask again")?;
             let [state] = strings(answer.body(), ["status"]).ok_or("the answer has no status")?;
@@ -126,28 +117,25 @@ impl Agent {
         Err("the owner did not approve in time".into())
     }
 
-    /// Sends `payment`, with the approval of `instance` for a payment that the bank asked the owner to approve. A lost
-    /// reply is an unknown outcome: send the same payment again, with its identity and its instance. The bank pays each
-    /// identity one time and gives the answer again.
+    /// Sends `payment`. After its approval, or after a lost reply, which is an unknown outcome, send the same payment again
+    /// with its identity. The bank pays each identity one time and gives the answer again.
     ///
     /// # Errors
     ///
-    /// The errors of the connection and of the signature, and an answer `202` with no instance.
-    pub async fn pay(&self, payment: &Payment, instance: Option<&str>) -> Result<Answer, Error> {
+    /// The errors of the connection and of the signature.
+    pub async fn pay(&self, payment: &Payment) -> Result<Answer, Error> {
         let (id, amount) = (payment.id.text(), payment.amount());
-        let mut members = vec![("payment", id.as_str()), ("amount", &amount), ("payee", &payment.payee)];
-        members.extend(instance.map(|instance| ("instance", instance)));
+        let members = [("payment", id.as_str()), ("amount", &amount), ("payee", &payment.payee)];
         let mut request = json_request(PAYMENTS, object(&members)?)?;
         self.client.sign(&self.id, &mut request).await?;
         let answer = self.connection.send(request).await?;
-        let (status, answer) = (answer.status(), answer.into_body());
+        if let Some(waiting) = Problem::of(&answer).as_ref().and_then(Problem::waiting) {
+            return Ok(Answer::Asked(waiting.clone()));
+        }
+        let (status, answer) = (answer.status(), String::from_utf8(answer.into_body())?);
         Ok(match status {
-            StatusCode::OK => Answer::Paid(String::from_utf8(answer)?),
-            StatusCode::ACCEPTED => {
-                let [instance, page] = strings(&answer, ["instance", "page"]).ok_or("the answer has no instance")?;
-                Answer::Asked(Asked { instance, page })
-            }
-            status => Answer::Refused(status, String::from_utf8(answer)?),
+            StatusCode::OK => Answer::Paid(answer),
+            status => Answer::Refused(status, answer),
         })
     }
 }

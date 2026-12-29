@@ -108,12 +108,10 @@ use moves::Moved;
 pub use moves::{Export, Import};
 pub use pool::{Admission, Budget};
 use pool::{Driven, Pool, Share};
-pub use providers::{
-    PROVIDER, ProviderAction, ProviderAnswer, ProviderFetch, ProviderReply, ProviderRequest, ProviderStart,
-};
+pub use providers::{PROVIDER, ProviderAction, ProviderFetch, ProviderReply, ProviderRequest, ProviderStart};
 
 use crate::account::{self, Account, FRESH_MAX, Fresh, Name};
-use crate::approval::OWNER_PENDING_MAX;
+use crate::approval::{OWNER_PENDING_MAX, Waiting};
 use crate::cbor::{self, Value};
 use crate::clear::cleared;
 use crate::crypto::Algorithm;
@@ -1854,7 +1852,7 @@ fn narrowed(proposal: &Proposal) -> Option<Id<Human>> {
 }
 
 /// The cause of a refusal of an [`Auth`]. No error holds a secret.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Error<E> {
     /// No driver is free, and the queue, the share of the passkey, or the commit budget has no place, or the replay
@@ -1927,6 +1925,8 @@ pub enum Error<E> {
     Grant(crate::grant::Error),
     /// An operation approval refused.
     Approval(crate::approval::Error),
+    /// The operation needs the approval of the owner of the agent, and the owner now has the request.
+    Waiting(Box<Waiting>),
     /// A retirement of an algorithm refused.
     Retire(crate::retire::Error),
     /// An operation of an event stream refused ([`crate::event`]).
@@ -1992,6 +1992,7 @@ impl<E> Recover for Error<E> {
             | Self::NoIssuer
             | Self::NoBridge
             | Self::Workload
+            | Self::Waiting(_)
             | Self::Credential(_)
             | Self::Export(_)
             | Self::Profile(_) => Recovery::Refuse,
@@ -2023,8 +2024,16 @@ impl<E> Recover for Error<E> {
             Self::Provider(error) => error.cause(),
             Self::Grant(error) => error.cause(),
             Self::Approval(error) => error.cause(),
+            Self::Waiting(_) => Some(Cause::ApprovalRequired),
             Self::Authorization(error) => error.cause(),
             Self::Transition(error) => error.cause(),
+            _ => None,
+        }
+    }
+
+    fn waiting(&self) -> Option<&Waiting> {
+        match self {
+            Self::Waiting(waiting) => Some(waiting),
             _ => None,
         }
     }
@@ -2064,6 +2073,7 @@ impl<E: fmt::Display> fmt::Display for Error<E> {
             Self::Agent(error) => error.fmt(f),
             Self::Grant(error) => error.fmt(f),
             Self::Approval(error) => error.fmt(f),
+            Self::Waiting(waiting) => write!(f, "the operation waits for its approval at {}", waiting.page),
             Self::Retire(error) => error.fmt(f),
             Self::Event(error) => error.fmt(f),
             Self::Receipt(error) => error.fmt(f),
