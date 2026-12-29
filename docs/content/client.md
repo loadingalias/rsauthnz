@@ -9,7 +9,7 @@ keeps its credential current, and signs each request. A program in another langu
 The program has one key in a [custody](custody.md#select-a-custody). The client sends each request with your HTTP client, here
 `reqwest`:
 
-```rust
+```rust ignore
 let custody = FileCustody::open(&directory, Isolation::User)?;
 let mut random = rsauthnz::random::system();
 let key = custody.enroll(KeyId::random(&mut random), Algorithm::default(), &mut random).await?;

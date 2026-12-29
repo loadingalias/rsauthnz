@@ -1,42 +1,38 @@
-//! Writes each Rust block of the guides to `<guide>_<number>.rs`, which `src/lib.rs` compiles with the values of its guide.
+//! Writes the Rust blocks of each guide to `<guide>.rs`, which `src/lib.rs` compiles with the values of the guide.
 
 use std::path::Path;
 use std::{env, error::Error, fs};
 
-/// The quickstart is `examples/quickstart`, and this block of the client guide needs `reqwest`.
-const ELSEWHERE: [&str; 2] = ["quickstart_1", "client_1"];
-
 fn main() -> Result<(), Box<dyn Error>> {
-    let guides = "../../docs/content";
-    println!("cargo::rerun-if-changed={guides}");
-    println!("cargo::rerun-if-changed=src/lib.rs");
-    let (table, out) = (fs::read_to_string("src/lib.rs")?, env::var("OUT_DIR")?);
+    let (guides, table) = ("../../docs/content", "src/lib.rs");
+    let example = "../../examples/quickstart/src/main.rs";
+    for input in [guides, table, example] {
+        println!("cargo::rerun-if-changed={input}");
+    }
+    let (table, example) = (fs::read_to_string(table)?, fs::read_to_string(example)?);
+    let out = env::var("OUT_DIR")?;
     for guide in fs::read_dir(guides)? {
         let guide = guide?.path();
-        if guide.extension().is_none_or(|kind| kind != "md") {
-            continue;
-        }
-        let name = guide
-            .file_stem()
-            .unwrap_or_default()
-            .to_string_lossy()
-            .replace('-', "_");
-        for (index, rest) in fs::read_to_string(&guide)?.split("```rust\n").skip(1).enumerate() {
-            let (name, code) = (
-                format!("{name}_{}", index + 1),
-                rest.split("```").next().unwrap_or_default(),
-            );
-            if !table.contains(&format!(" {name} ")) && !ELSEWHERE.contains(&&*name) {
-                return Err(format!("give the block {name} of {} its line in src/lib.rs", guide.display()).into());
-            }
-            let arms = code.trim_start().starts_with('"');
-            let (open, close) = if arms {
+        let text = fs::read_to_string(&guide)?;
+        let blocks = text.split("```rust\n").skip(1);
+        let blocks = blocks.filter_map(|rest| rest.split("```").next());
+        // The example compiles the quickstart. Each other block is one arm, so it takes no value from another block.
+        let mut arms = String::new();
+        for (index, code) in blocks.filter(|code| !example.ends_with(code)).enumerate() {
+            let (open, close) = if code.starts_with('"') {
                 ("match name {", "_ => None }")
             } else {
                 ("{", "}")
             };
-            fs::write(Path::new(&out).join(name + ".rs"), format!("{open}\n{code}{close}\n"))?;
+            arms += &format!("{index} => drop({open}\n{code}{close}),\n");
         }
+        let name = guide.file_stem().unwrap_or_default().to_string_lossy();
+        let name = name.replace('-', "_");
+        if !arms.is_empty() && !table.contains(&format!(" {name} ")) {
+            return Err(format!("{}: add its entry to src/lib.rs, or copy its example", guide.display()).into());
+        }
+        let blocks = format!("match any::<usize>() {{\n{arms}_ => {{}}\n}}");
+        fs::write(Path::new(&out).join(name + ".rs"), blocks)?;
     }
     Ok(())
 }
