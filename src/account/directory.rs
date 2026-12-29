@@ -20,10 +20,11 @@
 
 use alloc::boxed::Box;
 use alloc::string::String;
+use alloc::vec::Vec;
 
 use rscrypto::ChaCha20Rng;
 
-use super::{Fresh, key_hash};
+use super::{Fresh, Rekeyed, key_hash};
 use crate::cbor::{self, Value};
 use crate::id::{AuthorityVersion, Human, Id};
 use crate::passkey::{self, Error, Failure, RelyingParty, User, UserHandle};
@@ -124,7 +125,7 @@ impl RelyingParty {
     }
 
     /// The key of the account record of `account`.
-    fn account_key(&self, account: &Id<Human>) -> Key {
+    pub(super) fn account_key(&self, account: &Id<Human>) -> Key {
         Kind::Account.hash_key(&self.digest(ACCOUNT_FORM, &cbor::encoded(&account.to_cbor())))
     }
 
@@ -201,6 +202,30 @@ impl RelyingParty {
             .map_err(Failure::Store)?;
         held.is_none().ok_or(Error::Taken)?;
         Ok(dead.map(|record| record.version))
+    }
+
+    /// The name records of `page` under the key of the names of this relying party. The account record gives each name. A
+    /// record with no account of this relying party stays as it is.
+    pub(crate) async fn rekey_names<S: Store>(
+        &self,
+        store: &mut S,
+        page: Vec<(Key, Record)>,
+    ) -> Result<Rekeyed, Failure<S::Error>> {
+        let accounts = page.iter().map(|(_, record)| self.name_form(&record.data));
+        let accounts = accounts.collect::<Result<Vec<_>, _>>()?;
+        let keys: Vec<Key> = accounts.iter().map(|account| self.account_key(account)).collect();
+        let listed = store::read_all(store, &keys).await.map_err(Failure::Store)?;
+        let mut rekeyed = Rekeyed::default();
+        for (((key, record), account), listed) in page.into_iter().zip(&accounts).zip(listed) {
+            let Some(listed) = listed else { continue };
+            let name = self.name_key(&self.account_form(account, listed)?.name);
+            if name != key {
+                let role = Role::Name(key_hash(&name));
+                rekeyed.writes.insert(name, (role, record.data));
+                rekeyed.ends.push((key, record.version));
+            }
+        }
+        Ok(rekeyed)
     }
 
     /// Adds the claim of the name of `user` by its account to `proposal`, at `version`: the absence of the name record

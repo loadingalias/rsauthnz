@@ -419,7 +419,7 @@ pub async fn settle<S: Store>(
     if let Settle::Void(_) = settle {
         keys.append(&mut held.windows);
     }
-    let records = budget::records(store, &keys).await?;
+    let records = store::read_all(store, &keys).await.map_err(Failure::Store)?;
     for (key, record) in keys.into_iter().zip(records) {
         match record {
             Some(entry) if Kind::of(&key) == Some(Kind::OpenHold) => proposal.end(key, entry.version)?,

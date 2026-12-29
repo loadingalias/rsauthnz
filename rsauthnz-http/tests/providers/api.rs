@@ -384,6 +384,36 @@ fn sealing_and_opening_a_grant_free_no_plaintext_token() {
     assert_eq!(leaked, 0);
 }
 
+/// Contract: after the loss of the site secret, the replacement keeps each provider link, so the provider signs its person
+/// in. The lost secret sealed the grant of the provider API, so its record goes, and the site asks for a new consent. The
+/// audit log has the operation.
+#[test]
+fn a_provider_link_signs_its_person_in_after_the_loss_of_the_site_secret() {
+    let (site, host, dir) = site();
+    let _cleanup = core::mem::DropGuard::new(&dir, |dir| std::fs::remove_dir_all(dir).unwrap());
+    linked(&site, &host, B);
+    let opened = login(&site, &host, B, ProviderAction::Api(&["invoices"]));
+    assert_eq!(records(site.routes.auth()).len(), 1);
+    let next = dir.join("next");
+    std::fs::create_dir(&next).unwrap();
+    let custody = FileCustody::open(&next, Isolation::User).unwrap();
+    let build = with_api(builder(&next, &site.seconds, &host, 9));
+    let build = build.replace_lost_keys(site.routes.auth().store(), &custody, super::clock(&site.seconds));
+    let routes = super::Routes::new(ready(build).expect("the site with a new secret")).unwrap();
+    let site = Site { routes, ..site };
+    site.seconds.fetch_add(10, Ordering::SeqCst);
+
+    let auth = site.routes.auth();
+    assert!(records(auth).is_empty());
+    let (_, again) = account(auth, &login(&site, &host, B, ProviderAction::SignIn));
+    let (access, link) = account(auth, &opened);
+    assert_eq!(again.account(), link.account());
+    let request = ready(auth.provider_request(&access, &link, "GET", URL, None));
+    assert!(matches!(request, Err(Error::Provider(oidc::Error::Consent))));
+    let operation = "rsauthnz:site.keys.replace".parse().unwrap();
+    assert!(super::audits(&site).contains(&operation));
+}
+
 #[test]
 fn moved_grants_and_logout_hints_need_the_original_site_secret() {
     let (site, host, dir) = site();

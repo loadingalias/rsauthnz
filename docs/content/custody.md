@@ -49,10 +49,9 @@ the same items with `auth::site_secret(rp_id)` and `auth::issuer_key(rp_id)`. A 
 - Sites with different relying-party IDs can share one custody.
 - Each server of one site uses the same custody. A server with another secret or another issuer key refuses at its build,
   with `Error::Secret` or `Error::Issuer`.
-- **Keep a protected copy of the custody of a site.** Without the site secret or the issuer key, the build refuses with the
-  same errors. The library cannot make a new key for the same store.
-- A key of a TPM or an enclave has no copy, so the site depends on that hardware. To replace the host,
-  [move the site](export.md) while the old host works.
+- Keep a protected copy of the custody of a site. A key of a TPM or an enclave has no copy. To replace that host,
+  [move the site](export.md) while it works.
+- If a key is lost, [replace it](#replace-lost-keys).
 
 ## Hold a key of your own
 
@@ -151,6 +150,29 @@ rotation leaves one place for an emergency. `Error::Rotation(time)` gives the ea
 A route that verifies the message signatures of an agent itself can meet a new key. After `cose::Error::KeyId`, it calls
 `auth.reload_issuer()` and verifies again. The routes of the library do this for you.
 
+## Replace lost keys
+
+A site that lost its site secret or its issuer key, for example with its TPM, starts again with new keys. No person enrolls
+again.
+
+1. Stop each server of the store.
+2. Open the custody of the lost key on a new empty directory. No custody opens the key files of lost hardware.
+3. Call this one time, for example from a command of your server. Give the builder the settings of your site:
+
+   ```rust
+   Auth::builder("https://app.example", "Example")
+       .issuer(Arc::clone(&custody))
+       .replace_lost_keys(store, &custody, clock)
+       .await?;
+   ```
+
+   After an error or a crash, wait 30 seconds, and call it again. It continues.
+4. Start the servers with the new custody. Then do the steps for
+   [each new key](export.md#keys-that-stay-behind), as after a move.
+
+A new site secret changes the record of each account name and of each provider link. On PostgreSQL, plan 10 minutes for each
+million names. A new issuer key takes one commit. The audit log has the action `rsauthnz:site.keys.replace`.
+
 ## Supply a custody
 
 To keep keys in a key service or an HSM, implement [`Custody`](../../src/custody/mod.rs). Its documentation has an example
@@ -171,7 +193,7 @@ A custody future is `Send`, so it cannot wait for a `Promise` of a browser, such
 ## Errors
 
 The documentation of [`custody::Error`](../../src/custody/mod.rs) gives each error with its cause. These need an action of
-the operator. Never delete an item [of a site](#the-keys-of-a-site), because the site then cannot start.
+the operator. Never delete an item [of a site](#the-keys-of-a-site): the site then needs [new keys](#replace-lost-keys).
 
 | Error | Action |
 | --- | --- |

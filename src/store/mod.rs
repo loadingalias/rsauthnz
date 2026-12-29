@@ -233,10 +233,10 @@ pub enum Kind {
     /// its display name. It is an
     /// anchor of the account, and its absence shows that the account has no name.
     Account = 33,
-    /// A record of a site ([`crate::auth`]). The key record has the check value of the site secret, a key that the
-    /// secret derives, and the fingerprint of the issuer key, with the previous key of a rotation. A server whose secret
-    /// or issuer key differs refuses to start. After a move whose site secret stayed behind, another record keeps the
-    /// sealed key of the names ([`names_key`](crate::auth::names_key)). The stream record of a receiver of security events ([`crate::event`]) has
+    /// A record of a site ([`crate::auth`]). The check record has a value that the site secret derives, and the issuer
+    /// record names each issuer key ([`crate::auth::issuer`]). A server whose secret or issuer key differs refuses to
+    /// start. After a move whose site secret stayed behind, another record keeps the sealed key of the names
+    /// ([`names_key`](crate::auth::names_key)). The stream record of a receiver of security events ([`crate::event`]) has
     /// its configuration and its place in the audit log. The head of the log of receipts ([`crate::receipt`]) has the
     /// place of the last append in the audit log, the hashes of the tiles that are not complete, and the last checkpoint.
     Site = 34,
@@ -501,8 +501,9 @@ impl Kind {
     ///   ([`crate::receipt`]) reads the longer prefix of one position (17 bytes).
     ///
     /// A longer prefix of a kind starts with its shortest one, such as the bindings of one administrator (65 bytes) or
-    /// the intents of one operation. An authority export ([`crate::export::Exporter`]) reads each kind whole, with
-    /// the prefix of its byte alone, after the cut-over closed the store.
+    /// the intents of one operation. Two operations read a kind whole, with the prefix of its byte alone, while no server
+    /// serves: an authority export ([`crate::export::Exporter`]), and the replacement of a lost site secret
+    /// ([`replace_lost_keys`](crate::auth::Builder::replace_lost_keys)).
     #[must_use]
     pub const fn prefix_bytes(&self) -> Option<usize> {
         match self {
@@ -1047,7 +1048,7 @@ pub trait Store {
     /// another prefix. A prefix is the key of a kind alone, such as the prefix of the intent records ([`Kind::Intent`])
     /// that a worker reads after a crash. It can also be a kind and a 32-byte digest of an owner, such as the prefix of
     /// the administrator bindings of one local authority. The core reads no prefix shorter than
-    /// [`Kind::prefix_bytes`] of its kind, except an authority export, which reads each kind whole.
+    /// [`Kind::prefix_bytes`] of its kind, except the two operations that it names.
     fn range(
         &mut self,
         prefix: &Key,
@@ -1209,6 +1210,15 @@ pub(crate) async fn read_many<S: Store>(store: &mut S, keys: &[&Key]) -> Result<
         13..=16 => padded::<S, 16>(store, keys).await,
         _ => padded::<S, READ_KEYS_MAX>(store, keys).await,
     }
+}
+
+/// The records of `keys`, from one call of [`read_many`] for each [`READ_KEYS_MAX`] keys.
+pub(crate) async fn read_all<S: Store>(store: &mut S, keys: &[Key]) -> Result<Vec<Option<Record>>, S::Error> {
+    let mut records = Vec::with_capacity(keys.len());
+    for chunk in keys.chunks(READ_KEYS_MAX) {
+        records.extend(read_many(store, &chunk.iter().collect::<Vec<_>>()).await?);
+    }
+    Ok(records)
 }
 
 /// The records of the 1 to `N` keys of `keys` from one read of `N` keys.

@@ -20,7 +20,7 @@ use crate::crypto;
 use crate::id::{Action, Authority, AuthorityVersion, Id, Resource, Unit};
 use crate::limits::Limits;
 use crate::store::driver::record;
-use crate::store::{self, Kind, READ_KEYS_MAX, Record, Store};
+use crate::store::{self, Kind, Record, Store};
 use crate::transition::{self, Change, Dependency, Key, Proposal};
 
 /// The shortest period of a window.
@@ -168,16 +168,6 @@ pub(crate) fn write(key: Key, authority: &Id<Authority>, writes: u64, sum: u64, 
     }
 }
 
-/// The records of `keys`, from one store call for each [`READ_KEYS_MAX`] keys.
-pub(crate) async fn records<S: Store>(store: &mut S, keys: &[Key]) -> Result<Vec<Option<Record>>, Failure<S::Error>> {
-    let mut records = Vec::with_capacity(keys.len());
-    for chunk in keys.chunks(READ_KEYS_MAX) {
-        let chunk: Vec<&Key> = chunk.iter().collect();
-        records.extend(store::read_many(store, &chunk).await.map_err(Failure::Store)?);
-    }
-    Ok(records)
-}
-
 /// The charge of the cost of one operation to each budget that it uses, which a scope holds
 /// ([`Granted::charge`](crate::authz::Granted::charge)). Its proposal reads each window record and the replay floor,
 /// writes each new sum, and ends at the end of the first window that ends.
@@ -236,7 +226,8 @@ impl Charge {
         if bounds.is_empty() {
             return Ok(charge);
         }
-        let mut records = records(store, &keys).await?.into_iter();
+        let records = store::read_all(store, &keys).await.map_err(Failure::Store)?;
+        let mut records = records.into_iter();
         let floor = records.next().flatten().ok_or(Error::Restored)?;
         let floor_end = record::floor_end(&floor.data).ok_or(Error::Restored)?;
         let mut keys = keys.into_iter();

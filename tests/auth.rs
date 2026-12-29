@@ -14,6 +14,8 @@ mod credential;
 mod erasure;
 #[path = "support/held.rs"]
 mod held;
+#[path = "support/lost.rs"]
+mod lost;
 #[path = "support/person.rs"]
 mod person;
 #[path = "support/revocation.rs"]
@@ -37,7 +39,8 @@ use rsauthnz::custody::Custody;
 use rsauthnz::passkey::{Assertion, Response};
 use rsauthnz::recovery::Code;
 use rsauthnz::session::{IDENTIFIER_CHARS, Identifier, Opened};
-use rsauthnz::store::{Journal, Store};
+use rsauthnz::store::driver::TURN_PATIENCE;
+use rsauthnz::store::{Journal, Kind, Store};
 use rsauthnz::time::{Reading, ReadingSource};
 use rsauthnz::transition::Recovery;
 use rsauthnz_conformance::memory::{Memory, Schedule};
@@ -383,6 +386,62 @@ fn a_sign_in_on_one_server_advances_a_passkey_that_the_other_server_wrote_last()
 #[test]
 fn an_erasure_deletes_the_person_from_the_store_also_after_a_restore() {
     ready(erasure::journey(Memory::new(Schedule::None)));
+}
+
+/// Contract: the memory binding keeps the promises of the replacement of lost site keys.
+#[test]
+fn a_site_starts_again_after_the_loss_of_its_keys_also_after_a_restore() {
+    ready(lost::journey(Memory::new(Schedule::None)));
+}
+
+/// Contract: a replacement of a lost site secret that stops at any commit continues at the next call, also after a call with
+/// another custody. After each stop, a start refuses, or each person signs in and has one name record. That also holds for
+/// a server with the lost secret.
+#[test]
+fn a_replacement_of_a_lost_site_secret_continues_after_a_stop_at_any_commit() {
+    let names = Kind::Name.key(&[]).expect("a prefix");
+    for commits in 0.. {
+        let clock = Clock::new();
+        let mut store = Held::new(memory(&clock));
+        let [lost, first, second] = [(); 3].map(|()| Vault::default());
+        let server = |store: &Held<Memory>, custody: &Vault, seed| {
+            build(store.clone(), custody, &clock, 1, rsauthnz::auth::ADMISSION, seed)
+        };
+        let auth = server(&store, &lost, 1).expect("the site");
+        clock.advance(10);
+        ready(lost::sign_up_each(&auth));
+        let mut stops = 0;
+        for (seed, custody, commits) in [(2, &first, commits), (3, &second, commits), (4, &first, usize::MAX)] {
+            store.pass(commits);
+            let builder = Auth::builder(ORIGIN, "Example").random(ChaCha20Rng::from_seed([seed; 32]));
+            let run = builder.replace_lost_keys(store.clone(), custody, clock.reading());
+            let mut run: Pin<Box<dyn Future<Output = _>>> = Box::pin(run);
+            let done = poll(&mut run).map(|auth| drop(auth.expect("the replacement")));
+            drop(run);
+            store.open();
+            clock.advance(TURN_PATIENCE.as_secs() + 10);
+            let serves = [(custody, seed + 10), (&lost, seed + 20)].map(|(custody, seed)| {
+                let auth = match server(&store, custody, seed) {
+                    Ok(auth) => auth,
+                    Err(refused) => {
+                        assert_eq!(refused, Error::Secret, "after {commits} commits");
+                        return false;
+                    }
+                };
+                clock.advance(10);
+                ready(lost::keeps_each(&auth));
+                let page = NonZeroUsize::new(100).expect("a page");
+                let names = ready(store.range(&names, None, page)).expect("the names");
+                assert_eq!(names.len(), lost::PERSONS, "after {commits} commits");
+                true
+            });
+            assert!(done.is_none() || serves == [true, false], "after {commits} commits");
+            stops += usize::from(done.is_none());
+        }
+        if stops == 0 {
+            break;
+        }
+    }
 }
 
 /// Contract: the memory binding keeps the promise of the revocation of an agent that asks.

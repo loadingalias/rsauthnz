@@ -289,7 +289,9 @@ pub struct Keys {
     /// The HMAC-SHA256 key of the sign-in, activation, and recovery challenges. A new key ends each open challenge.
     pub challenges: [u8; 32],
     /// The HMAC-SHA256 key of the account names and the provider identities in the keys of their records. A copy of the
-    /// store with no key cannot test a guessed name. Never change it: another key finds no account by its name.
+    /// store with no key cannot test a guessed name. Never change it: another key finds no account by its name. Only the
+    /// replacement of a lost site secret changes it, with each record
+    /// ([`replace_lost_keys`](crate::auth::Builder::replace_lost_keys)).
     pub names: [u8; 32],
 }
 

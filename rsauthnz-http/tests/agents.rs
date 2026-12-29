@@ -414,14 +414,19 @@ impl Site {
         let options = self.post(&mut browser, "/sign-up/options", body.as_bytes());
         let json = Registration::new(passkey, RP_ID, ORIGIN, authenticator::challenge(options.as_bytes())).json();
         self.post(&mut browser, "/sign-up/finish", &json);
+        let handle = self.handle(name);
+        self.sign_in(&mut browser, passkey, handle);
+        (browser, handle)
+    }
+
+    /// The user handle of the account with the name `name`.
+    fn handle(&self, name: &str) -> [u8; 32] {
         let auth = self.routes.auth();
         let account = ready(
             auth.relying_party()
                 .find(&mut auth.store(), &Name::new(name).expect("a name")),
         );
-        let handle = account.expect("a read").expect("the account").handle().to_bytes();
-        self.sign_in(&mut browser, passkey, handle);
-        (browser, handle)
+        account.expect("a read").expect("the account").handle().to_bytes()
     }
 
     /// Signs in with `passkey` of the account with the user handle `handle`.

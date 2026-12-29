@@ -38,6 +38,8 @@
 //!   One signature covers many commits, and no commit waits for it.
 //! - **Moves.** A site moves to another store with [`Auth::export`] and [`Builder::import`]. A site key that cannot
 //!   leave its custody stays behind, and the destination makes a new one with no person.
+//! - **Lost keys.** A site starts again after the loss of its site secret or its issuer key, with one call and no person
+//!   ([`Builder::replace_lost_keys`]).
 //! - **Sessions.** The default policy is the AAL2 time of NIST SP 800-63B-4 ([`Policy::AAL2`]).
 //! - **Expiry.** At most once in each [`EXPIRY_INTERVAL`], the next request that takes a driver first runs one expiry
 //!   pass, which removes at most [`EXPIRY_BATCH`] ended records of each kind. Then it runs one commit of the deletion
@@ -734,8 +736,9 @@ impl Builder {
     ///
     /// - [`Error::Clock`] if a reading of `clock` has no bound.
     /// - [`Error::Random`] with no root generator on a target with no source of the operating system.
-    /// - [`Error::Custody`] if the custody refuses the secret, and [`Error::Secret`] if the store holds the check value
-    ///   of another secret.
+    /// - [`Error::Custody`] if a custody refuses its key. [`Error::Secret`] if the store holds the check value of another
+    ///   secret, and [`Error::Issuer`] if the custody of the issuer does not hold the key that signs. For a key that is
+    ///   lost, use [`Builder::replace_lost_keys`].
     /// - [`Error::Passkey`] and [`Error::Session`] for a value of the builder that they refuse, such as an origin that
     ///   is not the relying party ID or a subdomain of it.
     /// - [`Error::Profile`] if the store declares a binding that the core refuses, and [`Error::Driver`] if a driver
@@ -842,6 +845,10 @@ impl Builder {
                 turn: None,
             };
             start(&mut driven, now).await?;
+            if index == 0 && self.moved.lost && self.moved.names.is_none() {
+                // Before the other drivers start, because each running driver reads each journal entry of the pages.
+                moves::rekey(&mut driven, &form, &check, &rp, now).await?;
+            }
             free.push(driven);
         }
         let first = free.first_mut().expect("the pool has at least one driver");
@@ -1096,13 +1103,22 @@ fn serving<E>(status: Status) -> Result<(), Error<E>> {
     }
 }
 
+/// The keys of the records of the site of `form`: the check value of its secret, the key of the names after a move, and the
+/// issuer record.
+fn site_records(form: &[u8]) -> [Key; 3] {
+    [
+        Kind::Site.hash_key(&crate::crypto::sha256(form)),
+        Kind::Site.hash_key(&crate::crypto::sha256_parts(&[NAMES_FORM.as_bytes(), form])),
+        issuer::Keys::key(form),
+    ]
+}
+
 /// Checks the keys of the site of `form` in the store: the check value `check` of the site secret, and the issuer
 /// record when the site has the issuer custody `issuer`. It writes each record that the store does not hold: the first
-/// issuer record names the first key of the site ([`issuer_key`]), which the custody opens or makes. After a move whose
-/// site key stayed behind in the custody of the source (`moved`), it writes the check value of the new secret and the key
-/// of the names under the seal of that secret, or it rotates the issuer key: the key that stayed behind verifies only
-/// pinned credentials. The key of the names of such a record replaces the key of `rp`, which the site secret derived.
-/// Gives the issuer record.
+/// issuer record names the first key of the site ([`issuer_key`]), which the custody opens or makes. When `moved` has the
+/// names key of a move, it writes the check value of the new secret and that key under the seal of the secret. That key
+/// then replaces the key of `rp`, which the site secret derived. When `moved` replaces the lost keys, it rotates an issuer
+/// key that the custody does not hold: the earlier key verifies only pinned credentials. Gives the issuer record.
 #[expect(
     clippy::too_many_arguments,
     reason = "the build passes each part of the site to one start"
@@ -1119,16 +1135,15 @@ async fn site<S: Store + Journal>(
 ) -> Result<Option<issuer::Keys>, Error<<S as Store>::Error>> {
     let limits = rp.limits;
     let seal = rp.seal.clone().ok_or(Error::Secret)?;
-    let check_key = Kind::Site.hash_key(&crate::crypto::sha256(form));
-    let names_key = Kind::Site.hash_key(&crate::crypto::sha256_parts(&[NAMES_FORM.as_bytes(), form]));
-    let issuer_key = issuer::Keys::key(form);
+    let [check_key, names_key, issuer_key] = site_records(form);
+    let action = if moved.lost { moves::REPLACE } else { "site.keys" };
     for _ in 0..SITE_ATTEMPTS {
         let [held, held_names, named] = driven
             .store
             .read_keys([&check_key, &names_key, &issuer_key])
             .await
             .map_err(Error::Store)?;
-        let audit = Audit::of(Principal::Workload(site_id()), "site.keys", now);
+        let audit = Audit::of(Principal::Workload(site_id()), action, now);
         let operation = OperationId::random(&mut driven.random);
         let mut proposal = Proposal::new(operation, audit, &Value::Bytes(check_key.as_bytes()), limits)?;
         let mut plan = Plan::default();
@@ -1165,36 +1180,23 @@ async fn site<S: Store + Journal>(
                 let key = custody.key(id, crate::crypto::Algorithm::default(), random);
                 key.await.map_err(Error::Custody)
             };
-            keys = Some(match read.signing(now) {
-                None => {
-                    let first = issuer::Keys::first(&key(first).await?);
-                    first.write(
-                        issuer_key.clone(),
-                        &site_id(),
-                        &mut proposal,
-                        &mut plan,
-                        &mut driven.driver,
-                    )?;
-                    first
+            let (named, changed) = match read.signing(now) {
+                None => (issuer::Keys::first(&key(first).await?), true),
+                Some(signing) if key(signing.id()).await?.public_key() == signing.public_key() => (read, false),
+                // A server with another custody refuses.
+                Some(_) => {
+                    let next = read.next_id().filter(|_| moved.lost).ok_or(Error::Issuer)?;
+                    let rotation: [(&str, &dyn fmt::Display); 2] =
+                        [("authority", &rp.authority), ("rotation", &"emergency")];
+                    proposal.event(Type::IssuerRotated, &rotation);
+                    (read.moved(&key(next).await?, now)?, true)
                 }
-                Some(_) if moved.issuer => {
-                    let next = read.next_id().ok_or(Error::Issuer)?;
-                    let moved = read.moved(&key(next).await?, now)?;
-                    moved.write(
-                        issuer_key.clone(),
-                        &site_id(),
-                        &mut proposal,
-                        &mut plan,
-                        &mut driven.driver,
-                    )?;
-                    moved
-                }
-                Some(signing) => {
-                    // The custody must hold the key that signs now: a server with another custody refuses.
-                    (key(signing.id()).await?.public_key() == signing.public_key()).ok_or(Error::Issuer)?;
-                    read
-                }
-            });
+            };
+            if changed {
+                let key = issuer_key.clone();
+                named.write(key, &site_id(), &mut proposal, &mut plan, &mut driven.driver)?;
+            }
+            keys = Some(named);
         }
         if proposal.changes().is_empty() {
             return Ok(keys);
@@ -1888,12 +1890,12 @@ pub enum Error<E> {
     /// child.
     Fork,
     /// The store holds the check value of another site secret: another custody, or a new secret. Use the custody of the
-    /// site.
+    /// site. Only when its secret is lost, use [`Builder::replace_lost_keys`], and call it again after a run that did not
+    /// complete.
     Secret,
     /// The custody of the issuer does not hold the key that the issuer record names, or the record has no valid form:
-    /// another custody of the issuer, or a new key. Use the custody of the issuer: each server of a site shares it. A
-    /// rotation changes the key ([`Auth::rotate_issuer`]), and so does the import of a move whose issuer key stayed
-    /// behind ([`Builder::import`]).
+    /// another custody of the issuer, or a new key. Use the custody of the issuer: each server of a site shares it. Only
+    /// when its key is lost, use [`Builder::replace_lost_keys`].
     Issuer,
     /// A routine rotation of the issuer key refuses before this time, as the time since the Unix epoch: a next key
     /// waits for its start, or the issuer record holds its bound of keys and its earliest key ends then
@@ -2064,8 +2066,14 @@ impl<E: fmt::Display> fmt::Display for Error<E> {
             Self::Clock => f.write_str("a reading of the clock has no bound"),
             Self::Random => f.write_str("this target has no random source of the operating system"),
             Self::Fork => f.write_str("this process is a copy that a fork made"),
-            Self::Secret => f.write_str("the store holds the check value of another site secret"),
-            Self::Issuer => f.write_str("the custody of the issuer does not hold the key of the issuer record"),
+            Self::Secret => f.write_str(
+                "the store has the check value of another site secret: use the custody of the site, or \
+                 `Builder::replace_lost_keys` for a lost secret",
+            ),
+            Self::Issuer => f.write_str(
+                "the custody of the issuer does not hold the key of the issuer record: use the custody of the issuer, or \
+                 `Builder::replace_lost_keys` for a lost key",
+            ),
             Self::Rotation(time) => write!(
                 f,
                 "the issuer record has no place for a rotation before {}",

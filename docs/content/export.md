@@ -80,7 +80,8 @@ Never open the source again after `finish` succeeded. Two sites would then serve
 ## Keys that stay behind
 
 A key of a Secure Enclave or a TPM cannot leave its hardware. The report names it, and the destination makes a new key with
-no action of a person. The same occurs when the custody of the destination accepts no key. Then you do these steps:
+no action of a person. The same occurs when the custody of the destination accepts no key. A key service that both ends use
+keeps its issuer key. After a new key, do these steps:
 
 | Key | What you do |
 | --- | --- |
@@ -102,7 +103,6 @@ After an error, start the export or the import again. An import needs another ne
 | `RecordBytes` | Give both builders the `limits` of the site |
 | `Floor` | Correct the clock of the destination. It is not after the time of the export |
 | `Occupied`, `Started` | Use a new store |
-| `auth::Error::Rotation` | The site has the most issuer keys. Open the source again, and wait for the end of an earlier key |
 
 ## Without `Auth`
 

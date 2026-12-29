@@ -594,8 +594,9 @@ fn session_assertions_keep_their_audience_generation_and_deadline_across_rotatio
 /// Contract: a move that stops after its cut-over keeps the store closed, until the operator opens it again. Then the
 /// site moves with one call on each side, three times. The first custody seals the site secret to the destination. The
 /// second keeps it, as a custody of a Secure Enclave does, so the secret stays behind, and the destination makes a new
-/// one. The third seals that new one. After each move, the session of a browser serves, its passkey signs in, and its
-/// name and its recovery code give the options of a recovery.
+/// one. The third seals that new one. At the end, the site loses its keys, and it replaces them. After each move and after
+/// the replacement, the session of a browser serves, its passkey signs in, and its name and its recovery code give the
+/// options of a recovery.
 #[test]
 fn a_moved_site_keeps_each_passkey_session_and_recovery_code() {
     use rsauthnz::auth::{Error, site_secret};
@@ -607,7 +608,13 @@ fn a_moved_site_keeps_each_passkey_session_and_recovery_code() {
         std::fs::create_dir(&dir).expect("a custody directory");
         core::mem::DropGuard::new(dir, |path| std::fs::remove_dir_all(path).expect("remove test custody"))
     };
-    let dirs = [dir("source"), dir("first"), dir("second"), dir("third")];
+    let dirs = [
+        dir("source"),
+        dir("first"),
+        dir("second"),
+        dir("third"),
+        dir("replaced"),
+    ];
     let custody = |dir: &std::path::Path| FileCustody::open(dir, Isolation::User).expect("a custody");
     let seconds = Arc::new(AtomicU64::new(1_800_000_000));
     let clock = {
@@ -653,6 +660,19 @@ fn a_moved_site_keeps_each_passkey_session_and_recovery_code() {
     site.routes = Routes::new(ready(build).expect("the source again")).expect("the routes");
     assert_eq!(site.send(&mut laptop, "GET", "/session", b"").status(), StatusCode::OK);
 
+    let mut serves = |auth| {
+        // The first sign-in challenge comes after the replay floor of the activation.
+        seconds.fetch_add(10, Ordering::SeqCst);
+        let site = Site {
+            routes: Routes::new(auth).expect("the routes"),
+            seconds: Arc::clone(&seconds),
+        };
+        assert_eq!(site.send(&mut laptop, "GET", "/session", b"").status(), StatusCode::OK);
+        site.sign_in(&mut phone, &passkey, handle);
+        let recovery = format!(r#"{{"name":"alice","code":"{code}"}}"#);
+        site.post(&mut Browser::default(), "/recover/options", recovery.as_bytes());
+        site
+    };
     let sources: [Box<dyn Custody>; 3] = [
         Box::new(custody(&dirs[0])),
         Box::new(Kept(custody(&dirs[1]))),
@@ -680,15 +700,9 @@ fn a_moved_site_keeps_each_passkey_session_and_recovery_code() {
             ready(import.read(part)).expect("the import takes the part");
         }
         let (auth, _) = ready(import.finish(clock.clone())).expect("the destination");
-        // The first sign-in challenge comes after the replay floor of the activation.
-        seconds.fetch_add(10, Ordering::SeqCst);
-        site = Site {
-            routes: Routes::new(auth).expect("the routes"),
-            seconds: Arc::clone(&seconds),
-        };
-        assert_eq!(site.send(&mut laptop, "GET", "/session", b"").status(), StatusCode::OK);
-        site.sign_in(&mut phone, &passkey, handle);
-        let recovery = format!(r#"{{"name":"alice","code":"{code}"}}"#);
-        site.post(&mut Browser::default(), "/recover/options", recovery.as_bytes());
+        site = serves(auth);
     }
+    let next = custody(&dirs[4]);
+    let replaced = builder(5, &dirs[4]).replace_lost_keys(site.routes.auth().store(), &next, clock.clone());
+    serves(ready(replaced).expect("the site with new keys"));
 }

@@ -1,16 +1,33 @@
-//! The move of the site of an [`Auth`] to another store and custody, with one call on each side ([`crate::export`]).
+//! The move of the site of an [`Auth`] to another store and custody, with one call on each side ([`crate::export`]), and
+//! the replacement of the site keys that are lost ([`Builder::replace_lost_keys`]).
 
+use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::fmt;
+use core::num::NonZeroUsize;
 
 use super::issuer::Issuer;
-use super::{Auth, Builder, Error, IssuerCustody, Slot, names_key, site_secret};
+use super::pool::Driven;
+use super::{Auth, Builder, Error, IssuerCustody, SITE_ATTEMPTS, Slot, names_key, site_id, site_records, site_secret};
+use crate::account::Rekeyed;
+use crate::cbor::Value;
 use crate::clear::cleared;
 use crate::custody::{self, Custody, Handle, Item, KeyId, Recipient, Sealed};
 use crate::export::{self, Exporter, Importer, Report};
-use crate::store::driver::{self, Driver, Status};
-use crate::store::{Journal, Store};
+use crate::id::{AuthorityVersion, Principal};
+use crate::passkey::RelyingParty;
+use crate::store::driver::{self, Driver, Plan, Status};
+use crate::store::journal::Role;
+use crate::store::{self, Journal, Kind, Store};
 use crate::time::Reading;
+use crate::transition::{Audit, Dependency, Key, OperationId, Outcome, Proposal, Recovery};
+
+/// The audit action of a commit that replaces a site key.
+pub(super) const REPLACE: &str = "site.keys.replace";
+
+/// The most name records of one commit of a replacement, which the default of `Limits::dependencies` permits. The bytes
+/// of the owner turns of a commit grow with the square of this number.
+const PAGE_MAX: usize = 63;
 
 impl<S: Store + Journal + Clone> Auth<S> {
     /// The export of the site to the recipient `to` of the destination custody ([`Custody::recipient`]), with the site
@@ -221,6 +238,42 @@ impl<S: Store + Journal + Clone> Export<'_, S> {
 }
 
 impl Builder {
+    /// Builds the `Auth` of a site whose site secret or issuer key is lost, such as with the hardware of a TPM. It replaces
+    /// each key that its custody does not hold, and then it builds as [`Builder::build`] does. When each custody holds its
+    /// key, it only builds.
+    ///
+    /// 1. Stop each server of the store.
+    /// 2. Give the site a custody that keeps its keys, such as a [`FileCustody`](custody::FileCustody) on a new empty
+    ///    directory.
+    /// 3. Call this once. After an error or a crash, call it again after 30 seconds ([`driver::TURN_PATIENCE`]): it
+    ///    continues. Until it completes, each build refuses with [`Error::Secret`] or [`Error::Issuer`].
+    /// 4. Start the servers with [`Builder::build`].
+    ///
+    /// No person enrolls again: each passkey, session, recovery code, provider link, CLI, and agent stays. What changes is
+    /// what a move changes whose keys stayed behind ([`Builder::import`]), and each grant of a provider API ends. The
+    /// audit action is `rsauthnz:site.keys.replace`.
+    ///
+    /// Cost class: [`Mutate`](crate::limits::Class::Mutate). For a lost site secret, one pass over the names and the
+    /// provider links of the site, with two commits for each page of 63 names or of 21 links. Then the build.
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`Builder::build`]. [`Error::Driver`] and [`Error::Outcome`] for a commit that refuses, such as for a
+    /// server that still runs.
+    pub async fn replace_lost_keys<S, C>(
+        mut self,
+        store: S,
+        custody: &dyn Custody,
+        clock: C,
+    ) -> Result<Auth<S>, Error<<S as Store>::Error>>
+    where
+        S: Store + Journal + Clone,
+        C: Fn() -> Reading + Send + Sync + 'static,
+    {
+        self.moved.lost = true;
+        self.build(store, custody, clock).await
+    }
+
     /// The import of the stream of a move ([`Auth::export`]) into `store`, which no start opened, under the issuer key
     /// with the fingerprint `pin` ([`Export::fingerprint`]). `custody` is the custody of the site secret. It and the
     /// custody of the issuer ([`Builder::issuer`]) hold the secret `with` of the recipient of the export, so both keep
@@ -230,8 +283,9 @@ impl Builder {
     /// of the destination cannot take ([`custody::Error::Bound`]), such as a custody of a Secure Enclave. For a site
     /// secret, the custody makes a new one, and the build writes its check value. The build also keeps the key of the
     /// names of the stream, under the seal of the new secret, so each account keeps its name. Each session and each
-    /// recovery code needs no site key, so each one serves. For an issuer key, the custody of the issuer makes a new one, and the build rotates to it. The key
-    /// of the stream then verifies each CLI and agent credential that it signed, until that credential ends.
+    /// recovery code needs no site key, so each one serves. For an issuer key, the custody of the issuer makes a new one,
+    /// and the build rotates to it. The key of the stream then verifies each CLI and agent credential that it signed,
+    /// until that credential ends. A custody that both sites share, such as a key service, keeps its issuer key.
     ///
     /// Cost class: [`Parse`](crate::limits::Class::Parse).
     #[must_use]
@@ -341,13 +395,13 @@ impl<S: Store + Journal + Clone + crate::store::Import> Import<'_, S> {
             }
         }
         for id in checked.report().stayed.iter().map(|(id, _)| *id).chain(kept) {
+            self.builder.moved.lost = true;
             if id == self.secret {
                 let names = names.ok_or(Error::Export(export::Error::Keys))?;
                 let secret = self.custody.secret(self.with, &mut random).await?;
                 self.builder.moved.names = Some(cleared(|| names.open(&secret))?);
             } else {
                 self.builder.issuer.as_ref().ok_or(Error::NoIssuer)?;
-                self.builder.moved.issuer = true;
             }
         }
         let activation = |driver: &mut Driver| driver.import(&checked, now);
@@ -365,14 +419,101 @@ impl<S: Store + Journal + Clone + crate::store::Import> Import<'_, S> {
     }
 }
 
-/// The site keys of a move that stayed behind in the custody of the source ([`Builder::import`]). The build of the
-/// destination recovers each one.
+/// The site keys that the build replaces: those that stayed behind in a move ([`Builder::import`]), or that are lost
+/// ([`Builder::replace_lost_keys`]).
 #[derive(Debug, Default)]
 pub(super) struct Moved {
-    /// The site secret stayed behind: the custody makes a new one, and the build writes its check value and this key of
-    /// the names, which the earlier secret derived.
+    /// The build replaces each key that its custody does not hold. It writes the check value of a new site secret, and it
+    /// rotates to a new issuer key, as an emergency rotation whose time of compromise is the build.
+    pub(super) lost: bool,
+    /// The key of the names of a move, which the earlier site secret derived. With none, the build gives each record its
+    /// key under the new secret ([`rekey`]).
     pub(super) names: Option<rscrypto::SecretVec>,
-    /// The issuer key that signs stayed behind: the build rotates to a new key of the custody, as an emergency rotation
-    /// whose time of compromise is the import.
-    pub(super) issuer: bool,
+}
+
+/// Replaces the lost site secret in the store of `driven` with the secret of `rp`, whose check value is `check`. The lost
+/// secret gave the key of each name record and of each provider link, so each one gets its key under the new secret. With
+/// the check value `check` in the store, it does nothing.
+///
+/// First the store gets the check value with one more byte, so each start refuses until the last commit, also one with the
+/// lost secret. Each commit reads that record at its version, so of two runs only the last one can commit. A page commits
+/// its new records and then ends the earlier ones. A run after a crash goes over the pages again, and it finds each new
+/// record.
+pub(super) async fn rekey<S: Store + Journal + Clone>(
+    driven: &mut Driven<S>,
+    form: &[u8],
+    check: &[u8; 32],
+    rp: &RelyingParty,
+    now: Reading,
+) -> Result<(), Error<<S as Store>::Error>> {
+    let mut store = driven.store.clone();
+    let [check_key, names_key, _] = site_records(form);
+    let [held, names] = store.read_keys([&check_key, &names_key]).await.map_err(Error::Store)?;
+    let Some(held) = held.filter(|held| *held.data != *check) else {
+        return Ok(());
+    };
+    let mut commit =
+        async |fence: &AuthorityVersion, writes: &[(Key, Role, Box<[u8]>)], ends: &[(Key, AuthorityVersion)]| {
+            for _ in 0..SITE_ATTEMPTS {
+                let audit = Audit::of(Principal::Workload(site_id()), REPLACE, now);
+                let operation = OperationId::random(&mut driven.random);
+                let mut proposal = Proposal::new(operation, audit, &Value::Bytes(check_key.as_bytes()), rp.limits)?;
+                proposal.read(Dependency::Version(check_key.clone(), fence.clone()))?;
+                let mut plan = Plan::default();
+                let version = driven.driver.allocate_after(Some(fence))?.version(site_id());
+                for (key, role, data) in writes {
+                    let previous = (*key == check_key).then_some(fence);
+                    proposal.write(key.clone(), previous, version.clone(), None, data.clone())?;
+                    plan.replaced.extend(previous.map(|_| key.clone()));
+                    plan.anchors.push((key.clone(), role.clone()));
+                }
+                for (key, version) in ends {
+                    proposal.end(key.clone(), version.clone())?;
+                }
+                match driven.driver.commit(&mut driven.store, proposal, plan, now).await? {
+                    Outcome::Accepted(_) => return Ok(version),
+                    // The driver now gives a version above each one that an earlier run ended.
+                    Outcome::Conflict => {}
+                    outcome => return Err(Error::Outcome(outcome.recovery().unwrap_or(Recovery::Restart))),
+                }
+            }
+            Err(Error::Outcome(Recovery::Restart))
+        };
+    // A restore keeps an anchor, so no snapshot from before the loss brings the check value of the lost secret back.
+    let checked = |data: &[u8]| [(check_key.clone(), Role::Authority(site_id()), data.into())];
+    let waits = [check.as_slice(), &[0]].concat();
+    let mut fence = held.version;
+    if *held.data != *waits {
+        // The lost secret also seals the key of the names of an earlier move.
+        let names = names.map(|record| (names_key, record.version));
+        fence = commit(&fence, &checked(&waits), names.as_slice()).await?;
+    }
+    // A row of the names is one record. A row of the links has the link, its pair, and its grant.
+    for (kind, width) in [(Kind::Name, 1), (Kind::AccountLink, 3)] {
+        let rows = rp.limits.dependencies.saturating_sub(1).min(PAGE_MAX) / width;
+        let rows = NonZeroUsize::new(rows).unwrap_or(NonZeroUsize::MIN);
+        let all = kind.key(&[]).expect("the key of a kind alone is valid");
+        let mut after = None;
+        loop {
+            let page = store.range(&all, after.as_ref(), rows).await.map_err(Error::Store)?;
+            let Some((last, _)) = page.last() else { break };
+            after = Some(last.clone());
+            let Rekeyed { writes, ends } = match kind {
+                Kind::Name => rp.rekey_names(&mut store, page).await?,
+                _ => rp.rekey_links(&mut store, page).await?,
+            };
+            let keys: Vec<Key> = writes.keys().cloned().collect();
+            let made = store::read_all(&mut store, &keys).await.map_err(Error::Store)?;
+            let new = writes.into_iter().zip(made).filter(|(_, made)| made.is_none());
+            let new: Vec<_> = new.map(|((key, (role, data)), _)| (key, role, data)).collect();
+            if !new.is_empty() {
+                commit(&fence, &new, &[]).await?;
+            }
+            if !ends.is_empty() {
+                commit(&fence, &[], &ends).await?;
+            }
+        }
+    }
+    commit(&fence, &checked(check), &[]).await?;
+    Ok(())
 }

@@ -139,8 +139,7 @@ async fn main() -> Result<(), Box<dyn core::error::Error>> {
 1. Use an HTTPS origin, such as `https://www.app.example`. Passkeys belong to its host for good. If you can
    move the site to another subdomain later, [choose the domain](passkeys.md#choose-the-domain) first.
 2. Replace `Memory` with a store that keeps its records, such as [PostgreSQL](postgresql.md).
-3. Keep the custody on protected storage, and [keep a copy of it](custody.md#the-keys-of-a-site). Without the site secret, the
-   site cannot start again.
+3. Keep the custody on protected storage, and [keep a copy of it](custody.md#the-keys-of-a-site).
 4. Put a server in front that limits the connections of a client, and set the
    [limits of the site](admission.md#set-the-limits-of-an-auth).
 5. If only invited people can join, call `.sign_up(SignUp::InvitationOnly)`, and

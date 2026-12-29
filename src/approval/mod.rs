@@ -94,7 +94,7 @@ use crate::authz::{self, Granted, Policy};
 use crate::cbor::{self, Value};
 use crate::crypto::{self, Algorithm, Primitive};
 use crate::event;
-use crate::grant::{self, Grant, Grants, budget};
+use crate::grant::{self, Grant, Grants};
 use crate::id::{
     Action, Agent, Audience, Authority, AuthorityVersion, Human, Id, Principal, Resource, permissions_from_cbor,
     permissions_to_cbor,
@@ -1047,7 +1047,8 @@ impl Approvals {
             let (agent, ..) = placed.holder();
             keys.extend([agents.agent_key(agent), grant::key(authority, owner, agent)]);
         }
-        let mut records = budget::records(store, &keys).await?.into_iter();
+        let records = store::read_all(store, &keys).await.map_err(Failure::Store)?;
+        let mut records = records.into_iter();
         let anchor = records.next().flatten();
         let mut ended = Vec::new();
         for (placed, version) in placed {

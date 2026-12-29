@@ -871,7 +871,7 @@ impl Grants {
             moved,
         } = revising;
         if let Some(previous) = previous.as_ref().filter(|_| !moved.is_empty()) {
-            let records = budget::records(store, &moved).await?;
+            let records = store::read_all(store, &moved).await.map_err(Failure::Store)?;
             for (key, record) in moved.into_iter().zip(records) {
                 let Some(record) = record else {
                     proposal.read(Dependency::Absent(key))?;
@@ -1214,7 +1214,8 @@ impl Grants {
             }
             entries.push((agent, route, grant));
         }
-        let mut records = budget::records(store, &keys).await?.into_iter();
+        let records = store::read_all(store, &keys).await.map_err(Failure::Store)?;
+        let mut records = records.into_iter();
         let anchor = records.next().flatten();
         let mut agents = Vec::new();
         for (agent, route, mut grant) in entries {

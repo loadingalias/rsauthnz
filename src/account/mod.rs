@@ -77,6 +77,7 @@ pub use erasure::{ENDS_MAX, Records};
 pub use link::{LINKS_MAX, Link};
 
 use alloc::boxed::Box;
+use alloc::collections::BTreeMap;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::fmt;
@@ -767,6 +768,16 @@ fn key_hash(key: &Key) -> [u8; 32] {
     *key.as_bytes()
         .last_chunk()
         .expect("each of these keys ends with a hash")
+}
+
+/// The records of one page of names or of provider links under another key of the names
+/// ([`Keys::names`](passkey::Keys::names)).
+#[derive(Default)]
+pub(crate) struct Rekeyed {
+    /// Each new record, with its role and its data.
+    pub(crate) writes: BTreeMap<Key, (Role, Box<[u8]>)>,
+    /// Each earlier record. End it after the commit of the new ones, so an account always has its name and its way in.
+    pub(crate) ends: Vec<(Key, AuthorityVersion)>,
 }
 
 /// The cause of a refused [`Fresh::check`].

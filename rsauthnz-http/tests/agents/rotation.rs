@@ -88,6 +88,27 @@ impl World {
         let (cli, laptop, credential) = &self.cli;
         server.call(cli, laptop, credential)
     }
+
+    /// The site after the loss of both its keys, with new keys in the custody of the directory of `name`. First, a start
+    /// with that custody refuses and names the operation.
+    fn replaced(&self, name: &str) -> Site {
+        let dir = directory(name);
+        std::fs::create_dir(&dir).expect("a directory");
+        let custody = Arc::new(FileCustody::open(&dir, Isolation::User).expect("a custody"));
+        let (store, clock) = (self.site.routes.auth().store(), clock(&self.site.seconds));
+        let build = |seed| builder(seed, Arc::clone(&custody));
+        let refused = ready(build(3).build(store.clone(), &*custody, clock.clone())).map(drop);
+        let refused = refused.expect_err("a start with another custody").to_string();
+        assert!(refused.contains("`Builder::replace_lost_keys`"), "{refused}");
+        let auth = ready(build(4).replace_lost_keys(store, &*custody, clock));
+        // Each signature of an agent comes after the replay floor of the start.
+        self.site.advance(60);
+        Site {
+            routes: Routes::new(auth.expect("the site with new keys")).expect("the routes"),
+            seconds: Arc::clone(&self.site.seconds),
+            dir,
+        }
+    }
 }
 
 /// The `kid` of the protected bucket of the credential `credential`.
@@ -281,8 +302,33 @@ fn unknown_kid_values_read_the_issuer_record_at_most_once_each_second() {
     assert_eq!(world.signed(&world.peer, &new, 53), Ok(()));
 }
 
+/// Contract: after the loss of the site secret and the issuer key, the site starts again with new keys. The passkey, the
+/// session, the recovery code, the CLI, and the agent of a person work as before.
+#[test]
+fn a_site_starts_again_after_the_loss_of_its_keys() {
+    let mut world = World::new("keys-lost");
+    let code = world.site.recovery_code(&mut world.browser);
+    let site = world.replaced("keys-replaced");
+    let (status, session) = site.send(&mut world.browser, "GET", "/session", b"");
+    assert_eq!(status, StatusCode::OK, "{session}");
+    assert_eq!(world.call(&site), Ok(()));
+    assert_eq!(world.signed(&site, &world.credential, 1), Ok(()));
+    let new = world.reissue(&site, 6);
+    assert_ne!(kid(&new), kid(&world.credential));
+    assert_eq!(world.signed(&site, &new, 2), Ok(()));
+    let handle = site.handle("alice");
+    site.sign_in(
+        &mut Browser::default(),
+        &Passkey::new(Algorithm::Ed25519, -8, 1),
+        handle,
+    );
+    let recovery = format!(r#"{{"name":"alice","code":"{code}"}}"#);
+    site.post(&mut Browser::default(), "/recover/options", recovery.as_bytes());
+}
+
 /// Contract: a routine rotation keeps one place of the record for an emergency rotation, and at the bound it names the
-/// earliest end of a key of the record. Then an emergency rotation takes the last place.
+/// earliest end of a key of the record. Then an emergency rotation takes the last place. A site that then loses its keys
+/// starts again at once: the first key leaves the record.
 #[test]
 fn a_rotation_at_the_bound_of_the_record_names_the_earliest_free_place() {
     let world = World::new("rotation-bound");
@@ -303,6 +349,7 @@ fn a_rotation_at_the_bound_of_the_record_names_the_earliest_free_place() {
         world.rotate(Rotation::Emergency { compromise }),
         Err(auth::Error::Rotation(_))
     ));
+    world.replaced("rotation-bound-lost");
 }
 
 /// Contract: a site whose issuer key is in the Secure Enclave of this Mac rotates it with a routine rotation. The

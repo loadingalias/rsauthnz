@@ -95,8 +95,8 @@ pub struct Entry {
     from: Duration,
     /// The time from which no artifact of the key is valid, in whole seconds, or `None` while it signs or can sign.
     until: Option<Duration>,
-    /// The key stayed behind in a move: it verifies only a credential that a record pins, the credential of a CLI
-    /// binding or of an agent identity, and no bearer token.
+    /// The key is lost, or it stayed behind in a move: it verifies only a credential that a record pins, the credential
+    /// of a CLI binding or of an agent identity, and no bearer token.
     pinned: bool,
 }
 
@@ -162,8 +162,8 @@ impl Keys {
     }
 
     /// The keys of the record `record`, `["rsauthnz.site.issuer.2", [[id, public, from, until, pinned], ...]]` with
-    /// each time in whole seconds, `until` null while the key signs or can sign, and `pinned` true for a key that stayed
-    /// behind in a move, or an empty record for no record. `None` for another form within `limits`.
+    /// each time in whole seconds, `until` null while the key signs or can sign, and `pinned` true for a key that is lost
+    /// or that stayed behind in a move, or an empty record for no record. `None` for another form within `limits`.
     pub(super) fn read(record: Option<&Record>, limits: Limits) -> Option<Self> {
         let Some(record) = record else {
             return Some(Self::default());
@@ -329,11 +329,15 @@ impl Keys {
         Ok(Rotated { keys, gone, retired })
     }
 
-    /// The record of a move whose key that signs stayed behind in the custody of the source: the new key `new` signs at
-    /// once, and the key that stayed behind verifies only pinned credentials until one CLI lifetime after `now`. It
-    /// joins no retired set: the key is not compromised, and the closed source signs nothing more.
-    pub(super) fn moved<E>(&self, new: &Handle, now: Reading) -> Result<Self, Error<E>> {
+    /// The record after the loss of the key that signs, or after a move that left it in the custody of the source: the new
+    /// key `new` signs at once, and the earlier key verifies only pinned credentials until one CLI lifetime after `now`.
+    /// It joins no retired set: the key is not compromised, and it signs nothing more. The site cannot wait for a free
+    /// place in a full record, so the key that ends first leaves.
+    pub(super) fn moved<E>(mut self, new: &Handle, now: Reading) -> Result<Self, Error<E>> {
         let latest = now.latest().map_err(|_| Error::Clock)?;
+        if self.entries.len() == retire::KEYS_MAX {
+            self.entries.remove(0);
+        }
         let mut moved = self.rotate(Rotation::Emergency { compromise: latest }, new, now)?.keys;
         let at = moved.entries.len() - 2;
         moved.entries[at].pinned = true;

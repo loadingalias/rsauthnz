@@ -48,7 +48,7 @@ Call it before each effect. It gives the account and its verification with no st
 assertions in memory, and asks for the next ones by itself.
 
 A revocation of the backend stops the next keys. The keys that it holds serve until the end of their day. After a
-[move whose site secret stayed behind](export.md#keys-that-stay-behind), make a new `Backend`.
+[new site secret](export.md#keys-that-stay-behind), make a new `Backend`.
 
 ## Check the request of an agent
 

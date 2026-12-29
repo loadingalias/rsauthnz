@@ -36,7 +36,7 @@ If the provider asks for a DPoP nonce, call `provider_request` again with the no
 To ask for fewer scopes, start the consent in your own route with `ProviderAction::Api(&["repo"])`.
 
 A new consent replaces the grant. An unlink and a recovery end it. They cannot recall a request that the site sent.
-A [move without the site secret](export.md#keys-that-stay-behind) also ends each grant.
+A [new site secret](export.md#keys-that-stay-behind) also ends each grant.
 
 ### Connect GitHub
 

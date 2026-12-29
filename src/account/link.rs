@@ -31,7 +31,7 @@ use core::num::NonZeroUsize;
 use rscrypto::ChaCha20Rng;
 
 use super::generation::{Current, Epoch};
-use super::{Fresh, key_hash};
+use super::{Fresh, Rekeyed, key_hash};
 use crate::cbor::{self, Value};
 use crate::id::{AuthorityVersion, Human, Id};
 use crate::oidc::{self, Purpose};
@@ -39,7 +39,7 @@ use crate::passkey::{self, Error, Failure, RelyingParty, User, UserHandle};
 use crate::session::{Access, Opening, Sessions};
 use crate::store::driver::{Driver, Plan};
 use crate::store::journal::{Anchor, Role};
-use crate::store::{Kind, Record, Store};
+use crate::store::{self, Kind, Record, Store};
 use crate::time::Reading;
 use crate::transition::{self, Dependency, Key, OperationId, Proposal};
 
@@ -220,7 +220,7 @@ impl RelyingParty {
                 if let Some(tokens) = &sign_in.tokens {
                     let key = token_key(&link, &link_record.version);
                     let [prior, dead] = store
-                        .read_keys([&key, &crate::store::ended_key(&key)])
+                        .read_keys([&key, &store::ended_key(&key)])
                         .await
                         .map_err(Failure::Store)?;
                     if let Some(dead) = dead {
@@ -509,10 +509,51 @@ impl RelyingParty {
         Ok(links)
     }
 
+    /// The links of `page` and their pair records under the key of the names of this relying party. A provider grant ends
+    /// with its earlier link, because the earlier secret seals it. A link with no account of this relying party stays as it
+    /// is, and so does an ended link whose pair a later link has: the deletion after the recovery ends it.
+    pub(crate) async fn rekey_links<S: Store>(
+        &self,
+        store: &mut S,
+        page: Vec<(Key, Record)>,
+    ) -> Result<Rekeyed, Failure<S::Error>> {
+        let links = page.into_iter().map(|(key, record)| self.link_form(key, record));
+        let links = links.collect::<Result<Vec<_>, _>>()?;
+        let keys = links
+            .iter()
+            .flat_map(|link| [self.account_key(&link.account), link.pair_key(), link.token_key()]);
+        let held = store::read_all(store, &keys.collect::<Vec<_>>()).await;
+        let held = held.map_err(Failure::Store)?;
+        let mut rekeyed = Rekeyed::default();
+        for (link, [account, pair, tokens]) in links.into_iter().zip(held.as_chunks().0) {
+            let (key, earlier) = (self.identity_key(&link.issuer, &link.subject), link.pair_key());
+            let own = |pair: &&Record| account.is_some() && pair.version == link.record.version && key != earlier;
+            let Some(pair) = pair.as_ref().filter(own) else {
+                continue;
+            };
+            let hash = key_hash(&key);
+            let methods = &link.key.as_bytes()[..33];
+            let new = Key::new(&[methods, &hash].concat()).expect("a link key has 65 bytes");
+            let role = Role::SignIn(link.account.clone());
+            rekeyed.writes.insert(key, (Role::Provider(hash), pair.data.clone()));
+            rekeyed.writes.insert(new, (role, link.record.data.clone()));
+            let tokens = tokens.iter().map(|tokens| (link.token_key(), tokens.version.clone()));
+            rekeyed.ends.extend(tokens);
+            rekeyed.ends.push((earlier, pair.version.clone()));
+            rekeyed.ends.push((link.key, link.record.version));
+        }
+        Ok(rekeyed)
+    }
+
+    /// The key of the pair record of the provider identity `subject` of `issuer`.
+    fn identity_key(&self, issuer: &str, subject: &str) -> Key {
+        let pair = cbor::form([Value::Text(issuer), Value::Text(subject)]);
+        Kind::ProviderLink.hash_key(&self.tag(PAIR_FORM, &pair))
+    }
+
     /// The pair record of the provider identity `subject` of `issuer`, and what it names.
     async fn pair<S: Store>(&self, store: &mut S, issuer: &str, subject: &str) -> Result<Pair, Failure<S::Error>> {
-        let pair = cbor::form([Value::Text(issuer), Value::Text(subject)]);
-        let key = Kind::ProviderLink.hash_key(&self.tag(PAIR_FORM, &pair));
+        let key = self.identity_key(issuer, subject);
         let Some(record) = passkey::read(store, &key).await? else {
             let state = State::Free;
             return Ok(Pair { key, state });

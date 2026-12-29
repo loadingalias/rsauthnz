@@ -51,6 +51,9 @@ mod erasure;
 #[path = "../../tests/support/held.rs"]
 #[expect(dead_code, reason = "the revocation reads no operation of the gate")]
 mod held;
+#[cfg(test)]
+#[path = "../../tests/support/lost.rs"]
+mod lost;
 #[path = "../../tests/support/person.rs"]
 mod person;
 #[cfg(test)]
@@ -493,6 +496,12 @@ fn servers_that_start_together_get_the_store_and_a_later_role_needs_no_right_to_
 #[test]
 fn postgresql_19_keeps_an_erasure_also_after_a_restore() {
     with_bindings(19, async |make| erasure::journey(make()).await);
+}
+
+/// Contract: the PostgreSQL binding keeps the promises of the replacement of lost site keys.
+#[test]
+fn postgresql_19_replaces_the_lost_keys_of_a_site_also_after_a_restore() {
+    with_bindings(19, async |make| lost::journey(make()).await);
 }
 
 /// Contract: the PostgreSQL binding keeps the promise of the revocation of an agent that asks.

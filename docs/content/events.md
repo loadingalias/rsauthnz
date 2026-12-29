@@ -259,8 +259,8 @@ A receiver has at most one stream, and manages it with its secret. Each body nam
 `409` for a new stream means that the receiver has one. After another `409` or a `503`, send the request again. The
 [module of the endpoints](../../rsauthnz-http/src/routes/events.rs) gives each status.
 
-After a [move](export.md) of the site, a stream continues at its place. The receiver reads the key set again. If the site secret
-stayed behind, a receiver of a push gives its `authorization_header` again.
+After a [move](export.md) of the site, a stream continues at its place. The receiver reads the key set again. After a
+[new site secret](export.md#keys-that-stay-behind), a receiver of a push gives its `authorization_header` again.
 
 ## Tested with
 
