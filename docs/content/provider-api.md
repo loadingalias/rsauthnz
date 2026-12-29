@@ -103,8 +103,9 @@ The site follows no redirect: for a `link` or a `location`, the agent sends a ne
 
 Only the `Proxy-Status` answers and the `500` can have reached the provider.
 
-For an [approval](operation-approval.md), the owner sees the method, the address, the content type, and the body. The body is then
-one line of at most 512 bytes, so send JSON with no line break. The page does not show fields such as `if-match` and `prefer`.
+For an [approval](operation-approval.md), the owner sees the method, the address, the content type, the body, and the field
+`prefer`. The body is then one line of at most 512 bytes, so send JSON with no line break. The page does not show the other
+fields, such as `if-match`.
 
 An unlink, a revoked grant, or a stop of the agents ends the next call. Each call in flight holds its body and its answer
 in memory, so limit the calls in flight. For a route of your own, use `Auth::provider_call`.

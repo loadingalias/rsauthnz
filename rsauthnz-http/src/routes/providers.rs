@@ -151,6 +151,8 @@ impl<S: Store + Journal + Clone> Routes<S> {
         let mut response = Response::builder()
             .status(status)
             .header(CACHE_CONTROL, NO_STORE)
+            // A page of the provider gets no authority of the origin of the site.
+            .header(CONTENT_SECURITY_POLICY, "sandbox")
             .header("proxy-status", format!("rsauthnz; received-status={status}"));
         for (name, value) in reply.fields() {
             response = response.header(name, value);

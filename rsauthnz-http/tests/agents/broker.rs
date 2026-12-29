@@ -273,10 +273,22 @@ fn an_agent_calls_the_api_of_a_provider_of_its_owner_and_gets_no_token() {
     let accept = [("accept", "application/json"), ("cookie", "agent=1")];
     let response = broker.call("GET", "invoices?page=2", &accept, b"", answer);
     assert_eq!(seen(&response), (404, r#"{"message":"none"}"#));
-    let names = ["content-type", "x-ratelimit-remaining", "proxy-status", "cache-control"];
+    let names = [
+        "content-type",
+        "x-ratelimit-remaining",
+        "proxy-status",
+        "cache-control",
+        "content-security-policy",
+    ];
     assert_eq!(
         names.map(|name| response.headers()[name].to_str().expect("text")),
-        ["application/json", "59", "rsauthnz; received-status=404", "no-store"]
+        [
+            "application/json",
+            "59",
+            "rsauthnz; received-status=404",
+            "no-store",
+            "sandbox"
+        ]
     );
     assert!(!response.headers().contains_key("set-cookie"));
     assert_eq!(
@@ -299,6 +311,8 @@ fn an_agent_calls_the_api_of_a_provider_of_its_owner_and_gets_no_token() {
     let long = "x".repeat(API_BYTES_MAX + 1);
     for answer in [
         reply(200, echo),
+        reply(401, "The token `token-1` ended."),
+        reply(401, "Unknown token: token-1."),
         reply(302, "").map(|reply| reply.with_fields(next)),
         reply(200, &long),
     ] {
@@ -473,12 +487,14 @@ fn a_connection_survives_an_outage_and_ends_with_its_refresh_token() {
 }
 
 /// Contract: a call that needs an approval reaches no provider before its owner approves it. The owner sees the
-/// method, the address and the body. The approval serves that call one time, and a changed call waits for its own
-/// approval. The owner gets no request for a body that is not text, a dot segment, or an ended connection.
+/// method, the address, the body, and the preference, which can turn an insert into an overwrite. The approval serves that
+/// call one time, and a changed call waits for its own approval. The owner gets no request for a body that is not text, a
+/// dot segment, or an ended connection.
 #[test]
 fn an_owner_approves_one_call_with_its_method_address_and_body() {
     let mut broker = Broker::new("broker-approval", "POST", r#","approval":true"#);
     let json = ("content-type", "application/json");
+    let fields = [json, ("prefer", "resolution=merge-duplicates")];
     let body = &br#"{"amount":7}"#[..];
     for (target, body) in [("refunds", &b"\xff"[..]), ("refunds/%2e%2e/admin", body)] {
         let refused = broker.call("POST", target, &[json], body, reply(201, "{}"));
@@ -486,7 +502,7 @@ fn an_owner_approves_one_call_with_its_method_address_and_body() {
     }
 
     let asked = |broker: &Broker, body| {
-        let refused = Problem::of(&broker.call("POST", "refunds", &[json], body, reply(201, "{}")));
+        let refused = Problem::of(&broker.call("POST", "refunds", &fields, body, reply(201, "{}")));
         assert!(broker.calls().is_empty());
         refused.as_ref().and_then(Problem::waiting).cloned()
     };
@@ -497,6 +513,7 @@ fn an_owner_approves_one_call_with_its_method_address_and_body() {
         r#""value":"POST""#,
         r#""value":"https://api.example/refunds""#,
         r#""value":"application/json""#,
+        r#""value":"resolution=merge-duplicates""#,
         r#""value":"{\"amount\":7}""#,
     ] {
         assert!(reviewed.contains(value), "{value} is not in {reviewed}");
@@ -505,10 +522,10 @@ fn an_owner_approves_one_call_with_its_method_address_and_body() {
 
     assert!(asked(&broker, br#"{"amount":8}"#).is_some(), "a changed call");
     assert_eq!(
-        seen(&broker.call("POST", "refunds", &[json], body, reply(201, "{}"))),
+        seen(&broker.call("POST", "refunds", &fields, body, reply(201, "{}"))),
         (201, "{}")
     );
-    let call = r#"POST https://api.example/refunds [("content-type", "application/json")] DPoP token-1 {"amount":7}"#;
+    let call = format!(r#"POST https://api.example/refunds {fields:?} DPoP token-1 {{"amount":7}}"#);
     assert_eq!(broker.calls(), [call]);
     assert!(asked(&broker, body).is_some(), "the approval served one call");
     broker.unlink();

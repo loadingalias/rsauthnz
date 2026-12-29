@@ -160,6 +160,24 @@ fn a_client_that_cannot_sign_works_within_the_permissions_of_its_secret() {
     assert_eq!(named(&ways[0], "test:doc.push"), Err(ENDED));
 }
 
+/// Contract: a native session outlives the credential that opened it. After the end of that credential, it gets no
+/// secret, and it sets no key of the agent.
+#[test]
+fn a_session_gets_no_secret_and_sets_no_key_after_the_end_of_its_credential() {
+    let mut registry = Registry::new("secret-session");
+    let pusher = registry.pusher(9);
+    let (site, auth) = (&registry.site, registry.site.routes.auth());
+    let session = site.native(&pusher.key, &pusher.credential);
+    let (evidence, action, resource) = (session.evidence(), id("test:doc.push"), id("test:doc-1"));
+    let secret = || ready(auth.agent_secret(evidence, &[(&action, &resource)])).map(drop);
+    let web_key = |key| ready(auth.agent_web_key(evidence, [key; 32]));
+    assert_eq!((secret(), web_key(1)), (Ok(()), Ok(())));
+    let end = evidence.expires().expect("the end of the credential");
+    site.advance(end.saturating_sub(site.now().estimate()).as_secs());
+    let refused = (Err(grant::Error::Expired.into()), Err(agent::Error::Signature.into()));
+    assert_eq!((secret(), web_key(2)), refused);
+}
+
 /// Contract: an action whose permit takes no secret gives none, also beside one whose permit takes it. A permission
 /// outside the grant, no permission, and more than the most permissions give none.
 #[test]

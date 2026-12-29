@@ -1027,11 +1027,11 @@ impl<S: Store + Journal + Clone> Auth<S> {
     /// registration, and its origin starts the URL of `call`. The owner has one link with a grant at the issuer.
     ///
     /// The call charges one `rsauthnz.provider:call`. When the permission needs an approval, the owner sees the
-    /// method, the address and the body, which is then a text of at most 512 bytes. A call with no approval asks the owner
-    /// and refuses with [`Error::Waiting`]: after the approval, send the same call again. One commit takes the charge and
-    /// the approval, with the agent and the method in its audit, and then the host sends the request. The provider
-    /// receives only the fields `accept`, `content-type`, `idempotency-key`, `if-match`, `if-none-match`, `prefer` and
-    /// `range` of `call`. A reply that repeats the provider token is an error.
+    /// method, the address, the field `prefer` and the body, which is then a text of at most 512 bytes. A call with no
+    /// approval asks the owner and refuses with [`Error::Waiting`]: after the approval, send the same call again. One
+    /// commit takes the charge and the approval, with the agent and the method in its audit, and then the host sends the
+    /// request. The provider receives only the fields `accept`, `content-type`, `idempotency-key`, `if-match`,
+    /// `if-none-match`, `prefer` and `range` of `call`. A reply that repeats the provider token is an error.
     ///
     /// Cost class: [`External`](crate::limits::Class::External). The reads of the budget, the approval, the account and
     /// at most [`LINKS_MAX`](crate::account::LINKS_MAX) links, one commit and one request, and one more only for a DPoP
@@ -1150,12 +1150,19 @@ fn operation(call: &oidc::ApiCall<'_>, unit: Id<crate::id::Unit>) -> Result<Oper
         text("method", "Method", call.method),
         (address, FieldValue::Text(call.url.into())),
     ];
+    let field = |named| {
+        let fields = call.fields.iter().filter(|(name, _)| *name == named);
+        fields.map(|(_, value)| *value).collect::<Vec<_>>().join(", ")
+    };
     if !call.body.is_empty() {
-        let media = call.fields.iter().filter(|(name, _)| *name == "content-type");
-        let media: Vec<_> = media.map(|(_, media)| *media).collect();
         let body = core::str::from_utf8(call.body).map_err(|_| approval::Error::Value(3))?;
-        rows.push(text("type", "Content type", &media.join(", ")));
+        rows.push(text("type", "Content type", &field("content-type")));
         rows.push(text("body", "Body", body));
+    }
+    // Such as `resolution=merge-duplicates`, which overwrites a row.
+    let prefer = field("prefer");
+    if !prefer.is_empty() {
+        rows.push(text("prefer", "Prefer", &prefer));
     }
     let label = "call".into();
     let cost = Field::new("cost", "Cost", FieldKind::Count { unit, label });

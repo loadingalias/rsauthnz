@@ -475,10 +475,13 @@ impl ApiRequest {
             .next_back()
             .unwrap_or_default();
         let digest = crypto::sha256(token);
+        // The characters of a bearer token (RFC 6750, section 2.1), and each other one of this token.
+        let within = |b: &u8| b.is_ascii_alphanumeric() || b"-._~+/=".contains(b) || token.contains(b);
         bytes
-            .split(|b| !b.is_ascii_graphic() || matches!(b, b'"' | b'\'' | b'<' | b'>' | b'&' | b',' | b';' | b'\\'))
-            .filter_map(|run| run.get(run.len().checked_sub(token.len())?..))
-            .any(|end| crypto::digest_eq(&crypto::sha256(end), &digest))
+            .split(|b| !within(b))
+            .flat_map(|run| [run.get(..token.len()), run.get(run.len().wrapping_sub(token.len())..)])
+            .flatten()
+            .any(|part| crypto::digest_eq(&crypto::sha256(part), &digest))
     }
 }
 

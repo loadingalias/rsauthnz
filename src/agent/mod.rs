@@ -1545,8 +1545,9 @@ impl Agents {
     /// # Errors
     ///
     /// [`Error::Keyless`] if `evidence` is not of an agent with a key, and [`Error::Signature`] if a rotation replaced
-    /// the key that signed, or if a short secret authenticated the request. [`Error::Rotated`] if `key` is the current
-    /// key, for example after a lost response. The other errors of [`Self::rotate`].
+    /// the key that signed, if a short secret authenticated the request, or at or after the end of `evidence`.
+    /// [`Error::Rotated`] if `key` is the current key, for example after a lost response. The other errors of
+    /// [`Self::rotate`].
     pub async fn web_key<S: Store>(
         &self,
         store: &mut S,
@@ -1555,6 +1556,7 @@ impl Agents {
         now: Reading,
         operation: OperationId,
     ) -> Result<(Proposal, Plan), Failure<S::Error>> {
+        let latest = now.latest()?;
         let artifact = evidence.artifact().ok_or(Error::Keyless)?;
         let Subject::Agent { agent, .. } = &artifact.claims().subject else {
             return Err(Error::Keyless.into());
@@ -1562,7 +1564,7 @@ impl Agents {
         let mut identity = self.identity(store, agent).await?;
         let holder = identity.fingerprint().ok_or(Error::Keyless)?;
         let signed = evidence.method() == Method::KeyPossession && artifact.confirmation == Some(holder);
-        signed.ok_or(Error::Signature)?;
+        (signed && latest < artifact.end()).ok_or(Error::Signature)?;
         (identity.web.replace(key) != Some(key)).ok_or(Error::Rotated)?;
         Ok(self.replace(
             identity,
@@ -2107,7 +2109,7 @@ pub enum Error {
     Rotated,
     /// The old key of a rotation is not the current key of the agent, or a signature of the rotation does not verify
     /// with its key over the statement of the current generation. Or a new key for the web comes with a signature of an
-    /// earlier key, or with no signature.
+    /// earlier key, with evidence that ended, or with no signature.
     Signature,
     /// The agent is of an approved workload, or a client agent of the bearer bridge. It holds no key, so it has no
     /// rotation and no child, and its grant has no allowance.

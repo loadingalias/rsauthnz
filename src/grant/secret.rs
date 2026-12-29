@@ -97,10 +97,16 @@ impl Grants {
         };
         let short = |end| evidence.short(&secret, end).ok_or(Error::Unsigned);
         let longest = short(now.estimate().saturating_add(SECRET_LIFETIME))?;
+        // The secret has an end of its own, so the check below does not see the end of the credential.
+        let latest = now.latest()?;
+        evidence
+            .expires()
+            .is_some_and(|end| latest < end)
+            .ok_or(Error::Expired)?;
         // The scope ends with the longest secret at the latest.
         let scope = authz::check_agent(self, store, &longest, permissions, policy, now).await?;
         let end = Duration::from_secs(scope.deadline().as_secs());
-        (now.latest()? < end).ok_or(Error::Expired)?;
+        (latest < end).ok_or(Error::Expired)?;
         let request = Value::Bytes(key.as_bytes());
         let mut proposal = scope.proposal(OperationId::random(random), Some(ISSUE), request, now)?;
         // The signature authenticated this request, not the secret.

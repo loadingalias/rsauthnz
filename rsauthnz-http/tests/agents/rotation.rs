@@ -5,7 +5,9 @@
 use rsauthnz::auth::issuer::Rotation;
 use rsauthnz::id::Purpose;
 use rsauthnz::local::CLI_LIFETIME;
-use rsauthnz::session_binding::{self, Challenge, Connection, KeyExchange, Material, Negotiated, to_be_signed};
+use rsauthnz::session_binding::{
+    self, Challenge, Connection, KeyExchange, Material, Negotiated, Session, to_be_signed,
+};
 use rsauthnz::transition::Recovery;
 
 use super::*;
@@ -176,6 +178,18 @@ impl Connection for Exporter {
     }
 }
 
+impl Site {
+    /// The native session of the agent with `key` and `credential` at this server.
+    pub(super) fn native(&self, key: &AgentKey, credential: &[u8]) -> Session {
+        let (profile, auth) = (id::<Purpose>("test:native"), self.routes.auth());
+        let until = self.now().estimate() + Duration::from_secs(60);
+        let challenge = Challenge::new(profile.clone(), until, &mut ChaCha20Rng::from_seed([5; 32]));
+        let input = to_be_signed(&Exporter, &profile, challenge.instance(), credential, &key.trusted());
+        let proof = key.sign(&input.expect("the input of the proof"));
+        ready(auth.native_session(challenge, &Exporter, credential, &proof)).expect("a session")
+    }
+}
+
 /// Contract: after a routine rotation, a server that has not read the new record opens the native session of an agent
 /// with a credential of the new key: it reads the record once, accepts the key, and checks the action of the session.
 #[test]
@@ -185,16 +199,9 @@ fn a_server_that_has_not_read_a_rotation_opens_a_native_session_with_a_credentia
     world.site.advance(LEAD.as_secs() + 2);
     let new = world.reissue(&world.site, 3);
     assert_ne!(kid(&new), kid(&world.credential), "the new key signs after the lead");
-    let profile = id::<Purpose>("test:native");
-    let mut random = ChaCha20Rng::from_seed([5; 32]);
-    let until = world.peer.now().estimate() + Duration::from_secs(60);
-    let challenge = Challenge::new(profile.clone(), until, &mut random);
-    let input = to_be_signed(&Exporter, &profile, challenge.instance(), &new, &world.key.trusted());
-    let proof = world.key.sign(&input.expect("the input of the proof"));
-    let auth = world.peer.routes.auth();
-    let session = ready(auth.native_session(challenge, &Exporter, &new, &proof));
-    let session = session.expect("the peer reads the record, and accepts the new key");
+    let session = world.peer.native(&world.key, &new);
     let (action, resource) = (id::<Action>("test:doc.read"), id::<Resource>("test:doc-1"));
+    let auth = world.peer.routes.auth();
     ready(auth.agent(session.evidence(), &[(&action, &resource)])).unwrap();
 }
 
