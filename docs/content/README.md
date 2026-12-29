@@ -26,6 +26,7 @@ cargo doc --locked --no-deps --workspace --all-features --open
 - [Approve the operations of an agent](operation-approval.md)
 - [Connect an MCP client](bearer-bridge.md)
 - [Sign the requests of an agent](http-signatures.md)
+- [Give a standard client a short secret](short-secret.md)
 - [Authenticate an agent on a TLS connection](native-sessions.md)
 
 ## Connect CLIs and workloads

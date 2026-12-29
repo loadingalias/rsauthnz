@@ -14,5 +14,5 @@ pub(super) fn states(proposal: &Proposal, kind: u64, members: &[&str]) {
     };
     let members = members.iter().map(|text| Value::Text(text));
     let event = [Value::Unsigned(kind)].into_iter().chain(members).collect();
-    assert_eq!(fields.last(), Some(&Value::Array(vec![Value::Array(event)])));
+    assert_eq!(fields[8], Value::Array(vec![Value::Array(event)]));
 }

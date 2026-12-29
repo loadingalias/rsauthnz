@@ -115,6 +115,7 @@ impl Policy for Readers {
     fn resolve(&self, request: &Request<'_>) -> Option<Permit> {
         (*request.action == read()).then(|| Permit {
             requires: Requirements::NONE,
+            secret: true,
             ..request.permit(&self.0)
         })
     }

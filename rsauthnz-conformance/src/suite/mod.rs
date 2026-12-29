@@ -270,9 +270,9 @@ pub enum Case {
     /// serves, also after a crash during the completions. Properties: `AccountKeepsAnchorP`, `AdminKeptP`,
     /// `NoDoubtServing`, `OneUse`.
     RestoreCompletions,
-    /// After a restore, each pending sign-in challenge, approval, and session of the snapshot refuses, also one that a
-    /// commit ended after the snapshot with no journal entry. An ordinary start finishes interrupted cleanup. Fresh
-    /// challenges survive a delayed worker and the next start.
+    /// After a restore, each pending sign-in challenge, approval, session, and short secret of an agent of the snapshot
+    /// refuses, also one that a commit ended after the snapshot with no journal entry. An ordinary start finishes
+    /// interrupted cleanup. Fresh challenges survive a delayed worker and the next start.
     RestoreEnds,
     /// A normal start after a restore voids no entry that the restore applied. Property: `NothingEndedValid`.
     StartAfterRestore,
@@ -687,8 +687,8 @@ impl Build {
 /// - Accounts `a1`, `a2`, and `a4` with the passkeys `a1p`, `a1q`, `a2p`, and `a4p`, and the recovery value `a2c` of
 ///   `a2`. Each one is an anchor with its creation entry.
 /// - The registration ceremonies `reg-1` and `reg-4`, the invitation `inv-1`, the bootstrap value `b-1`, the sign-in
-///   challenge `ch-1`, the approval `ap-1`, and the session `s-1`. Each one, except the bootstrap value, ends at
-///   [`LATER`].
+///   challenge `ch-1`, the approval `ap-1`, the session `s-1`, and the short secret `as-1` of an agent. Each one, except
+///   the bootstrap value, ends at [`LATER`].
 /// - The grant `g-1`.
 ///
 /// Each record is at version 1.
@@ -710,6 +710,7 @@ fn seed() -> (Proposal, Plan) {
         (Kind::SignIn, "ch-1"),
         (Kind::Approval, "ap-1"),
         (Kind::Session, "s-1"),
+        (Kind::AgentSecret, "as-1"),
     ] {
         build = build.writes_until(&key(kind, id), 1, Some(LATER));
     }

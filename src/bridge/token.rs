@@ -25,14 +25,14 @@ use alloc::vec::Vec;
 use core::fmt;
 use core::time::Duration;
 
-use rscodec::base64::Profile::{Standard, Url};
+use rscodec::base64::Profile::Url;
 use rscodec::json;
-use rscrypto::{ChaCha20Rng, SecretBytes, SecretString, SecretVec};
+use rscrypto::{ChaCha20Rng, SecretBytes, SecretString};
 
 use super::authorize::{Code, code_key, digest};
 use super::{
     ASSERTION_TYPE, Bridge, CLIENT_NAMESPACE, Client, Document, Error, Failure, Format, JWT_BEARER, PREAPPROVE,
-    REQUEST_BYTES_MAX, Resource, URI_BYTES_MAX, details, details_bytes, named, purpose, write_details,
+    REQUEST_BYTES_MAX, Resource, details, details_bytes, named, purpose, write_details,
 };
 use crate::agent::{self, Anchor, Identity};
 use crate::authz::{self, Policy};
@@ -90,11 +90,7 @@ const HANDLE_BYTES: usize = 32;
 const HANDLE_CHARS: usize = 43;
 
 /// The characters of an introspection secret: the base64url text of 32 random bytes ([`introspection_secret`]).
-pub const INTROSPECTION_CHARS: usize = 43;
-
-/// The most characters of the `Authorization` field of an introspection request: `Basic `, then the base64 text of the
-/// form encoding of a resource URI, a colon, and a secret.
-const BASIC_CHARS_MAX: usize = 6 + 4 * (3 * URI_BYTES_MAX + 1 + INTROSPECTION_CHARS).div_ceil(3);
+pub const INTROSPECTION_CHARS: usize = crypto::SECRET_CHARS;
 
 /// A refresh token in its own allocation that clears, so a move of a pending token moves the box, never the bytes of
 /// the token.
@@ -1409,25 +1405,10 @@ impl Bridge {
     }
 
     /// The resource of reference tokens that the HTTP Basic credentials `authorization` name, when the credentials hold
-    /// its secret. The base64 text holds the secret, so its decoding has data-independent timing. The compared value is
-    /// the digest of the secret, in constant time.
+    /// its secret. The compared value is the digest of the secret, in constant time.
     fn introspector(&self, authorization: Option<&str>) -> Result<&Resource, Error> {
-        let text = authorization
-            .and_then(|value| value.split_at_checked(6))
-            .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("Basic "))
-            .map(|(_, text)| text.as_bytes())
-            .ok_or(Error::Unauthorized)?;
-        (text.len() <= BASIC_CHARS_MAX).ok_or(Error::Unauthorized)?;
-        let len = Standard.decoded_len(text).map_err(|_| Error::Unauthorized)?;
-        let pair = SecretVec::try_fill_with(len, |out| {
-            rscodec::with_dit(|dit| Standard.decode_secret(dit, text, out).map(drop))
-                .map_err(|_| Error::Dit)?
-                .map_err(|_| Error::Unauthorized)
-        })
-        .map_err(|error| match error {
-            rscrypto::SecretVecConstructionError::Fill(error) => error,
-            rscrypto::SecretVecConstructionError::Allocation(_) => Error::Unauthorized,
-        })?;
+        let pair = form::basic(authorization.ok_or(Error::Unauthorized)?).map_err(|_| Error::Dit)?;
+        let pair = pair.ok_or(Error::Unauthorized)?;
         // The identifier is not secret, and a form-encoded URI holds no colon.
         let (id, secret) = pair
             .as_bytes()
@@ -1458,17 +1439,7 @@ const INACTIVE: &[u8] = br#"{"active":false}"#;
 ///
 /// [`Error::Dit`] if this CPU cannot write the secret with data-independent timing.
 pub fn introspection_secret(random: &mut ChaCha20Rng) -> Result<(SecretString, [u8; 32]), Error> {
-    let Ok(bytes) = SecretBytes::<32>::try_fill_with(|bytes| {
-        random.fill_bytes(bytes);
-        Ok::<_, !>(())
-    });
-    let mut text = vec![0; INTROSPECTION_CHARS];
-    rscodec::with_dit(|dit| Url.encode_secret(dit, bytes.as_bytes(), &mut text).map(drop))
-        .map_err(|_| Error::Dit)?
-        .expect("43 characters hold 32 bytes");
-    let digest = cleared(|| crypto::sha256(&text));
-    let text = String::from_utf8(text).expect("base64url is ASCII");
-    Ok((SecretString::from_string(text), digest))
+    crypto::secret_text(random).map_err(|_| Error::Dit)
 }
 
 /// The handle of the reference token text `token`, read with the secret kernels of rscodec, or `None` for a text that

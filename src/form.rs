@@ -1,9 +1,19 @@
 //! The form encoding of URL queries and of request bodies (`application/x-www-form-urlencoded`): one writer and one
-//! bounded reader, for the relying party ([`crate::oidc`]) and the bearer bridge ([`crate::bridge`]).
+//! bounded reader, for the relying party ([`crate::oidc`]) and the bearer bridge ([`crate::bridge`]). Also the one
+//! reader of HTTP Basic credentials.
 
 use alloc::string::String;
 
-use rscrypto::{SecretString, SecretVec};
+use rscodec::DitUnknown;
+use rscodec::base64::Profile::Standard;
+use rscrypto::{SecretString, SecretVec, SecretVecConstructionError};
+
+use crate::bridge::URI_BYTES_MAX;
+use crate::crypto;
+
+/// The most characters of HTTP Basic credentials: `Basic `, then the base64 text of the form encoding of a resource URI
+/// of the bridge, a colon, and a secret.
+const BASIC_CHARS_MAX: usize = 6 + 4 * (3 * URI_BYTES_MAX + 1 + crypto::SECRET_CHARS).div_ceil(3);
 
 /// A form encoding under construction.
 pub(crate) struct Form(String);
@@ -80,6 +90,28 @@ pub(crate) fn parameters<const N: usize>(
 /// The text of the parameter `value` of [`parameters`], or `None` when the form has no such parameter.
 pub(crate) fn text(value: &Option<SecretString>) -> Option<&str> {
     value.as_ref().map(SecretString::as_str)
+}
+
+/// The text `name:password` of the HTTP Basic credentials `authorization` (RFC 7617), or `None` for another field value
+/// or one over [`BASIC_CHARS_MAX`]. The base64 text holds a secret, so its decoding has data-independent timing.
+pub(crate) fn basic(authorization: &str) -> Result<Option<SecretVec>, DitUnknown> {
+    let text = authorization
+        .split_at_checked(6)
+        .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("Basic ") && authorization.len() <= BASIC_CHARS_MAX)
+        .map(|(_, text)| text.as_bytes());
+    let Some((text, len)) = text.and_then(|text| Some((text, Standard.decoded_len(text).ok()?))) else {
+        return Ok(None);
+    };
+    let pair = SecretVec::try_fill_with(len, |out| {
+        rscodec::with_dit(|dit| Standard.decode_secret(dit, text, out).map(drop))
+            .map_err(Some)?
+            .map_err(|_| None)
+    });
+    match pair {
+        Ok(pair) => Ok(Some(pair)),
+        Err(SecretVecConstructionError::Fill(Some(dit))) => Err(dit),
+        Err(_) => Ok(None),
+    }
 }
 
 /// The text of the form-encoded value `value`: `+` is a space, and `%XX` is the byte `XX`. The text is UTF-8. A first

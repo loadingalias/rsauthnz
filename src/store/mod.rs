@@ -138,7 +138,7 @@ impl<R: fmt::Display, S: fmt::Display> fmt::Display for Failure<R, S> {
 impl<R: core::error::Error, S: core::error::Error> core::error::Error for Failure<R, S> {}
 
 /// The first item of the CBOR form of an audit record. Its number changes with the form.
-const AUDIT_FORM: &str = "rsauthnz.store.audit.5";
+const AUDIT_FORM: &str = "rsauthnz.store.audit.6";
 
 /// The kind of a record in the store. The first byte of the key of a record names its kind ([`Kind::key`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -294,6 +294,9 @@ pub enum Kind {
     /// of the account and the complement of the time, so one range gives the newest change of an account first. It is not
     /// an anchor.
     Activity = 47,
+    /// A short secret of an enrolled agent ([`crate::grant::SECRET_CHARS`]): the evidence that it gives, until its end.
+    /// Its key holds the digest of the secret. It is not one-use, and a restore ends each record of the kind.
+    AgentSecret = 48,
 }
 
 /// What the consumption of a one-use record pays for.
@@ -308,7 +311,7 @@ pub enum Pays {
 
 impl Kind {
     /// Each kind, in the order of its number.
-    pub const ALL: [Self; 46] = [
+    pub const ALL: [Self; 47] = [
         Self::Credential,
         Self::ProviderLink,
         Self::Registration,
@@ -355,6 +358,7 @@ impl Kind {
         Self::Audit,
         Self::Tile,
         Self::Activity,
+        Self::AgentSecret,
     ];
 
     /// What the consumption of a record of this kind pays for, or `None` for a kind that is not one-use.
@@ -404,17 +408,19 @@ impl Kind {
             | Self::Tuple
             | Self::Audit
             | Self::Tile
-            | Self::Activity => None,
+            | Self::Activity
+            | Self::AgentSecret => None,
         }
     }
 
-    /// Whether a restore ends each record of this kind: a pending one-use value that pays for no anchor, and a browser
-    /// session. So no commit writes a journal entry for its end. The restore finds each record by its end
-    /// ([`Store::candidates`]), so each write of such a kind has one. An import ([`driver::Driver::import`]) has each
-    /// commit of its source, and it keeps each session.
+    /// Whether a restore ends each record of this kind: a pending one-use value that pays for no anchor, a browser
+    /// session, and a short secret of an agent. So no commit writes a journal entry for its end. The restore finds each
+    /// record by its end ([`Store::candidates`]), so each write of such a kind has one. An import
+    /// ([`driver::Driver::import`]) has each commit of its source, and it keeps each session.
     #[must_use]
     pub const fn lapses(&self) -> bool {
-        matches!(self.consumption(), Some(Pays::Nothing)) || matches!(self, Self::Session | Self::ProviderSession)
+        matches!(self.consumption(), Some(Pays::Nothing))
+            || matches!(self, Self::Session | Self::ProviderSession | Self::AgentSecret)
     }
 
     /// Whether a key of this kind can name a record again after a commit ended it, such as the grant of one agent by
@@ -538,7 +544,8 @@ impl Kind {
             | Self::Retired
             | Self::Hold
             | Self::Tuple
-            | Self::Tile => None,
+            | Self::Tile
+            | Self::AgentSecret => None,
         }
     }
 
@@ -1442,8 +1449,8 @@ pub fn outcome_of(id: &OperationId, record: &Record) -> Option<Operation> {
     })
 }
 
-/// The audit record of `proposal`, which its commit writes ([`retained`]): the CBOR array `["rsauthnz.store.audit.5",
-/// actor, owner, action, time, keys, cost, state, events]`:
+/// The audit record of `proposal`, which its commit writes ([`retained`]): the CBOR array `["rsauthnz.store.audit.6",
+/// actor, owner, action, time, keys, cost, state, events, secret]`:
 ///
 /// - `actor` and `action` are the canonical forms of [`Audit::actor`](transition::Audit::actor) and
 ///   [`Audit::action`](transition::Audit::action).
@@ -1460,6 +1467,8 @@ pub fn outcome_of(id: &OperationId, record: &Record) -> Option<Operation> {
 ///   authority at each time ([`crate::grant::History`]).
 /// - `events` is each security event of the proposal ([`crate::event`]): the number of its type, then the name and the
 ///   text of each member.
+/// - `secret` is the key of the record of the short secret that authenticated the agent ([`Kind::AgentSecret`]), or
+///   null. The commit that issued the secret names the same key in its `keys`.
 ///
 /// Cost class: [`Parse`](crate::limits::Class::Parse).
 #[must_use]
@@ -1516,6 +1525,10 @@ pub fn audit_record(proposal: &Proposal) -> Vec<u8> {
                 .collect(),
         ),
         Value::Array(proposal.events.iter().map(Event::to_cbor).collect()),
+        proposal
+            .secret
+            .as_ref()
+            .map_or(Value::Null, |secret| Value::Bytes(secret.as_bytes())),
     ])
     .into_vec()
 }
@@ -1600,11 +1613,11 @@ pub async fn settled<S: Store>(store: &mut S, cursor: Option<&Key>, limit: NonZe
 pub type Changed = (Key, Option<Record>);
 
 /// The audit time and each item of an audit record of [`audit_record`], or `None` for a record of another form.
-fn audit_items(record: &Record, limits: Limits) -> Option<(Duration, [Value<'_>; 9])> {
+fn audit_items(record: &Record, limits: Limits) -> Option<(Duration, [Value<'_>; 10])> {
     let Ok(Value::Array(items)) = cbor::decode(&record.data, limits) else {
         return None;
     };
-    let items: [Value<'_>; 9] = items.try_into().ok()?;
+    let items: [Value<'_>; 10] = items.try_into().ok()?;
     let [Value::Text(AUDIT_FORM), _, _, _, Value::Array(time), ..] = &items else {
         return None;
     };
@@ -1619,7 +1632,7 @@ fn audit_items(record: &Record, limits: Limits) -> Option<(Duration, [Value<'_>;
 
 /// The audit time, the action, and the security events of an audit record, or `None` for a record of another form.
 pub(crate) fn audit_events(record: &Record, limits: Limits) -> Option<(Duration, Id<Action>, Vec<Event>)> {
-    let (time, [_, _, _, action, _, _, _, _, Value::Array(events)]) = audit_items(record, limits)? else {
+    let (time, [_, _, _, action, _, _, _, _, Value::Array(events), _]) = audit_items(record, limits)? else {
         return None;
     };
     let events = events.iter().map(Event::from_cbor).collect::<Option<_>>()?;
@@ -1632,7 +1645,7 @@ pub(crate) fn audit_events(record: &Record, limits: Limits) -> Option<(Duration,
 /// Cost class: [`Parse`](crate::limits::Class::Parse).
 #[must_use]
 pub fn audit_state(record: &Record, limits: Limits) -> Option<(Duration, Vec<Changed>)> {
-    let (time, [_, _, _, _, _, _, _, Value::Array(state), _]) = audit_items(record, limits)? else {
+    let (time, [_, _, _, _, _, _, _, Value::Array(state), _, _]) = audit_items(record, limits)? else {
         return None;
     };
     let changes = state.iter().map(|change| {

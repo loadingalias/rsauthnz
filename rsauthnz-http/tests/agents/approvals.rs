@@ -32,7 +32,7 @@ pub(super) fn publish_type() -> Type {
 }
 
 /// The site `name` that declares [`publish_type`].
-fn publishing(name: &str) -> Site {
+pub(super) fn publishing(name: &str) -> Site {
     Site::with(name, |build| build.operation(publish_type()))
 }
 
@@ -89,13 +89,7 @@ impl Site {
 
     /// The answer to the approval request `body` of the agent with `key` and `credential`, signed with the nonce `nonce`.
     pub(super) fn ask(&self, key: &AgentKey, credential: &[u8], body: String, nonce: u8) -> (StatusCode, String) {
-        let request = Request::post("https://app.example/approvals")
-            .header("content-type", "application/json")
-            .body(body.into_bytes())
-            .expect("a request");
-        let response = ready(self.routes.serve(self.signed(key, credential, request, nonce)));
-        let status = response.status();
-        (status, String::from_utf8(response.into_body()).expect("text"))
+        self.signed_post(key, credential, "/approvals", body, nonce)
     }
 }
 

@@ -2184,10 +2184,11 @@ pub(super) async fn restore_completions<S: Subject>(binding: S) -> Checked {
 
 pub(super) async fn restore_ends<S: Subject>(binding: S) -> Checked {
     let mut run = Run::seeded(binding).await?;
-    let (challenge, approval, session) = (
+    let (challenge, approval, session, secret) = (
         key(Kind::SignIn, "ch-1"),
         key(Kind::Approval, "ap-1"),
         key(Kind::Session, "s-1"),
+        key(Kind::AgentSecret, "as-1"),
     );
     let (proposal, plan_e) = enrollment("e-1");
     run.commit(proposal, plan_e, "an enrollment").await?;
@@ -2248,7 +2249,7 @@ pub(super) async fn restore_ends<S: Subject>(binding: S) -> Checked {
         run.driver.status() == Status::Refused(driver::Error::Superseded) && replacement.holds(&fresh).await?,
         "a replaced restore worker continued or removed the new sign-in challenge",
     )?;
-    for (index, value) in [challenge, approval, session].iter().enumerate() {
+    for (index, value) in [challenge, approval, session, secret].iter().enumerate() {
         let name = format!("p-{index}");
         let proposal = Build::new(&name)
             .ends(value, 1)
@@ -2258,7 +2259,7 @@ pub(super) async fn restore_ends<S: Subject>(binding: S) -> Checked {
         replacement.settle().await?;
         ensure(
             matches!(replacement.outcome(ticket).await?, Outcome::Conflict),
-            "after a restore, a pending sign-in challenge, an approval, or a session from the snapshot did not refuse",
+            "after a restore, a sign-in challenge, an approval, a session, or a short secret of the snapshot did not refuse",
         )?;
     }
     replacement.start().await?;

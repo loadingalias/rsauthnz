@@ -121,9 +121,7 @@ fn only_the_current_key_of_an_agent_adds_its_key_for_other_sites() {
     site.advance(60);
     let add = |signer: &AgentKey, web: u8| {
         let body = format!(r#"{{"key":"{}"}}"#, base64url(&[web; 32]));
-        let request = Request::post("/agents/web-key").header("content-type", "application/json");
-        let request = request.body(body.into_bytes()).expect("a request");
-        ready(site.routes.serve(site.signed(signer, &credential, request, web))).status()
+        site.signed_post(signer, &credential, "/agents/web-key", body, web).0
     };
     assert_eq!(add(&other, 1), StatusCode::FORBIDDEN, "another key");
     assert_eq!(add(&key, 2), StatusCode::OK);

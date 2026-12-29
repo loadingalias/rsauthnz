@@ -39,6 +39,7 @@ fn rule(action: &str, path: &[&str], verified: bool) -> Rule {
         } else {
             Requirements::NONE
         },
+        secret: false,
     }
 }
 

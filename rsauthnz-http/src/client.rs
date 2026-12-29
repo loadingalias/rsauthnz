@@ -49,7 +49,7 @@ use rsauthnz::cbor::{self, Value};
 use rsauthnz::cli::{Call, Challenge};
 use rsauthnz::credential::{self, Serial};
 use rsauthnz::custody::{Custody, Handle};
-use rsauthnz::id::{Agent, Id};
+use rsauthnz::id::{Action, Agent, Id, Resource};
 use rsauthnz::limits::{Limits, SignatureBudget};
 use rsauthnz::local::enroll::CliId;
 use rsauthnz::store::driver::Stamp;
@@ -57,7 +57,7 @@ use rsauthnz::time::Reading;
 use rsauthnz::transition::{OperationId, Recovery};
 use rsauthnz::{auth, grant, httpsig};
 use rscodec::json::{self, Profile::Rfc8259, Slot};
-use rscrypto::ChaCha20Rng;
+use rscrypto::{ChaCha20Rng, SecretString};
 
 use crate::routes::{BODY_BYTES_MAX, FIELDS, MEMBERS_MAX, WEB_KEYS, base64url, fields_within, invalid, refuse, texts};
 use crate::{Problem, ProblemKind, SignedBody, sign_request};
@@ -96,6 +96,8 @@ enum Member<'a> {
     Text(&'a str),
     /// Its base64url text.
     Bytes(&'a [u8]),
+    /// Each one as `{"resource","action"}`.
+    Permissions(&'a [(Id<Resource>, Id<Action>)]),
 }
 
 /// An agent and its credential, with the time from which the next one replaces it.
@@ -325,19 +327,9 @@ impl Client {
             ("proof", Member::Bytes(&proof)),
         ];
         let answer = self.json("/agents/credential", &members, AGAIN).await?;
-        let mut renew_at = 0;
-        let mut scratch = [Slot::EMPTY; 1 + MEMBERS_MAX as usize];
-        let [text] = json::read(answer.body(), &ANSWER, Rfc8259, &mut scratch, |reader| {
-            texts(reader.value(), ["credential"], |name, value| {
-                match *name == "renew_at" {
-                    true => value.number()?.to_u64().map(|at| renew_at = at),
-                    false => value.skip(),
-                }
-            })
-        })
-        .map_err(invalid)?;
-        let credential: Arc<[u8]> = base64url(&text.ok_or_else(refuse)?)?.into();
-        *self.kept() = Some((agent.clone(), Arc::clone(&credential), Duration::from_secs(renew_at)));
+        let (text, renew_at) = timed(answer.body(), "credential", "renew_at")?;
+        let credential: Arc<[u8]> = base64url(&text)?.into();
+        *self.kept() = Some((agent.clone(), Arc::clone(&credential), renew_at));
         Ok(credential)
     }
 
@@ -371,6 +363,28 @@ impl Client {
             &mut random,
         );
         Ok(signed.await?)
+    }
+
+    /// A short secret of `agent` for `permissions`, each a resource and an action, with its end, for a program that
+    /// cannot sign its requests, such as `docker push` ([`grant::Grants::secret`]). The program sends it as the password
+    /// of HTTP Basic, with any user name, or as a bearer token.
+    ///
+    /// Cost class: [`External`](rsauthnz::limits::Class::External). One request, and the calls of [`Self::sign`].
+    ///
+    /// # Errors
+    ///
+    /// The refusal of the site, the errors of [`Self::sign`], and [`Recovery::Wait`] for no answer: the same call gives
+    /// another secret.
+    pub async fn short_secret(
+        &self,
+        agent: &Id<Agent>,
+        permissions: &[(Id<Resource>, Id<Action>)],
+    ) -> Result<(SecretString, Duration), Problem> {
+        let mut request = self.request("/agents/secret", &[("permissions", Member::Permissions(permissions))])?;
+        self.sign(agent, &mut request).await?;
+        let answer = self.answer(request, AGAIN).await?;
+        let (secret, end) = timed(answer.body(), "secret", "expires")?;
+        Ok((SecretString::from_string(secret), end))
     }
 
     /// Makes `web`, an Ed25519 key of the custody, the key that signs the requests of `agent` for other sites, in place of
@@ -558,6 +572,14 @@ impl Client {
                 members.iter().try_for_each(|(name, value)| match value {
                     Member::Text(text) => object.member(name).str(text),
                     Member::Bytes(bytes) => object.member(name).base64url(bytes),
+                    Member::Permissions(permissions) => object.member(name).array(|items| {
+                        permissions.iter().try_for_each(|(resource, action)| {
+                            items.item().object(|item| {
+                                item.member("resource").str(&resource.to_string())?;
+                                item.member("action").str(&action.to_string())
+                            })
+                        })
+                    }),
                 })
             })
         });
@@ -603,6 +625,23 @@ impl fmt::Debug for Client {
             .field("handle", &self.handle)
             .finish_non_exhaustive()
     }
+}
+
+/// The string member `text` and the time member `time`, in seconds since the Unix epoch, of the JSON object `body`.
+fn timed(body: &[u8], text: &str, time: &str) -> Result<(String, Duration), Problem> {
+    let mut at = None;
+    let mut scratch = [Slot::EMPTY; 1 + MEMBERS_MAX as usize];
+    let [text] = json::read(body, &ANSWER, Rfc8259, &mut scratch, |reader| {
+        texts(reader.value(), [text], |name, value| match *name == time {
+            true => value
+                .number()?
+                .to_u64()
+                .map(|seconds| at = Some(Duration::from_secs(seconds))),
+            false => value.skip(),
+        })
+    })
+    .map_err(invalid)?;
+    text.zip(at).ok_or_else(refuse)
 }
 
 /// The one-use code of `query`, the query `code=<base64url>` of the redirect of an approval.

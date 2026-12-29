@@ -17,6 +17,9 @@
 //! ancestor ([`Grant::chain`]), so a revocation, a change, or a stop of an ancestor ends each grant below it in the same
 //! commit, and a charge of a child counts in the budget of each ancestor too.
 //!
+//! An agent signs each request. For a client that cannot sign, such as `docker push`, one signed request gives a short
+//! secret for named permissions, where the policy permits it ([`Grants::secret`]).
+//!
 //! The active-access page of an owner shows the sessions of [`crate::session::Sessions::list`] and the agents of
 //! [`Grants::list`] together. Each commit that binds an agent identity also writes its entry under its owner, next to
 //! its grant, so the page lists each agent: a new agent with no access, and each agent with its grant. Only a human
@@ -52,12 +55,14 @@ pub use self::history::History;
 pub use self::hold::{
     Ack, DEADLINE_DEFAULT, DEADLINE_MAX, Hold, PENDING_MAX, REFUSAL_BYTES_MAX, Refusal, Settle, Settlement,
 };
+pub use self::secret::{SECRET_CHARS, SECRET_LIFETIME, SECRET_PERMISSIONS_MAX, short_secret};
 pub use self::usage::{GRANULARITY_DEFAULT, LastUse, USES_DEFAULT, Usage};
 
 pub(crate) mod budget;
 mod credential;
 mod history;
 pub mod hold;
+mod secret;
 mod usage;
 
 /// The most records of one page of [`Grants::list`]: for each agent, its entry, its grant, the last use of the grant,
@@ -1557,6 +1562,15 @@ pub enum Error {
     Audience,
     /// The grant does not name the action on the resource.
     Permission,
+    /// A short secret does not serve the request: the policy permits none for the action
+    /// ([`Permit::secret`](authz::Permit::secret)), the secret does not name the action on the resource, or the request
+    /// asks for a secret. The agent signs the request.
+    Unsigned,
+    /// The text is no current short secret: it ended, a restore ended it, or it never was one. The agent signs a request
+    /// for a new one ([`Grants::secret`]).
+    Secret,
+    /// This build on this CPU cannot encode a short secret with data-independent timing.
+    Dit,
     /// The owner limits the action with a budget or an approval of each operation, and the path of the request serves
     /// no such limit: [`Auth::agent`](crate::auth::Auth::agent), or a use of a scope with no charge or no approval
     /// ([`Granted::enforce`](crate::authz::Granted::enforce)).
@@ -1657,6 +1671,9 @@ impl fmt::Display for Error {
             Self::Expired => f.write_str("the deadline of the grant passed"),
             Self::Audience => f.write_str("the grant does not name the audience"),
             Self::Permission => f.write_str("the grant does not name the action on the resource"),
+            Self::Unsigned => f.write_str("a short secret does not serve the request, so the agent signs it"),
+            Self::Secret => f.write_str("the text is no current short secret"),
+            Self::Dit => f.write_str("this build on this CPU cannot encode the secret with data-independent timing"),
             Self::Limited => {
                 f.write_str("the owner limits the action, and the path charges no cost or takes no approval")
             }

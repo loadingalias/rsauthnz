@@ -28,8 +28,8 @@ use super::{
     parameter, refuse, reply, required, text, texts,
 };
 use crate::bridge::{
-    KEY_SET, RESOURCE_METADATA, SERVER_METADATA, authorization, bearer_token, dpop_proof, dpop_token, token,
-    token_body, token_error,
+    KEY_SET, RESOURCE_METADATA, SERVER_METADATA, authorization, bearer_token, dpop_proof, dpop_token, short_secret,
+    token, token_body, token_error,
 };
 use crate::{
     Problem, ProblemKind, SignedBody, json as json_reply, machine_json, split_host, verify_signature, waiting,
@@ -86,26 +86,31 @@ impl Terms {
 }
 
 impl<S: Store + Journal + Clone> Routes<S> {
-    /// The scope of the request of an agent for `action` on `resource`, for a route of the application: an HTTP message
-    /// signature of an enrolled agent, or the token of a client of the bridge, for the audience of the site. A token
-    /// comes as a bearer token, or with the `DPoP` scheme and a DPoP proof of the key that binds it (RFC 9449), which
-    /// the check takes for the method of the request and the origin of the resource of the bridge with the path. The
-    /// replay insert of a signature or a proof comes first. Call it before the work of the route, also before an effect
-    /// outside the store. The request of an upload that is not in memory has a [`BodyDigest`](crate::BodyDigest) as its
-    /// body.
+    /// The scope of the request of an agent for `action` on `resource`, for a route of the application. For the audience
+    /// of the site, the request has one of these:
+    ///
+    /// - The HTTP message signature of an enrolled agent.
+    /// - The short secret of an enrolled agent ([`short_secret`]).
+    /// - The token of a client of the bridge, as a bearer token.
+    /// - Such a token with the `DPoP` scheme and a DPoP proof of the key that binds it (RFC 9449). The check takes the
+    ///   proof for the method of the request and the origin of the resource of the bridge with the path.
+    ///
+    /// The replay insert of a signature or a proof comes first. Call it before the work of the route, also before an
+    /// effect outside the store. The request of an upload that is not in memory has a
+    /// [`BodyDigest`](crate::BodyDigest) as its body.
     ///
     /// It refuses an action that the owner limits with a budget or an approval of each operation, because a route that
     /// does not serve the limit would ignore it. A route that serves both calls [`Self::agent_limited`].
     ///
     /// Cost class: [`Verify`](rsauthnz::limits::Class::Verify). The checks of the signature, the token, or the proof,
-    /// the replay insert, and the reads of the grant.
+    /// the replay insert, and the reads of the grant. A short secret needs one keyed read in place of the first two.
     ///
     /// # Errors
     ///
-    /// [`ProblemKind::Unauthorized`] for a request with no signature and no token, with a token that does not verify, or
-    /// with a DPoP proof that refuses or a token that binds another key: its response names the resource metadata of
-    /// the site. [`Recovery::Wait`] if the store has no room for the record of a proof now. The [`Problem`] of each
-    /// other refusal.
+    /// [`ProblemKind::Unauthorized`] for a request with no signature, secret, or token, with a secret that ended, or with
+    /// a token that does not verify. Also for a DPoP proof that refuses, or a token that binds another key. The response
+    /// names the resource metadata of the site. [`Recovery::Wait`] if the store has no room for the record of a proof
+    /// now. The [`Problem`] of each other refusal.
     pub async fn agent<B: SignedBody>(
         &self,
         request: &Request<B>,
@@ -140,7 +145,7 @@ impl<S: Store + Journal + Clone> Routes<S> {
             .map_err(Problem::from)
     }
 
-    /// The evidence of the agent of `request`: its signature or its token.
+    /// The evidence of the agent of `request`: its signature, its short secret, or its token.
     async fn evidence<B: SignedBody>(&self, request: &Request<B>) -> Result<Evidence, Problem> {
         const REFUSED: ProblemKind = ProblemKind::Unauthorized { token: true };
         if let Some(token) = dpop_token(request) {
@@ -159,6 +164,13 @@ impl<S: Store + Journal + Clone> Routes<S> {
                     Problem::new(ProblemKind::Recovery(Recovery::Wait), error)
                 }
                 auth::Error::Bridge(_) | auth::Error::NoBridge => Problem::new(REFUSED, error),
+                error => error.into(),
+            });
+        }
+        if let Some(secret) = short_secret(request) {
+            let presented = self.auth.secret_agent(secret.as_str()).await;
+            return presented.map_err(|error| match error {
+                auth::Error::Grant(grant::Error::Secret) => Problem::new(REFUSED, error),
                 error => error.into(),
             });
         }
@@ -251,6 +263,21 @@ impl<S: Store + Journal + Clone> Routes<S> {
         let key = base64url(&key)?.try_into().map_err(|_| refuse())?;
         self.auth.agent_web_key(&self.evidence(request).await?, key).await?;
         Ok(done())
+    }
+
+    /// A short secret of the agent of the signature of the request, for a client that cannot sign.
+    pub(super) async fn agent_secret<B: AsRef<[u8]>>(&self, request: &Request<B>) -> Answer {
+        let ([], asked) = grant_terms(machine_json(request, BODY_BYTES_MAX)?, [])?;
+        let permissions = asked.permissions.into_iter();
+        let permissions: Vec<_> = permissions.map(|named| (named.resource, named.action)).collect();
+        let evidence = self.evidence(request).await?;
+        let (secret, end) = self.auth.agent_secret(&evidence, &permissions).await?;
+        reply(|place| {
+            place.object(|out| {
+                out.member("secret").str(secret.as_str())?;
+                out.member("expires").u64(end.as_secs())
+            })
+        })
     }
 
     /// The JWK set of the agent with the identifier value `value`, for the verifiers of other sites.

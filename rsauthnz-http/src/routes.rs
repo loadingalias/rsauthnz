@@ -61,6 +61,7 @@
 //! | `POST /agents/paired` | The body of `POST /agents/pair` | `{"agent","owner","generation"}` of the identity of the pairing, after a lost reply. It commits nothing |
 //! | `POST /agents/rotate` | JSON of an agent: `{"agent","old_key","new_key","old_signature","new_signature"}`, with a signature of the [statement](rsauthnz::agent::Rotation::statement) by each key | `{}` |
 //! | `POST /agents/web-key` | `{"key"}` of an agent, the 32 bytes of an Ed25519 public key in base64url, with its HTTP message signature | `{}` after the commit: the key signs the requests of the agent for other sites (Web Bot Auth), in place of an earlier one |
+//! | `POST /agents/secret` | `{"permissions":[{"resource","action"}]}` of an agent, with its HTTP message signature | `{"secret","expires"}` after the commit: a [short secret](rsauthnz::grant::Grants::secret) for a client that cannot sign, which [`Routes::agent`] takes as an HTTP Basic password or a bearer token until `expires`, in seconds since the Unix epoch. `403` for an action whose permit has no [`secret`](rsauthnz::authz::Permit::secret) |
 //! | `GET /agents/keys/<value>` | | The JWK set with the key of `POST /agents/web-key` of the agent with that identifier value, or `{"keys":[]}` when it ended or has none. A verifier can keep it for 60 seconds |
 //! | `POST /agents/workload` | `{"name","issuer","subject","claims":{…},"deadline","permissions"}`: the workload that the account approves for each of its runs ([`Standing`](rsauthnz::agent::Standing)), and the grant | `{"agent","permissions","deadline"}` after the commit. The person puts `agent` into the workload. Needs a fresh user verification |
 //! | `POST /agents/child` | JSON of a parent agent: `{"agent","key","child_key","name","deadline","permissions","allowance","nonce","proof"}`, with its own key as `key`, whose proof covers [`child_statement`](rsauthnz::agent::child_statement) | `{"agent","permissions","deadline"}`: the grant of the child after its commit. `403` for more than the grant or the allowance of the parent gives, and `409` when the parent has the most live children |
@@ -294,6 +295,7 @@ impl<S: Store + Journal + Clone> Routes<S> {
             "/agents/paired" => boxed(|| self.agent_paired(&request)).await,
             "/agents/rotate" => boxed(|| self.agent_rotate(&request)).await,
             "/agents/web-key" => boxed(|| self.agent_web_key(&request)).await,
+            "/agents/secret" => boxed(|| self.agent_secret(&request)).await,
             path if get && let Some(agent) = path.strip_prefix(WEB_KEYS) => boxed(|| self.agent_web_keys(agent)).await,
             "/agents/workload" => boxed(|| self.agent_workload(&request)).await,
             "/agents/child" => boxed(|| self.agent_child(&request)).await,

@@ -450,7 +450,7 @@ fn the_restore_decision_keeps_new_anchors_and_lists_doubts_in_journal_order() {
     let decision = restore(&history, &reads(&history, &[(&a1p, 1), (&a2c, 1), (&boot, 1)], &[])).unwrap();
     assert_eq!(decision.anchors, [anchor(&a1s, Role::SignIn(account("a1")))]);
     assert!(decision.facts.iter().all(|fact| fact.key != a1p));
-    for kind in [Kind::SignIn, Kind::Session, Kind::ProviderSession] {
+    for kind in [Kind::SignIn, Kind::Session, Kind::ProviderSession, Kind::AgentSecret] {
         assert!(decision.ends.contains(&kind), "{kind:?}");
     }
     let operations: Vec<_> = decision

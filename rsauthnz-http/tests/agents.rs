@@ -143,8 +143,8 @@ fn parameter<'a>(location: &'a str, name: &str) -> &'a str {
         .expect("the parameter")
 }
 
-/// The authorization policy of the site: each human holds `test:doc.read` on `test:doc-1`, and may retire an algorithm
-/// or rotate the issuer key of the site within 30 seconds of a sign-in.
+/// The authorization policy of the site: each human holds `test:doc.read` on `test:doc-1`, which a short secret serves
+/// too, and may retire an algorithm or rotate the issuer key of the site within 30 seconds of a sign-in.
 struct Docs {
     version: AuthorityVersion,
 }
@@ -165,6 +165,7 @@ impl Policy for Docs {
                 ..Requirements::PASSKEY
             },
             expires: Duration::from_secs(START + 365 * 24 * 60 * 60),
+            secret: read,
             ..request.permit(&self.version)
         })
     }
@@ -603,6 +604,25 @@ impl Site {
             .expect("the fields");
         add_signature(request.headers_mut(), &signed);
         request
+    }
+
+    /// The answer to the JSON `body` at `path`, which the agent with `key` and `credential` signs with a nonce of the
+    /// byte `nonce`.
+    fn signed_post(
+        &self,
+        key: &AgentKey,
+        credential: &[u8],
+        path: &str,
+        body: String,
+        nonce: u8,
+    ) -> (StatusCode, String) {
+        let request = Request::post(path)
+            .header("content-type", "application/json")
+            .body(body.into_bytes())
+            .expect("a request");
+        let response = ready(self.routes.serve(self.signed(key, credential, request, nonce)));
+        let status = response.status();
+        (status, String::from_utf8(response.into_body()).expect("text"))
     }
 
     /// The scope of the request `request` of an agent for the read of `test:doc-1`.
@@ -1461,6 +1481,11 @@ mod custody;
 #[cfg(test)]
 #[path = "agents/policy.rs"]
 mod policy;
+
+// `cfg(test)` marks the helpers of the secret tests as test code for Clippy.
+#[cfg(test)]
+#[path = "agents/secret.rs"]
+mod secret;
 
 // `cfg(test)` marks the helpers of the event tests as test code for Clippy.
 #[cfg(test)]

@@ -71,8 +71,9 @@ fn bring(listener: Listener, location: &str) -> String {
 }
 
 /// Contract: an agent enrolls with the approval that the browser brings to its listener. With a grant, it signs
-/// requests that the site accepts, also after the end of its first credential. After a new grant, [`Client::renew`]
-/// gets a credential of that grant. After its owner ends it, the same program pairs again and signs as the new agent.
+/// requests that the site accepts, also after the end of its first credential. It gets a short secret for a program that
+/// cannot sign. After a new grant, [`Client::renew`] gets a credential of that grant. After its owner ends it, the same
+/// program pairs again and signs as the new agent.
 #[test]
 fn an_agent_enrolls_with_a_browser_and_signs_with_a_current_credential() {
     let site = Site::new("client-agent");
@@ -116,6 +117,11 @@ fn an_agent_enrolls_with_a_browser_and_signs_with_a_current_credential() {
     // The memory binding refuses each signature from before its start plus the skew of an agent and twice the bound.
     site.advance(60);
     assert_eq!(read(agent), Ok(()));
+    let named = [(id("test:doc-1"), id("test:doc.read"))];
+    let (secret, end) = ready(client.short_secret(agent, &named)).expect("a short secret");
+    assert_eq!(end, site.now().estimate() + grant::SECRET_LIFETIME);
+    let bearer = format!("Bearer {}", secret.as_str());
+    site.standard(&bearer, "test:doc.read").unwrap();
     site.post(&mut browser, "/grants", draft.as_bytes());
     assert!(read(agent).is_err(), "the credential of the earlier grant");
     client.renew();

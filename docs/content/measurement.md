@@ -30,7 +30,7 @@ A result of your own computer gives direction only.
 | `provider-sign-in` | A sign-in with a provider, from its callback to the committed session. The reply of the provider is ready |
 | `id-token-es256`, `id-token-rs256` | The check of an ID token |
 | `native-request` | The check of a request of an agent on a connection that the agent proved its key on |
-| `signed-request`, `bearer-request` | The check of a request of an agent with a signature, or with an access token |
+| `signed-request`, `bearer-request`, `secret-request` | The check of a request of an agent with a signature, an access token, or a [short secret](short-secret.md) |
 | `signature-ed25519` | The check of an Ed25519 signature of a request and its credential, with no store |
 | `credential-*`, `jwt-*` | The first check of a credential, or of a JWT access token |
 | `trust-refresh` | The refresh of a remote verifier with a new snapshot |

@@ -26,7 +26,7 @@ let auth = Auth::builder("https://app.example", "Example")
     .await?;
 
 let (owner, viewer) = (Relation::new("owner")?, Relation::new("viewer")?);
-let rule = |action, path| Rule { action, path, requires: Requirements::PASSKEY };
+let rule = |action, path| Rule { action, path, requires: Requirements::PASSKEY, secret: false };
 let rules = Rules::new(vec![
     rule(Id::new("example", "doc.read")?, vec![viewer.clone()]),
     rule(Id::new("example", "doc.read")?, vec![owner.clone()]),

@@ -64,6 +64,7 @@ fn read_x(requires: Requirements) -> Permit {
         version: version(7),
         requires,
         expires: Duration::from_secs(2_000),
+        secret: false,
     }
 }
 

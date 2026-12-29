@@ -40,7 +40,8 @@ You choose two times when you make the store:
 ## Read the audit log
 
 Each commit writes one audit record: who acted, for which owner, the action, the time, each changed record, the cost,
-and each security event. The records have the order of the commits, also across a restart and a move.
+each security event, and the digest of a [short secret](short-secret.md). The records have the order of the commits, also
+across a restart and a move.
 
 ```rust
 use core::num::NonZeroUsize;

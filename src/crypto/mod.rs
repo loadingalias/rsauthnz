@@ -33,8 +33,10 @@ pub(crate) mod secret;
 
 use alloc::boxed::Box;
 use alloc::string::String;
+use alloc::vec;
 use alloc::vec::Vec;
 
+use rscodec::DitUnknown;
 use rscodec::base64::Profile::Url;
 use rscrypto::auth::{
     EcdsaP256PublicKey, EcdsaP256SecretKey, EcdsaP256Signature, EcdsaP384PublicKey, EcdsaP384Signature,
@@ -43,8 +45,12 @@ use rscrypto::auth::{
     MlDsa65PublicKey, MlDsa65SecretKey, MlDsa65Signature, SlhDsaSha2_128s, SlhDsaSha2_128sPublicKey,
     SlhDsaSha2_128sSecretKey,
 };
-use rscrypto::{HmacSha256, HmacSha256Tag, RsaPkcs1v15Profile, RsaPssProfile, RsaPublicKey, RsaPublicKeyPolicy};
+use rscrypto::{
+    ChaCha20Rng, HmacSha256, HmacSha256Tag, RsaPkcs1v15Profile, RsaPssProfile, RsaPublicKey, RsaPublicKeyPolicy,
+    SecretBytes, SecretString,
+};
 
+use crate::clear::cleared;
 use crate::limits::{Limit, SignatureBudget};
 
 /// Draft 06 used -59 for ML-DSA-65 + Ed25519. Draft 07 omits this profile.
@@ -55,6 +61,9 @@ const ML_DSA_65_ECDSA_P256_DRAFT: i64 = -55;
 
 /// The most bits of the modulus of an RSA key of [`Algorithm::Rs256`] and [`Algorithm::Ps256`].
 const RSA_MODULUS_BITS_MAX: usize = 4096;
+
+/// The characters of a secret of [`secret_text`].
+pub(crate) const SECRET_CHARS: usize = 43;
 
 /// A trusted signature profile: the algorithm of a trusted key. A trusted profile fixes the algorithm, so input never
 /// selects one.
@@ -538,6 +547,21 @@ pub(crate) fn digest_text(digest: &[u8; 32]) -> String {
         .encode(digest, &mut text)
         .expect("32 bytes have 43 base64url characters");
     core::str::from_utf8(text).expect("base64url is ASCII").into()
+}
+
+/// A new secret from `random`, the base64url text of 32 random bytes, and the SHA-256 digest of the text. The encoding
+/// has data-independent timing.
+pub(crate) fn secret_text(random: &mut ChaCha20Rng) -> Result<(SecretString, [u8; 32]), DitUnknown> {
+    let Ok(bytes) = SecretBytes::<32>::try_fill_with(|bytes| {
+        random.fill_bytes(bytes);
+        Ok::<_, !>(())
+    });
+    let mut text = vec![0; SECRET_CHARS];
+    rscodec::with_dit(|dit| Url.encode_secret(dit, bytes.as_bytes(), &mut text).map(drop))?
+        .expect("43 characters hold 32 bytes");
+    let digest = cleared(|| sha256(&text));
+    let text = String::from_utf8(text).expect("base64url is ASCII");
+    Ok((SecretString::from_string(text), digest))
 }
 
 /// The SHA-256 digest of the concatenation of `parts`, with no buffer that holds it. Thus a part can be a secret: the

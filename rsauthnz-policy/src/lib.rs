@@ -28,7 +28,7 @@
 //!
 //! | Record | Key | Form |
 //! | --- | --- | --- |
-//! | Rules | [`store::policy_key`] | `["rsauthnz.policy.rules.2", [[action, [relation, …], user verified, phishing resistant, maximum age in seconds or null, approval], …]]` |
+//! | Rules | [`store::policy_key`] | `["rsauthnz.policy.rules.3", [[action, [relation, …], user verified, phishing resistant, maximum age in seconds or null, approval, secret], …]]` |
 //! | Tuple | [`Kind::Tuple`] and the SHA-256 digest of `["rsauthnz.policy.tuple.1", authority, resource, relation, principal]` | `["rsauthnz.policy.tuple.1", resource, relation, principal, end in seconds or null]` |
 //! | Link | [`Kind::Tuple`] and the SHA-256 digest of `["rsauthnz.policy.link.1", authority, resource, relation]` | `["rsauthnz.policy.link.1", resource, relation, [resource, …]]` |
 //!
@@ -67,6 +67,7 @@
 //!         max_age: Duration::from_secs(300),
 //!         ..Requirements::PASSKEY
 //!     },
+//!     secret: false,
 //! }])?;
 //! // The tuple: alice is an administrator of the site.
 //! let alice = Principal::Human(Id::new("app.example", "alice")?);
@@ -122,7 +123,7 @@ pub const RULES_MAX: usize = 64;
 pub const STEP_WORK_MAX: usize = 64;
 
 /// The first item of the record form of the rules, of a tuple, and of a link.
-const RULES: &str = "rsauthnz.policy.rules.2";
+const RULES: &str = "rsauthnz.policy.rules.3";
 const TUPLE: &str = "rsauthnz.policy.tuple.1";
 const LINK: &str = "rsauthnz.policy.link.1";
 
@@ -178,6 +179,8 @@ pub struct Rule {
     pub path: Vec<Relation>,
     /// The evidence that the action requires, and the approval that the operation of an agent needs.
     pub requires: Requirements,
+    /// Whether a short secret of an agent serves the action too ([`Permit::secret`]).
+    pub secret: bool,
 }
 
 /// The rules of one policy version, in their order.
@@ -219,6 +222,7 @@ impl Rules {
                     Value::Unsigned(age.as_secs())
                 },
                 Value::Bool(rule.requires.approval),
+                Value::Bool(rule.secret),
             ])
         });
         form(vec![Value::Text(RULES), Value::Array(rules.collect())])
@@ -241,6 +245,7 @@ impl Rules {
                 Value::Bool(phishing_resistant),
                 age,
                 Value::Bool(approval),
+                Value::Bool(secret),
             ] = rule.as_slice()
             else {
                 return None;
@@ -262,6 +267,7 @@ impl Rules {
                     },
                     approval: *approval,
                 },
+                secret: *secret,
             })
         });
         Self::new(rules.collect::<Option<_>>()?).ok()
@@ -429,7 +435,7 @@ impl Policy for Stored {
             self.superseded.store(true, Ordering::Relaxed);
             return Step::Decide(None);
         }
-        let mut held: Option<(Duration, Requirements)> = None;
+        let mut held: Option<(Duration, &Rule)> = None;
         for rule in self.rules.0.iter().filter(|rule| rule.action == *request.action) {
             let expires = self.holds(rule, request, &mut walk);
             if walk.work == 0 {
@@ -439,7 +445,7 @@ impl Policy for Stored {
             if let Some(expires) = expires
                 && held.is_none_or(|(end, _)| expires > end)
             {
-                held = Some((expires, rule.requires));
+                held = Some((expires, rule));
             }
             // No later rule ends after a rule with no end, and no later rule adds a key to a full step.
             let last = walk.need.is_empty() && held.is_some_and(|(end, _)| end == Duration::MAX);
@@ -451,9 +457,10 @@ impl Policy for Stored {
             walk.need.truncate(authz::STEP_KEYS_MAX);
             return Step::Read(walk.need);
         }
-        Step::Decide(held.map(|(expires, requires)| Permit {
-            requires,
+        Step::Decide(held.map(|(expires, rule)| Permit {
+            requires: rule.requires,
             expires,
+            secret: rule.secret,
             ..request.permit(&self.version)
         }))
     }

@@ -94,6 +94,7 @@ let scope = routes.agent(&request, &action, &resource).await?;
 - Before each part of a long response, call `auth.agent_enforce(&scope, &action, &resource).await?`. Then a revocation stops
   the response.
 - An agent on a TLS connection of your own protocol proves its key once ([Native sessions](native-sessions.md)).
+- A client that cannot sign, such as `docker push`, sends a [short secret](short-secret.md).
 - A device with no connection to the site checks a [signed snapshot of the grants](trust-snapshots.md#check-the-grant-of-an-agent-offline).
 
 [Sign the requests of an agent](http-signatures.md) has the signature, its window, and uploads.

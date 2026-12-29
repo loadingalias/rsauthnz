@@ -189,11 +189,7 @@ impl<S: Store + Journal + Clone> Auth<S> {
         let (store, _, random) = slot.parts();
         let decided = self.decide(store, &fresh, grant, now).await?;
         let proposal = self.inner.grants.agents.offer(&fresh, decided.as_ref(), now, random)?;
-        manage::artifact(&mut slot, proposal, now, |bytes| {
-            let text = core::str::from_utf8(bytes).ok()?;
-            Some(SecretString::from_string(String::from(text)))
-        })
-        .await
+        manage::artifact(&mut slot, proposal, now, manage::secret_text).await
     }
 
     /// The first grant `grant` that the owner of `fresh` chooses, as the policy permits it now ([`grant::Grants::decide`]), or
@@ -614,6 +610,50 @@ impl<S: Store + Journal + Clone> Auth<S> {
             httpsig::AcceptError::Refused(error) => Error::Signature(error),
             httpsig::AcceptError::Unknown(_) => Error::Outcome(Recovery::Refuse),
         })
+    }
+
+    /// A short secret for `permissions` of the agent that signed the request of `evidence`, with its end, for a client
+    /// that cannot sign ([`Grants::secret`](grant::Grants::secret)).
+    ///
+    /// Cost class: [`Mutate`](crate::limits::Class::Mutate). The check of [`Auth::agent`] for each permission, and one
+    /// commit.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::NoPolicy`] with no authorization policy. [`Error::Grant`] for each refusal of the secret.
+    /// [`Error::Outcome`] with [`Recovery::Restart`] when a lost reply leaves a receipt with no secret: ask for a new
+    /// one. The errors of [`Auth::slot`] and [`Slot::commit`](super::Slot::commit).
+    pub async fn agent_secret(
+        &self,
+        evidence: &Evidence,
+        permissions: &[(Id<Resource>, Id<Action>)],
+    ) -> Result<(SecretString, Duration), Error<<S as Store>::Error>> {
+        let policy = &*self.authorization().await?;
+        let now = self.now();
+        let mut slot = self.take(None, now).await?;
+        let (store, driver, random) = slot.parts();
+        let grants = &self.inner.grants;
+        let issue = grants.secret(store, evidence, permissions, policy, now, random, driver);
+        let (proposal, plan, end) = issue.await?;
+        let secret = manage::artifact(&mut slot, (proposal, plan), now, manage::secret_text).await?;
+        Ok((secret, end))
+    }
+
+    /// The evidence of the agent of a request with the short secret `secret` of [`Auth::agent_secret`], for
+    /// [`Auth::agent`]. [`short_secret`](grant::short_secret) reads the secret of a request.
+    ///
+    /// Cost class: [`Verify`](crate::limits::Class::Verify). One keyed lookup.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Grant`] with [`grant::Error::Secret`] for a text that is no current secret, and [`Error::Store`] if the
+    /// lookup fails.
+    pub async fn secret_agent(&self, secret: &str) -> Result<Evidence, Error<<S as Store>::Error>> {
+        Ok(self
+            .inner
+            .grants
+            .presented(&mut self.store(), secret, self.now())
+            .await?)
     }
 
     /// The evidence of the client agent of the bearer bridge with the access token `token`, for [`Auth::agent`]. The

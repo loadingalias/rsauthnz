@@ -702,6 +702,7 @@ fn policy(evidence: &Evidence, now: Reading) -> Verdict {
             ..Requirements::NONE
         },
         expires: now.estimate() + Duration::from_secs(600),
+        secret: false,
     };
     let unbounded = Reading::new(now.estimate(), None, ReadingSource::Caller);
     let cases = [

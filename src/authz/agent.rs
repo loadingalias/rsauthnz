@@ -30,9 +30,13 @@ use crate::transition::{self, Audit, Dependency, Key, OperationId, Proposal};
 /// the revision of its grant, and the audience, or the evidence of a bearer token of a client agent of the bearer bridge
 /// ([`bridge::bearer`]). Each holder has one proof: an enrolled agent, or a run of an approved workload, proves its key
 /// with a credential of the purpose [`grant::purpose`], and a client agent presents a bearer token of the purpose
-/// [`bridge::purpose`]. The check reads the identity of the agent and its grant from one store state
-/// ([`Store::read_keys`]), with the records that the first step of the decision of `policy` names ([`Policy::step`]). A
-/// later step reads its keys with each of these keys from one store state again. Then the credential must be of the
+/// [`bridge::purpose`]. The evidence of a short secret ([`Grants::presented`]) has the credential of the signed request
+/// that got the secret, so its check reads the same records. The secret must also name the action on the resource, and
+/// the permit of `policy` must take a secret ([`Permit::secret`](super::Permit::secret)).
+///
+/// The check reads the identity of the agent and its grant from one store state ([`Store::read_keys`]), with the records
+/// that the first step of the decision of `policy` names ([`Policy::step`]). A later step reads its keys with each of
+/// these keys from one store state again. Then the credential must be of the
 /// authority of `grants`, and must name the owner of the identity and the current revision of the grant. The key that
 /// proved the possession must be the current key of the agent. For the agent of a workload, it is the key of the run that
 /// got the credential. The grant must name the audience of the credential and the action on the resource, and `policy`
@@ -67,8 +71,9 @@ use crate::transition::{self, Audit, Dependency, Key, OperationId, Proposal};
 /// an ancestor has no grant, and [`Error::Revision`] if a change replaced the grant of an ancestor. [`Error::Expired`] at or after the
 /// end of the credential, its issuer key, or the grant. [`Error::Audience`] and [`Error::Permission`] for an audience or a permission that the grant
 /// does not name, [`Error::Policy`] for a grant of another policy version, and [`Error::Authority`] if the owner does
-/// not hold the permission now. [`Error::Undecided`] for a decision over the bounds of its steps. [`Error::Record`] for
-/// a record with no valid form, [`Error::Time`] for a reading with no bound, and [`Failure::Store`] if a read fails.
+/// not hold the permission now. [`Error::Unsigned`] for a short secret that does not serve the action on the resource.
+/// [`Error::Undecided`] for a decision over the bounds of its steps. [`Error::Record`] for a record with no valid form,
+/// [`Error::Time`] for a reading with no bound, and [`Failure::Store`] if a read fails.
 pub async fn check_agent<S: Store>(
     grants: &Grants,
     store: &mut S,
@@ -145,6 +150,7 @@ pub async fn check_agent<S: Store>(
         algorithms: (evidence.algorithm(), artifact.algorithm),
         issuer: artifact.issuer,
         authentication,
+        secret: artifact.secret.as_ref().map(|secret| secret.record.clone()),
         consumption: None,
         limits: grants.limits,
     })
@@ -226,6 +232,10 @@ impl Grant {
             resource,
         };
         let permit = decision.valid(&request, latest).ok_or(Error::Authority)?;
+        if let Some(secret) = &artifact.secret {
+            let named = |(named, by): &(Id<Resource>, Id<Action>)| named == resource && by == action;
+            (permit.secret && secret.permissions.iter().any(named)).ok_or(Error::Unsigned)?;
+        }
         let end = self.deadline.min(permit.expires).min(artifact.end());
         Ok((permission, permission.approval.under(permit), end))
     }
@@ -289,6 +299,8 @@ pub struct Granted {
     issuer: [u8; 32],
     /// The authentication of the proof that the retired set leaves.
     authentication: Option<Authentication>,
+    /// The record of the short secret that authenticated the request, which the audit record of its operation names.
+    secret: Option<Key>,
     /// The consumption of the approval of the operation, for a permission with the approval mark
     /// ([`Approvals::consume`](crate::approval::Approvals::consume)).
     pub(crate) consumption: Option<Consumption>,
@@ -358,7 +370,8 @@ impl Granted {
 
     /// The authentication of the proof of the request that the retired set of the authority leaves at the check: the
     /// full authentication of its algorithm, or the remaining guarantee of a composite with a retired component, such
-    /// as [`Authentication::PostQuantum`]. `None` for a request whose proof has no signature of the agent.
+    /// as [`Authentication::PostQuantum`]. A bearer token gives the authentication of its issuer key, and a short secret
+    /// gives `None`.
     #[must_use]
     pub const fn authentication(&self) -> Option<Authentication> {
         self.authentication
@@ -424,10 +437,11 @@ impl Granted {
     }
 
     /// The proposal of an operation of the agent that commits, with the operation identity `operation` and the request
-    /// `request` of the application. The audit names the agent as the actor, its owner as a separate field, and the
-    /// action of the scope. The commit reads the identity, the grant, and the policy version of the check, so a
-    /// revocation, a change, or a relevant policy change before the commit refuses it, and it refuses at or after the
-    /// deadline. Add the changes of the operation to the proposal. Its request is `[resource, request]`.
+    /// `request` of the application. The audit names the agent as the actor, its owner as a separate field, the action of
+    /// the scope, and the record of the short secret of the request. The commit reads the identity, the grant, and the
+    /// policy version of the check, so a revocation, a change, or a relevant policy change before the commit refuses it,
+    /// and it refuses at or after the deadline. Add the changes of the operation to the proposal. Its request is
+    /// `[resource, request]`.
     /// The commit also reads each record of the decision of the policy, so a change of one before the commit refuses it.
     ///
     /// A permission with a budget needs the charge of the cost of the operation in the scope ([`Self::charge`]). The
@@ -556,6 +570,13 @@ impl Granted {
         let request = Value::Array(vec![self.resource.to_cbor(), request]);
         let mut proposal = Proposal::start(operation, audit, &request, self.limits)?;
         proposal.attribute(self.owner.clone());
+        proposal.secret.clone_from(&self.secret);
+        self.gate(&mut proposal)?;
+        Ok(proposal)
+    }
+
+    /// Adds to `proposal` each read of the check and the deadline of the scope.
+    pub(crate) fn gate(&self, proposal: &mut Proposal) -> Result<(), transition::Error> {
         let reads = [
             Dependency::Version(self.identity.0.clone(), self.identity.1.clone()),
             Dependency::Version(self.anchor.0.clone(), self.anchor.1.clone()),
@@ -568,7 +589,7 @@ impl Granted {
             proposal.read(read)?;
         }
         proposal.until(self.deadline);
-        Ok(proposal)
+        Ok(())
     }
 
     /// The agent.

@@ -227,6 +227,9 @@ pub struct Permit {
     pub requires: Requirements,
     /// The end of the permit, as the time since the Unix epoch. The permit is not valid at this time and after it.
     pub expires: Duration,
+    /// Whether a short secret of an agent serves the action too ([`Grants::secret`](crate::grant::Grants::secret)). A
+    /// thief of the secret acts as the agent until its end, so permit it only for a client that cannot sign.
+    pub secret: bool,
 }
 
 /// What an operation requires: the evidence of a person, and the approval of the operation of an agent.
@@ -417,8 +420,9 @@ impl<'a> Request<'a> {
         })
     }
 
-    /// The permit of this request under the policy version `version`. It has no end, and it requires
-    /// [`Requirements::PASSKEY`]. For another rule, change its field: `Permit { expires, ..request.permit(version) }`.
+    /// The permit of this request under the policy version `version`. It has no end, it requires
+    /// [`Requirements::PASSKEY`], and no short secret serves it. For another rule, change its field:
+    /// `Permit { expires, ..request.permit(version) }`.
     ///
     /// Cost class: [`Parse`](crate::limits::Class::Parse).
     #[must_use]
@@ -430,6 +434,7 @@ impl<'a> Request<'a> {
             version: version.clone(),
             requires: Requirements::PASSKEY,
             expires: Duration::MAX,
+            secret: false,
         }
     }
 }

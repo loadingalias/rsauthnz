@@ -204,6 +204,8 @@ pub const fn form(kind: Kind) -> Form {
         | Kind::Approval
         | Kind::BridgeCode
         | Kind::BridgeRefresh
+        // The agent signs a new request for a short secret at the destination.
+        | Kind::AgentSecret
         // Replay records: the replay floor of the activation refuses each value from before the export.
         | Kind::Replay
         | Kind::Signature => Form::Ended,

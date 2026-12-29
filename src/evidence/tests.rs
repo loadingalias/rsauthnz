@@ -1,6 +1,7 @@
+use alloc::vec;
 use core::time::Duration;
 
-use super::{Artifact, Backup, Binding, Evidence, EvidenceError, Method};
+use super::{Artifact, Backup, Binding, Evidence, EvidenceError, Method, Secret};
 use crate::cbor;
 use crate::credential::{Claims, Serial, Subject};
 use crate::crypto::Algorithm;
@@ -8,6 +9,7 @@ use crate::id::{Agent, Human, Id, Principal, Workload};
 use crate::limits::Limits;
 use crate::store::driver::Stamp;
 use crate::time::{Reading, ReadingSource};
+use crate::transition::Key;
 
 fn human() -> Principal {
     Principal::Human(Id::<Human>::new("acme", "u-17").unwrap())
@@ -65,14 +67,40 @@ fn possession(principal: Principal, subject: Subject) -> Evidence {
         end: Duration::from_secs(1_800_001_800),
         algorithm: Algorithm::MlDsa65EcdsaP256,
         issuer: [5; 32],
+        secret: None,
     });
     evidence
 }
 
+/// The proof of possession of an agent.
+fn signed() -> Evidence {
+    possession(
+        Principal::Agent(Id::<Agent>::new("acme", "u-17").unwrap()),
+        Subject::Agent {
+            agent: Id::new("acme", "u-17").unwrap(),
+            owner: Id::new("acme", "alice").unwrap(),
+            revision: Stamp { clock: 7, identity: 1 },
+        },
+    )
+}
+
+/// The evidence of a short secret of [`signed`], which ends after the credential.
+fn short() -> Evidence {
+    let secret = Secret {
+        record: Key::new(b"secret").unwrap(),
+        permissions: vec![(
+            Id::new("acme", "repo-x").unwrap(),
+            Id::new("acme", "repo.push").unwrap(),
+        )],
+    };
+    signed().short(&secret, Duration::from_secs(1_800_004_000)).unwrap()
+}
+
 /// Evidence reads back from its encoded CBOR form with each fact: the kind of its subject, the time
 /// with a known or an unknown bound, a measured reading of a PTP hardware clock or an NTP server with its
-/// relative bound, each binding, the algorithm of a signature, each backup state of a passkey, and the credential of
-/// a proof of possession with the owner and the grant revision of an agent and the key that proved it.
+/// relative bound, each binding, the algorithm of a signature, each backup state of a passkey, the credential of
+/// a proof of possession with the owner and the grant revision of an agent and the key that proved it, and the
+/// permissions and the end of a short secret.
 #[test]
 fn evidence_reads_back_from_its_cbor_form() {
     let agent = Principal::Agent(Id::<Agent>::new("acme", "u-17").unwrap());
@@ -123,7 +151,7 @@ fn evidence_reads_back_from_its_cbor_form() {
             Some(Algorithm::Es256),
         ),
         Evidence::new(
-            agent.clone(),
+            agent,
             Method::KeyPossession,
             time(None),
             false,
@@ -141,14 +169,8 @@ fn evidence_reads_back_from_its_cbor_form() {
             Some(Algorithm::Rs256),
         ),
         Evidence::new(human(), Method::Provider, time(None), false, false, None, None),
-        possession(
-            agent,
-            Subject::Agent {
-                agent: Id::new("acme", "u-17").unwrap(),
-                owner: Id::new("acme", "alice").unwrap(),
-                revision: Stamp { clock: 7, identity: 1 },
-            },
-        ),
+        signed(),
+        short(),
         possession(
             Principal::Workload(Id::<Workload>::new("acme", "runner-7").unwrap()),
             Subject::Workload(Id::new("acme", "runner-7").unwrap()),
@@ -161,19 +183,36 @@ fn evidence_reads_back_from_its_cbor_form() {
     }
 }
 
+/// A stored short secret with the method of a signed request, or with no permissions, does not read. So no record of a
+/// secret gives the authority of a signature.
+#[test]
+fn a_stored_short_secret_never_reads_as_a_signed_request() {
+    let (signed, short) = (signed(), short());
+    let (cbor::Value::Array(mut request), cbor::Value::Array(mut secret)) = (signed.to_cbor(), short.to_cbor()) else {
+        panic!("evidence is an array");
+    };
+    core::mem::swap(&mut request[2], &mut secret[2]);
+    for items in [request, secret] {
+        assert_eq!(
+            Evidence::from_cbor(&cbor::Value::Array(items)),
+            Err(EvidenceError::Form)
+        );
+    }
+}
+
 /// A form that another version wrote does not read as this one: a form with no name, and a form of another name with the
-/// same items, such as the sixth form, which had no issuer key in its artifact.
+/// same items, such as the seventh form, which had no short secret in its artifact.
 #[test]
 fn a_stored_form_of_another_version_refuses() {
     let evidence = Evidence::new(human(), Method::Passkey, time(None), true, true, None, None);
     let cbor::Value::Array(items) = evidence.to_cbor() else {
         panic!("evidence is an array");
     };
-    assert_eq!(items[0], cbor::Value::Text("rsauthnz.evidence.7"));
+    assert_eq!(items[0], cbor::Value::Text("rsauthnz.evidence.8"));
     let unnamed = cbor::Value::Array(items[1..].to_vec());
     assert_eq!(Evidence::from_cbor(&unnamed), Err(EvidenceError::Form));
     let mut renamed = items;
-    renamed[0] = cbor::Value::Text("rsauthnz.evidence.6");
+    renamed[0] = cbor::Value::Text("rsauthnz.evidence.7");
     assert_eq!(
         Evidence::from_cbor(&cbor::Value::Array(renamed)),
         Err(EvidenceError::Form)

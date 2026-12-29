@@ -22,6 +22,7 @@ use rsauthnz::cose::{PublicKey, TrustedKey};
 use rsauthnz::credential::{self, Claims, Serial, Subject};
 use rsauthnz::crypto::Algorithm;
 use rsauthnz::custody::{Handle, KeyId};
+use rsauthnz::evidence::Evidence;
 use rsauthnz::grant::{Approval, Permission};
 use rsauthnz::httpsig::{self, Body, LIFETIME_DEFAULT};
 use rsauthnz::id::{Id, Principal};
@@ -55,6 +56,7 @@ const CELLS: &[Cell] = &[
     ("signed-request", signed_request),
     ("signature-ed25519", signature),
     ("bearer-request", bearer_request),
+    ("secret-request", secret_request),
     ("credential-ed25519", || credential(Algorithm::Ed25519)),
     ("credential-ml-dsa-65", || credential(Algorithm::MlDsa65)),
     ("credential-composite", || credential(Algorithm::MlDsa65EcdsaP256)),
@@ -193,13 +195,17 @@ fn signed_request() -> Vec<Value> {
     };
     let (action, resource) = (read(), document());
     let run = move |signed: httpsig::Signed| {
-        let fields = signed.fields().map(|(name, value)| (name, value.as_bytes()));
-        let profile = site.auth.signatures().expect("the verifier");
-        let checked = profile.verify(&request(&fields), site.auth.now()).expect("a signature");
-        let evidence = ready(site.auth.signed_agent(checked)).expect("the first use");
-        ready(site.auth.agent(&evidence, &action, &resource)).expect("a scope")
+        ready(site.auth.agent(&proved(site, &signed), &action, &resource)).expect("a scope")
     };
     time(side(make, run), Some(least))
+}
+
+/// The evidence of the first use of the request with the signature fields `signed`.
+fn proved(site: &Site, signed: &httpsig::Signed) -> Evidence {
+    let fields = signed.fields().map(|(name, value)| (name, value.as_bytes()));
+    let profile = site.auth.signatures().expect("the verifier");
+    let checked = profile.verify(&request(&fields), site.auth.now()).expect("a signature");
+    ready(site.auth.signed_agent(checked)).expect("the first use")
 }
 
 /// The check of the signature of a request with Ed25519 keys, with no replay record and no grant. Each request has the
@@ -250,6 +256,24 @@ fn bearer_request() -> Vec<Value> {
     let (action, resource) = (read(), document());
     let run = move |()| {
         let evidence = ready(site.auth.bearer_agent(&token)).expect("the evidence");
+        ready(site.auth.agent(&evidence, &action, &resource)).expect("a scope")
+    };
+    let least = floor(Pair::new(Algorithm::Rs256), vec![7; 512], 1, 0);
+    time(side(|| (), run), Some(least))
+}
+
+/// The check of one request with a short secret of an agent: the record of the secret, and the grant. Each request has
+/// the same secret. The floor is the one of [`bearer_request`], because the secret takes the place of an access token.
+fn secret_request() -> Vec<Value> {
+    let site = Site::new(|build| build);
+    let agent = site.agent(&site.access());
+    let draft = draft(&agent.key, &agent.credential, &[7; httpsig::NONCE_BYTES]);
+    let evidence = proved(site, &signed(draft, |message| agent.sign(message)));
+    let (action, resource) = (read(), document());
+    let named = [(resource.clone(), action.clone())];
+    let (secret, _) = ready(site.auth.agent_secret(&evidence, &named)).expect("a short secret");
+    let run = move |()| {
+        let evidence = ready(site.auth.secret_agent(secret.as_str())).expect("the evidence");
         ready(site.auth.agent(&evidence, &action, &resource)).expect("a scope")
     };
     let least = floor(Pair::new(Algorithm::Rs256), vec![7; 512], 1, 0);
@@ -600,6 +624,7 @@ fn decision(resource: Option<&'static str>) -> Vec<Value> {
             action: read(),
             path: path.iter().copied().cloned().collect(),
             requires: Requirements::NONE,
+            secret: false,
         };
         let rules = Rules::new(vec![rule(&[&viewer]), rule(&[&parent, &viewer])]).expect("the rules");
         change(&site.auth, Change::Rules(&rules));

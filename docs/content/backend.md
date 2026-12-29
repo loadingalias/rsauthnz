@@ -9,7 +9,8 @@ client. Each method has the name and the result of its operation in the process 
 | `agent`, `agent_limited` | Check the request of an agent | One for each request |
 | `hold`, `capture`, `void`, `hold_outcome` | Hold and settle the cost of an operation of an agent | One for each call |
 
-A call for an agent carries the signed request of the agent. So a backend cannot use a grant with no request of its agent.
+A call for an agent carries the request of the agent, with its signature or its [short secret](short-secret.md). So a backend
+cannot use a grant with no request of its agent.
 
 ## Connect the backend
 

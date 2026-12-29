@@ -160,7 +160,7 @@ fn a_hosted_agent_enrolls_with_a_token_of_its_platform_and_the_review_gives_its_
 /// Contract: an owner approves a workload one time, and each run of it gets a credential for its own new key with no
 /// other prompt, within the one grant, also at another ref of the approved workflow file. A token of another workflow
 /// file, with no environment, or of another subject refuses with the cause. A token of another key refuses, and so does
-/// a request with no run. The end of the agent ends each run.
+/// a request with no run. Each run gets a short secret. The end of the agent ends each run and each secret.
 ///
 /// A start inside a name refuses at the approval, and so does a start of one part, because each of them also names the
 /// workloads of others. So does an issuer of no platform, and an allowance, which an agent with no key cannot use.
@@ -245,9 +245,19 @@ fn an_owner_approves_a_workload_once_and_each_run_gets_a_credential_for_its_own_
     };
     assert_eq!(serves("test:doc.read", 1), [true; 2]);
     assert_eq!(serves("test:doc.write", 2), [false; 2], "no wider than the grant");
+    let read = r#"{"resource":"test:doc-1","action":"test:doc.read"}"#;
+    let secrets = runs
+        .each_ref()
+        .map(|(key, credential)| site.secret(key, credential, read, 4));
+    let secrets = || {
+        secrets
+            .each_ref()
+            .map(|secret| site.standard(secret, "test:doc.read").is_ok())
+    };
+    assert_eq!(secrets(), [true; 2]);
     let revoke = format!(r#"{{"agent":"{agent}"}}"#);
     site.revoke(&mut browser, "/agents/revoke", revoke.as_bytes());
-    assert_eq!(serves("test:doc.read", 3), [false; 2]);
+    assert_eq!((serves("test:doc.read", 3), secrets()), ([false; 2], [false; 2]));
     let token = domain.svid_with(WORKLOAD, &key, 300, &right);
     assert_eq!(run(&key, &token, 18).0, StatusCode::FORBIDDEN);
 }

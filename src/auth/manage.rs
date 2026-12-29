@@ -510,11 +510,7 @@ impl<S: Store + Journal + Clone> Auth<S> {
             .rp
             .recovery_code(store, &fresh, &account.handle(), now, random, driver)
             .await?;
-        artifact(&mut slot, proposal, now, |bytes| {
-            let text = core::str::from_utf8(bytes).ok()?;
-            Some(SecretString::from_string(String::from(text)))
-        })
-        .await
+        artifact(&mut slot, proposal, now, secret_text).await
     }
 
     /// The options of a recovery of the account with the name `name`, with its recovery code `code`, for
@@ -593,6 +589,12 @@ pub(super) fn secret(bytes: &[u8]) -> Option<SecretVec> {
         Ok::<_, !>(())
     });
     filled.ok()
+}
+
+/// A copy of the secret text `bytes` in its owner, which clears it.
+pub(super) fn secret_text(bytes: &[u8]) -> Option<SecretString> {
+    let text = core::str::from_utf8(bytes).ok()?;
+    Some(SecretString::from_string(String::from(text)))
 }
 
 /// Commits `proposal` on `slot`, and gives `take` of the artifact of its receipt: creation options, an invitation, or

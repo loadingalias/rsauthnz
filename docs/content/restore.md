@@ -53,7 +53,7 @@ If step 3 stops, run it again. If it refuses, its `driver::Error` gives the caus
 | A new agent | It enrolls again |
 | New rules of a [stored policy](policy.md) | They stay. Write a new tuple or link again |
 | A charge of a budget | The budget refuses each charge until its window ends |
-| An open sign-in, an open request, an approval that nobody used | It ends. The person or the agent starts again |
+| An open sign-in, an open request, an approval that nobody used, a [short secret](short-secret.md) | It ends. The person or the agent starts again |
 
 Each receiver of security events gets [`events-lost-1`](events.md#events-lost-1). The log of [receipts](receipts.md) gets
 another name. A reader of the [audit log](storage.md#read-the-audit-log) sees a gap.

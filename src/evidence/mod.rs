@@ -10,19 +10,21 @@
 //! caller cannot mark an unverified claim as proved.
 
 use alloc::vec;
+use alloc::vec::Vec;
 use core::fmt;
 use core::time::Duration;
 
 use crate::cbor::Value;
 use crate::credential::{Claims, Serial, Subject};
 use crate::crypto::{Algorithm, Authentication, Primitive};
-use crate::id::{Id, IdError, Principal};
+use crate::id::{Action, Id, IdError, Principal, Resource};
 use crate::store::driver::Stamp;
 use crate::time::{Reading, ReadingSource};
+use crate::transition::Key;
 
 /// The name of the stored form of evidence. Each change of the form gets a new name. After the first release, the
 /// reader keeps each released form.
-const FORM: &str = "rsauthnz.evidence.7";
+const FORM: &str = "rsauthnz.evidence.8";
 
 /// The facts that one authentication proved.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -47,8 +49,9 @@ pub struct Evidence {
 }
 
 /// The credential that an authentication used: its verified claims, the key that proved its possession, or none for a
-/// bearer token, the SHA-256 digest of its signed content, and the end of its authority. The claims hold the issuer, the audience, the purpose, the
-/// serial, the validity interval, and the owner and the grant revision of an agent.
+/// bearer token, the SHA-256 digest of its signed content, and the end of its authority. The claims hold the issuer, the
+/// audience, the purpose, the serial, the validity interval, and the owner and the grant revision of an agent. The
+/// evidence of a short secret has the credential of the signed request that got it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Artifact {
     pub(crate) claims: Claims,
@@ -56,13 +59,25 @@ pub struct Artifact {
     /// whose request proved no key.
     pub(crate) confirmation: Option<[u8; 32]>,
     pub(crate) digest: [u8; 32],
-    /// The end of the credential, or the end of the other issuer key that verified it when that is earlier.
+    /// The end of the credential, or the end of the other issuer key that verified it when that is earlier. For a
+    /// short secret, the end of the secret.
     pub(crate) end: Duration,
     /// The algorithm of the issuer key that verified the credential.
     pub(crate) algorithm: Algorithm,
     /// The COSE Key Thumbprint of the issuer key that verified the credential: the retired set can name it
     /// ([`Retired::issuer_accepts`](crate::retire::Retired::issuer_accepts)).
     pub(crate) issuer: [u8; 32],
+    /// The short secret of [`Method::Secret`], or `None` for each other method.
+    pub(crate) secret: Option<Secret>,
+}
+
+/// The short secret that authenticated an agent.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Secret {
+    /// The key of its record.
+    pub(crate) record: Key,
+    /// Each resource and action that it serves.
+    pub(crate) permissions: Vec<(Id<Resource>, Id<Action>)>,
 }
 
 impl Artifact {
@@ -87,7 +102,7 @@ impl Artifact {
 
     /// The end of the authority of the credential, as the time since the Unix epoch: the end of the credential, or the
     /// end of the other issuer key that verified it ([`Profile::with_key`](crate::credential::Profile::with_key))
-    /// when that is earlier.
+    /// when that is earlier. For [`Method::Secret`], the end of the secret, which can be after the end of the credential.
     #[must_use]
     pub const fn end(&self) -> Duration {
         self.end
@@ -111,6 +126,19 @@ pub enum Method {
     KeyPossession,
     /// A bearer token of the bearer bridge ([`crate::bridge`]): the request holds the token and proves no key.
     Bearer,
+    /// A short secret of an enrolled agent ([`Grants::secret`](crate::grant::Grants::secret)): the request holds the
+    /// secret and proves no key.
+    Secret,
+}
+
+impl Method {
+    /// The authentication that this method gives with a signature of `algorithm`. A request with a short secret has no
+    /// signature, so the signature that got the secret gives it none.
+    fn authentication(self, algorithm: Option<Algorithm>) -> Option<Authentication> {
+        algorithm
+            .filter(|_| self != Self::Secret)
+            .map(|algorithm| algorithm.report().authentication)
+    }
 }
 
 /// Where the key of the authentication lives, when the authentication proved it.
@@ -159,11 +187,33 @@ impl Evidence {
             phishing_resistant: phishing_resistant && method != Method::Recovery,
             binding,
             algorithm,
-            authentication: algorithm.map(|algorithm| algorithm.report().authentication),
+            authentication: method.authentication(algorithm),
             artifact: None,
             backup: None,
             possible_clone: false,
         }
+    }
+
+    /// The evidence of the short secret `secret`, which ends at `end`, of the agent whose signed request gave this
+    /// evidence. It keeps the time, the algorithm, and the credential of the request, so each check of the secret reads
+    /// what a check of the request reads. `None` for the evidence of another method: only a signature gets a secret.
+    pub(crate) fn short(&self, secret: &Secret, end: Duration) -> Option<Self> {
+        let artifact = self.artifact.clone().filter(|_| self.method == Method::KeyPossession)?;
+        let mut short = Self::new(
+            self.subject.clone(),
+            Method::Secret,
+            self.time,
+            false,
+            false,
+            None,
+            self.algorithm,
+        );
+        short.artifact = Some(Artifact {
+            end,
+            secret: Some(secret.clone()),
+            ..artifact
+        });
+        Some(short)
     }
 
     /// The principal that the authentication proved.
@@ -178,7 +228,7 @@ impl Evidence {
         self.method
     }
 
-    /// The physical time of the authentication.
+    /// The physical time of the authentication. For a short secret, the time of the signed request that got it.
     #[must_use]
     pub const fn time(&self) -> Reading {
         self.time
@@ -209,8 +259,8 @@ impl Evidence {
         self.binding
     }
 
-    /// The authentication of the signature that proved the principal, or `None` when this crate
-    /// verified no signature of the principal, as for a recovery value. A classical signature gives
+    /// The authentication of the signature that proved the principal, or `None` when the request has
+    /// no signature of the principal, as for a recovery value or a short secret. A classical signature gives
     /// no post-quantum authentication. Post-quantum key exchange is a separate guarantee of the
     /// transport. After a retirement of one component of a composite, a check gives the remaining
     /// guarantee, such as [`Authentication::PostQuantum`] ([`crate::retire`]).
@@ -220,7 +270,8 @@ impl Evidence {
     }
 
     /// The algorithm of the signature that proved the principal, or `None` when this crate verified
-    /// no signature of the principal, as for a recovery value.
+    /// no signature of the principal, as for a recovery value. For a short secret, the algorithm of the signed request
+    /// that got it.
     #[must_use]
     pub const fn algorithm(&self) -> Option<Algorithm> {
         self.algorithm
@@ -249,9 +300,11 @@ impl Evidence {
         if let Some(artifact) = &self.artifact {
             retired.check(artifact.algorithm, None)?;
         }
-        self.algorithm
+        let remaining = self
+            .algorithm
             .map(|algorithm| retired.check(algorithm, established))
-            .transpose()
+            .transpose()?;
+        Ok(remaining.filter(|_| self.method != Method::Secret))
     }
 
     /// The backup state that the authenticator of a passkey reports, or `None` for another method.
@@ -283,7 +336,7 @@ impl Evidence {
         self.artifact.as_ref().map(|artifact| artifact.end)
     }
 
-    /// The canonical CBOR form: the array `["rsauthnz.evidence.7", subject, method, time, user
+    /// The canonical CBOR form: the array `["rsauthnz.evidence.8", subject, method, time, user
     /// verified, phishing resistant, binding, algorithm, artifact, backup, possible clone]`. The
     /// name gives the version of the form. The method, the binding,
     /// the algorithm, and the backup state are numbers, with `null` for no binding, for no
@@ -292,10 +345,11 @@ impl Evidence {
     /// bound in the same form or `null` when it is unknown, the source as a number, and the bound of a measured
     /// reading relative to its reference in the same form, or `null` for another reading. The artifact
     /// is `null`, or `[issuer, audience, subject, owner, revision, purpose, serial, not before,
-    /// expires, confirmation, digest, end, algorithm, issuer key]`, with `null` for no owner, for no grant revision, and
-    /// for no start, each time as `[seconds, nanoseconds]`, and the algorithm of the issuer key as a number. The
-    /// confirmation is the COSE Key Thumbprint of the `cnf` key, or `null` for a bearer token, and the issuer key is the
-    /// COSE Key Thumbprint of the issuer key that verified the credential.
+    /// expires, confirmation, digest, end, algorithm, issuer key, secret]`, with `null` for no owner, for no grant
+    /// revision, and for no start, each time as `[seconds, nanoseconds]`, and the algorithm of the issuer key as a
+    /// number. The confirmation is the COSE Key Thumbprint of the `cnf` key, or `null` for a bearer token, and the
+    /// issuer key is the COSE Key Thumbprint of the issuer key that verified the credential. The secret is `null`, or
+    /// `[key of its record, [[resource, action], ...]]` for a short secret.
     #[must_use]
     pub fn to_cbor(&self) -> Value<'_> {
         Value::Array(vec![
@@ -308,6 +362,7 @@ impl Evidence {
                 Method::Bootstrap => 4,
                 Method::KeyPossession => 5,
                 Method::Bearer => 6,
+                Method::Secret => 7,
             }),
             reading_to_cbor(self.time),
             Value::Bool(self.user_verified),
@@ -327,6 +382,7 @@ impl Evidence {
                     end,
                     algorithm,
                     issuer,
+                    secret,
                 } = artifact;
                 let (owner, revision) = match &claims.subject {
                     Subject::Agent { owner, revision, .. } => (owner.to_cbor(), revision.to_cbor()),
@@ -349,6 +405,15 @@ impl Evidence {
                     duration_to_cbor(*end),
                     Value::Unsigned(algorithm.number()),
                     Value::Bytes(issuer),
+                    secret.as_ref().map_or(Value::Null, |secret| {
+                        let permissions = secret.permissions.iter();
+                        let permissions = permissions
+                            .map(|(resource, action)| Value::Array(vec![resource.to_cbor(), action.to_cbor()]));
+                        Value::Array(vec![
+                            Value::Bytes(secret.record.as_bytes()),
+                            Value::Array(permissions.collect()),
+                        ])
+                    }),
                 ])
             }),
             match self.backup {
@@ -370,7 +435,7 @@ impl Evidence {
     ///
     /// [`EvidenceError::Subject`] for a subject that is not a principal, and [`EvidenceError::Form`]
     /// for each other difference from the canonical form, also a form with another name or with no
-    /// name, and a recovery that records phishing resistance.
+    /// name, a recovery that records phishing resistance, and a short secret of another method.
     pub(crate) fn from_cbor(value: &Value<'_>) -> Result<Self, EvidenceError> {
         let Value::Array(items) = value else {
             return Err(EvidenceError::Form);
@@ -398,6 +463,7 @@ impl Evidence {
             4 => Method::Bootstrap,
             5 => Method::KeyPossession,
             6 => Method::Bearer,
+            7 => Method::Secret,
             _ => return Err(EvidenceError::Form),
         };
         let binding = match binding {
@@ -421,6 +487,12 @@ impl Evidence {
         if *phishing_resistant && method == Method::Recovery {
             return Err(EvidenceError::Form);
         }
+        let artifact = match artifact {
+            Value::Null => None,
+            artifact => Some(artifact_from_cbor(artifact).ok_or(EvidenceError::Form)?),
+        };
+        let secret = artifact.as_ref().is_some_and(|artifact| artifact.secret.is_some());
+        (secret == (method == Method::Secret)).ok_or(EvidenceError::Form)?;
         Ok(Self {
             subject: Principal::from_cbor(subject).map_err(EvidenceError::Subject)?,
             method,
@@ -429,11 +501,8 @@ impl Evidence {
             phishing_resistant: *phishing_resistant,
             binding,
             algorithm,
-            authentication: algorithm.map(|algorithm| algorithm.report().authentication),
-            artifact: match artifact {
-                Value::Null => None,
-                artifact => Some(artifact_from_cbor(artifact).ok_or(EvidenceError::Form)?),
-            },
+            authentication: method.authentication(algorithm),
+            artifact,
             backup,
             possible_clone: *possible_clone,
         })
@@ -460,6 +529,7 @@ fn artifact_from_cbor(value: &Value<'_>) -> Option<Artifact> {
         end,
         Value::Unsigned(algorithm),
         Value::Bytes(issuer_key),
+        secret,
     ] = items.as_slice()
     else {
         return None;
@@ -486,8 +556,12 @@ fn artifact_from_cbor(value: &Value<'_>) -> Option<Artifact> {
         Value::Null => None,
         not_before => Some(duration_from_cbor(not_before)?),
     };
+    let secret = match secret {
+        Value::Null => None,
+        secret => Some(secret_from_cbor(secret)?),
+    };
     let end = duration_from_cbor(end)?;
-    (end <= claims.expires).then_some(())?;
+    (end <= claims.expires || secret.is_some()).then_some(())?;
     Some(Artifact {
         claims,
         confirmation: match confirmation {
@@ -499,6 +573,30 @@ fn artifact_from_cbor(value: &Value<'_>) -> Option<Artifact> {
         end,
         algorithm: Algorithm::from_number(*algorithm)?,
         issuer: (*issuer_key).try_into().ok()?,
+        secret,
+    })
+}
+
+/// Reads the form of a short secret of [`Evidence::to_cbor`].
+fn secret_from_cbor(value: &Value<'_>) -> Option<Secret> {
+    let Value::Array(items) = value else {
+        return None;
+    };
+    let [Value::Bytes(record), Value::Array(permissions)] = items.as_slice() else {
+        return None;
+    };
+    let permissions = permissions.iter().map(|permission| {
+        let Value::Array(permission) = permission else {
+            return None;
+        };
+        let [resource, action] = permission.as_slice() else {
+            return None;
+        };
+        Some((Id::from_cbor(resource).ok()?, Id::from_cbor(action).ok()?))
+    });
+    Some(Secret {
+        record: Key::new(record).ok()?,
+        permissions: permissions.collect::<Option<_>>()?,
     })
 }
 

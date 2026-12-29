@@ -506,8 +506,11 @@ pub struct Proposal {
     /// The agent whose request the owner who acts approves or denies. The decision has no event, so the activity of the
     /// account takes it from here.
     pub(crate) decided: Option<Id<Agent>>,
+    /// The record of the short secret that authenticated the agent of [`Audit::actor`], which the audit record names.
+    pub(crate) secret: Option<Key>,
     intents: Vec<Intent>,
-    artifact: Option<Prepared>,
+    /// In a box, because only the proposal of an issuance has one.
+    artifact: Option<Box<Prepared>>,
     deadline: Option<Duration>,
     limits: Limits,
 }
@@ -550,6 +553,7 @@ impl Proposal {
             events: Vec::new(),
             client: None,
             decided: None,
+            secret: None,
             intents: Vec::new(),
             artifact: None,
             deadline: None,
@@ -682,7 +686,7 @@ impl Proposal {
             matches!(change, Change::Write { key, version, .. } if *key == artifact.record && *version == artifact.version)
         });
         (self.artifact.is_none() && issued).ok_or(Error::Prepared)?;
-        self.artifact = Some(artifact);
+        self.artifact = Some(Box::new(artifact));
         Ok(())
     }
 
@@ -774,6 +778,7 @@ impl Proposal {
             events: Vec::new(),
             client: None,
             decided: None,
+            secret: None,
             intents: Vec::new(),
             artifact: None,
             deadline: None,
@@ -846,7 +851,7 @@ impl Proposal {
 #[derive(Debug)]
 pub struct Receipt {
     operation: OperationId,
-    artifact: Option<Prepared>,
+    artifact: Option<Box<Prepared>>,
     first: bool,
 }
 
@@ -868,7 +873,7 @@ impl Receipt {
     /// store never keeps the artifact.
     #[must_use]
     pub fn artifact(&self) -> Option<&[u8]> {
-        self.artifact.as_ref().map(Prepared::bytes)
+        self.artifact.as_deref().map(Prepared::bytes)
     }
 }
 

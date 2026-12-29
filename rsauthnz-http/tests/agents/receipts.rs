@@ -51,7 +51,7 @@ impl Site {
     }
 
     /// Each audit record of the store, in the order of the log.
-    fn log(&self) -> Vec<(RecordKey, Record)> {
+    pub(super) fn log(&self) -> Vec<(RecordKey, Record)> {
         let (mut log, page) = (Vec::new(), NonZeroUsize::new(4_096).expect("not zero"));
         loop {
             let last = log.last().map(|(key, _): &(RecordKey, _)| key.clone());

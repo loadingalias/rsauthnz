@@ -1,9 +1,12 @@
 //! The endpoints of the bearer bridge ([`rsauthnz::bridge`]): the authorization endpoint, the token endpoint, the
-//! metadata documents, and the bearer token and challenge of a resource server.
+//! metadata documents, and the bearer token and challenge of a resource server. Also the short secret of a request
+//! ([`short_secret`]).
 
 use http::header::{AUTHORIZATION, CACHE_CONTROL, CONTENT_TYPE, HeaderValue, LOCATION, WWW_AUTHENTICATE};
 use http::{Request, Response, StatusCode};
 use rsauthnz::bridge::{self, REQUEST_BYTES_MAX, Refusal as BridgeRefusal, Token};
+use rsauthnz::grant;
+use rscrypto::SecretString;
 
 use crate::response::NO_STORE;
 use crate::{Problem, Refusal, json, one};
@@ -131,6 +134,16 @@ pub fn bearer_token<B>(request: &Request<B>) -> Option<&str> {
     let value = one(request.headers(), AUTHORIZATION)?.to_str().ok()?;
     let (scheme, token) = value.split_once(' ')?;
     (scheme.eq_ignore_ascii_case("Bearer") && !token.is_empty()).then_some(token)
+}
+
+/// The short secret of an enrolled agent in the one `Authorization` field of `request` ([`grant::short_secret`]), or
+/// `None`: an HTTP Basic password with any user name, or a bearer token. [`Routes::agent`](crate::Routes::agent) takes
+/// the request itself. A token endpoint of the protocol of the client gives this text back as the token.
+///
+/// Cost class: [`Parse`](rsauthnz::limits::Class::Parse).
+#[must_use]
+pub fn short_secret<B>(request: &Request<B>) -> Option<SecretString> {
+    grant::short_secret(authorization(request)?)
 }
 
 /// The access token of a request that a DPoP key binds (RFC 9449, section 7.1): the text after `DPoP ` of its one

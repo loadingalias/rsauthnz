@@ -80,6 +80,8 @@ action, also when the grant does not ask for it:
 "bank.pay" => Some(Permit { requires: Requirements { approval: true, ..Requirements::PASSKEY }, ..permit }),
 ```
 
+`secret: true` permits a [short secret](short-secret.md) for a client that cannot sign.
+
 ## Decide from records of the store
 
 `rsauthnz-policy` decides from relations that you change with a commit, and no build ([Store the policy as data](policy.md)).

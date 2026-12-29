@@ -1134,6 +1134,7 @@ impl<'a> Verified<'a, '_> {
             // Each issuer key of the profile has its algorithm.
             algorithm: self.profile.cose.key.algorithm(),
             issuer: self.kid,
+            secret: None,
         });
         evidence
     }

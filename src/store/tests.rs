@@ -568,7 +568,7 @@ fn the_commit_writes_the_audit_and_the_outcome_as_records() {
             panic!("one commit gives one audit record");
         };
         let expected = Value::Array(vec![
-            Value::Text("rsauthnz.store.audit.5"),
+            Value::Text("rsauthnz.store.audit.6"),
             actor.to_cbor(),
             Value::Null,
             action.to_cbor(),
@@ -582,9 +582,11 @@ fn the_commit_writes_the_audit_and_the_outcome_as_records() {
                 Value::Bytes(credential.as_bytes()),
             ]),
             Value::Null,
-            // No grant or policy record changes, so the changed authority is empty, and the proposal states no event.
+            // No grant or policy record changes, so the changed authority is empty. The proposal states no event, and no
+            // short secret authenticated its actor.
             Value::Array(vec![]),
             Value::Array(vec![]),
+            Value::Null,
         ]);
         assert_eq!(cbor::decode(&record.data, Limits::default()).unwrap(), expected);
         assert_eq!(

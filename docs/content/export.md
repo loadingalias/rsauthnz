@@ -72,7 +72,7 @@ Never open the source again after `finish` succeeded. Two sites would then serve
 | --- | --- |
 | A passkey, a session, a recovery code, an invitation, a CLI, an agent, a grant | The same, with the same end |
 | What ended or was used | It refuses |
-| An open sign-in, enrollment, approval, or request, and an OAuth code | It ends. The person or the agent starts again |
+| An open sign-in, enrollment, approval, or request, an OAuth code, and a [short secret](short-secret.md) | It ends. The person or the agent starts again |
 | The refresh token of an OAuth client | It ends. The client asks its owner again |
 | An open [hold](budgets.md#hold-the-amount-for-an-effect-in-your-database) | The same. Settle it at the destination |
 | Access to a [provider API](provider-api.md) | The same, unless the site secret stayed behind |
