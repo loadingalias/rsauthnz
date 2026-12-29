@@ -17,6 +17,7 @@ use crate::transition::{Audit, Key, OperationId, Proposal};
 
 /// The first item of the CBOR form of the mark record. A start refuses a store with another form, so raise the number
 /// with each record form that this version cannot read.
+// A new number also needs a new fuzz seed: see `export::FORMAT`.
 const FORM: &str = "rsauthnz.store.mark.8";
 
 /// The action of the commit that writes the mark record.
