@@ -456,6 +456,37 @@ fn each_parallel_operation_of_one_budget_commits_while_the_budget_has_room() {
     ready(budget::journey(Memory::new(Schedule::None)));
 }
 
+/// Contract: while each driver is busy, a burst of one agent takes at most half of the waiting places, and its next
+/// operation refuses with overload. Another request that comes after the burst has a place, and it waits for one operation
+/// of the burst, not for each one. Each waiting operation commits.
+#[test]
+fn a_burst_of_one_agent_leaves_places_and_delays_another_request_by_one_operation() {
+    let site = ready(budget::Payers::new(Memory::new(Schedule::None)));
+    let (auth, typed) = (&site.servers[0], budget::operation());
+    let mut drivers: Vec<_> = (0..budget::DRIVERS)
+        .map(|_| ready(auth.slot()).expect("a driver"))
+        .collect();
+    let mut scopes: Vec<_> = (0..33).map(|_| ready(site.scope(0, "open"))).collect();
+    let mut burst: Vec<Pin<Box<dyn Future<Output = _>>>> = Vec::new();
+    for (at, scope) in scopes.iter_mut().enumerate() {
+        let (id, typed) = (budget::identity(&format!("burst-{at}")), &typed);
+        burst.push(Box::pin(async move { auth.execute(scope, &id, typed).await.map(drop) }));
+    }
+    let mut late = burst.pop().expect("the last operation");
+    assert!(burst.iter_mut().all(|operation| poll(operation).is_none()));
+    assert_eq!(poll(&mut late), Some(Err(Error::Overload)));
+    let mut other: Pin<Box<dyn Future<Output = _>>> = Box::pin(auth.slot());
+    assert!(poll(&mut other).is_none(), "the other request has a place");
+
+    drivers.pop();
+    assert_eq!(poll(&mut burst[0]), Some(Ok(())));
+    let other = poll(&mut other).expect("the other request is the next one");
+    drop((other, drivers));
+    for operation in &mut burst[1..] {
+        assert_eq!(poll(operation), Some(Ok(())));
+    }
+}
+
 /// Contract: an operation whose reply the store loses, and then the start that looks it up, keeps its unknown outcome.
 /// The site sends it one time and charges it one time. The same request of the agent then gets the first receipt.
 #[test]

@@ -4,11 +4,15 @@
 //! application servers, so the pool adds no rule to the commit protocol. A request takes a free driver, or it waits in
 //! a queue of at most [`Admission::waiting_max`] places. The pool waits with wakers only, so it runs on any executor.
 //!
+//! The sign-ins and approvals of one passkey have one share of the queue, and so do the operations of one owner grant. A
+//! share takes at most as many places as it leaves free, and only its first waiting request keeps its place before the
+//! requests that come later. So a burst of one share does not fill the queue, and does not delay the others by its length.
+//!
 //! Requests that change one record take turns: one of them at a time has a driver, so they do not conflict, and a burst
 //! of them leaves the other drivers to other requests. A free driver goes to the first waiting request whose turn it is.
 
 use alloc::boxed::Box;
-use alloc::collections::{BTreeMap, VecDeque};
+use alloc::collections::VecDeque;
 use alloc::vec::Vec;
 use core::future::poll_fn;
 use core::mem::DropGuard;
@@ -24,11 +28,9 @@ use crate::transition::Key;
 /// The admission limits of the commits of an [`Auth`](super::Auth).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Admission {
-    /// The most requests that wait for a driver. The next one refuses with overload.
+    /// The most requests that wait for a driver. The next one refuses with overload. The sign-ins and approvals of one
+    /// passkey, or the operations of one owner grant, take at most as many places as they leave free.
     pub waiting_max: usize,
-    /// The most requests of one share key, such as one passkey, that wait for a driver or hold one. The next one
-    /// refuses with overload, so a flood of one key leaves places for each other key.
-    pub share_max: usize,
     /// The commit budget: one commit in each interval, and at most this many intervals ahead of the clock. `None` sets
     /// no budget.
     pub budget: Option<Budget>,
@@ -43,7 +45,7 @@ pub struct Budget {
     pub burst: u32,
 }
 
-/// The pool was full: no driver is free, and the queue or the share of the key has no place. Nothing committed.
+/// The pool was full: no driver is free, and the queue or the share of the request has no place. Nothing committed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Overload;
 
@@ -68,7 +70,7 @@ pub(super) struct Pool<S> {
 #[derive(Debug)]
 struct State<S> {
     free: Vec<Driven<S>>,
-    /// The waiting requests, first in first out. While a driver is free, each one waits for its turn.
+    /// The waiting requests in their order. While a driver is free, each one waits for its turn.
     waiting: VecDeque<Waiter>,
     /// The drivers that went to a waiting request that did not take it yet.
     granted: Vec<(u64, Driven<S>)>,
@@ -76,8 +78,6 @@ struct State<S> {
     turns: Vec<Key>,
     /// The number of the next waiting request.
     next: u64,
-    /// The requests of each share key.
-    shares: BTreeMap<Box<[u8]>, usize>,
     /// The time of the next commit at the rate of the budget.
     commit_next: Duration,
 }
@@ -85,6 +85,9 @@ struct State<S> {
 #[derive(Debug)]
 struct Waiter {
     id: u64,
+    /// The number of the request that it goes behind: its own, or a later one after other requests of its share.
+    order: u64,
+    share: Option<Box<[u8]>>,
     turn: Option<Key>,
     waker: Option<Waker>,
 }
@@ -105,7 +108,6 @@ impl<S> Pool<S> {
                 granted: Vec::new(),
                 turns: Vec::new(),
                 next: 0,
-                shares: BTreeMap::new(),
                 commit_next: Duration::ZERO,
             }),
             limits,
@@ -118,48 +120,40 @@ impl<S> Pool<S> {
     }
 
     /// A free driver, after a wait in the queue when none is free or when another request has the turn `turn`. The request
-    /// first takes a place of the key `share`.
-    pub(super) async fn acquire(
-        &self,
-        share: Option<&[u8]>,
-        turn: Option<&Key>,
-    ) -> Result<(Driven<S>, Option<Share<'_, S>>), Overload> {
-        let (id, share) = {
+    /// waits in a place of the share `share`.
+    pub(super) async fn acquire(&self, share: Option<&[u8]>, turn: Option<&Key>) -> Result<Driven<S>, Overload> {
+        let id = {
             let mut state = self.lock();
-            if let Some(key) = share {
-                let held = state.shares.get(key).copied().unwrap_or(0);
-                (held < self.limits.share_max).ok_or(Overload)?;
-                state.shares.insert(key.into(), held.saturating_add(1));
-            }
-            let share = share.map(|key| Share {
-                pool: self,
-                key: key.into(),
-            });
             if state.is_free(turn)
                 && let Some(mut driven) = state.free.pop()
             {
                 state.turns.extend(turn.cloned());
                 driven.turn = turn.cloned();
-                return Ok((driven, share));
+                return Ok(driven);
             }
-            if state.waiting.len() >= self.limits.waiting_max {
-                drop(state);
-                return Err(Overload);
-            }
+            let of_share = |waiter: &&Waiter| share.is_some() && waiter.share.as_deref() == share;
+            let (held, places) = (state.waiting.iter().filter(of_share).count(), self.limits.waiting_max);
+            (held < places.saturating_sub(state.waiting.len())).ok_or(Overload)?;
             let id = state.next;
             state.next = state.next.wrapping_add(1);
-            state.waiting.push_back(Waiter {
+            // One full queue of later requests goes first for each waiting request of the share, so each wait has an end.
+            let order = id.saturating_add(held.saturating_mul(places) as u64);
+            let at = state.waiting.partition_point(|waiter| waiter.order <= order);
+            let waiter = Waiter {
                 id,
+                order,
+                share: share.map(Into::into),
                 turn: turn.cloned(),
                 waker: None,
-            });
-            (id, share)
+            };
+            state.waiting.insert(at, waiter);
+            id
         };
         // A request that stops waiting gives its place, or its driver, to the next one.
         let waiting = DropGuard::new(id, |id| self.abandon(id));
         let driven = poll_fn(|context| self.poll_grant(id, context)).await;
         DropGuard::dismiss(waiting);
-        Ok((driven, share))
+        Ok(driven)
     }
 
     /// A free driver, or `None` when no driver is free. It never waits, so a caller that holds a driver of the pool can
@@ -230,24 +224,5 @@ impl<S> Pool<S> {
         (next.saturating_sub(now) <= budget.interval.saturating_mul(budget.burst)).ok_or(Overload)?;
         state.commit_next = next;
         Ok(())
-    }
-}
-
-/// A place of a share key in a pool. Its drop gives the place back.
-#[derive(Debug)]
-pub(super) struct Share<'a, S> {
-    pool: &'a Pool<S>,
-    key: Box<[u8]>,
-}
-
-impl<S> Drop for Share<'_, S> {
-    fn drop(&mut self) {
-        let mut state = self.pool.lock();
-        if let Some(held) = state.shares.get_mut(&self.key) {
-            *held = held.saturating_sub(1);
-            if *held == 0 {
-                state.shares.remove(&self.key);
-            }
-        }
     }
 }

@@ -407,9 +407,9 @@ fn a_page_path_that_loses_the_owner_refuses_at_the_build() {
     }
 }
 
-/// Contract: an approval takes a place of its passkey, as a sign-in does. While the one driver is busy, 8 approvals with
-/// one passkey wait, the next one gets `503` at once, and an approval with another passkey waits for its turn. Each
-/// waiting approval completes when the driver is free.
+/// Contract: an approval takes a place of its passkey, as a sign-in does. While the one driver is busy, the approvals with
+/// one passkey take half of the 64 places, and the next one gets `503` at once. An approval with another passkey waits for
+/// one of them, not for each one. Each waiting approval completes when the driver is free.
 #[test]
 fn the_approval_after_the_share_of_a_passkey_gets_503_and_another_passkey_waits() {
     let site = publishing("approval-share");
@@ -434,24 +434,23 @@ fn the_approval_after_the_share_of_a_passkey_gets_503_and_another_passkey_waits(
     };
 
     let held = ready(site.routes.auth().slot()).expect("the one driver");
-    let mut waiting: Vec<_> = (0..8).map(|_| approve(&alice)).collect();
+    let mut waiting: Vec<_> = (0..32).map(|_| approve(&alice)).collect();
     for request in &mut waiting {
         assert!(poll(request).is_none(), "an approval within the share waits");
     }
-    let ninth = poll(&mut approve(&alice)).map(|response| response.status());
-    assert_eq!(ninth, Some(StatusCode::SERVICE_UNAVAILABLE));
+    let late = poll(&mut approve(&alice)).map(|response| response.status());
+    assert_eq!(late, Some(StatusCode::SERVICE_UNAVAILABLE));
     let mut other = approve(&bob);
     assert!(poll(&mut other).is_none(), "an approval with another passkey waits");
 
     drop(held);
-    // The first approval commits. Each later one finds no pending instance, because that approval consumed it.
-    let statuses: Vec<_> = waiting.into_iter().map(|request| ready(request).status()).collect();
-    assert_eq!(statuses[0], StatusCode::OK);
-    assert!(
-        statuses[1..].iter().all(|status| *status == StatusCode::CONFLICT),
-        "{statuses:?}"
-    );
+    let mut statuses = waiting.into_iter().map(|request| ready(request).status());
+    assert_eq!(statuses.next(), Some(StatusCode::OK));
     assert_eq!(ready(other).status(), StatusCode::OK);
+    // The first approval consumed the instance, so each later one finds none that is pending.
+    for status in statuses {
+        assert_eq!(status, StatusCode::CONFLICT);
+    }
 }
 
 /// Contract: through the routes, the owner grants a budget with a threshold, and the route charges the cost of each

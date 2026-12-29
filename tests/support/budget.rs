@@ -28,9 +28,12 @@ use super::tenant::{Vault, configured, read};
 /// The operations at one time.
 const BURST: usize = 20;
 
-/// The documents of the agent, each with the limit of its budget: room for each operation of a burst and two holds, and
-/// room for half of a burst.
-const LIMITS: [(&str, u64); 2] = [("wide", 22), ("narrow", 10)];
+/// The drivers of each server.
+pub(crate) const DRIVERS: usize = 8;
+
+/// The documents of the agent, each with the limit of its budget: room for each operation of a burst and two holds, room
+/// for half of a burst, and no budget.
+const LIMITS: [(&str, Option<u64>); 3] = [("wide", Some(22)), ("narrow", Some(10)), ("open", None)];
 
 const RESOURCE: &str = "https%3A%2F%2Fapp.example%2Fmcp";
 const REDIRECT: &str = "https%3A%2F%2Fclient.example%2Fcallback";
@@ -54,7 +57,7 @@ impl<S: Subject> Payers<S> {
         store.set_clock(clock.now());
         let server = async |seed: u8| {
             let builder = configured(&vault, 1).random(ChaCha20Rng::from_seed([seed; 32]));
-            let builder = builder.drivers(NonZeroUsize::new(8).expect("a driver"));
+            let builder = builder.drivers(NonZeroUsize::new(DRIVERS).expect("a driver"));
             let auth = builder.build(held.clone(), &vault, clock.reading()).await;
             auth.expect("a server")
         };
@@ -74,11 +77,7 @@ impl<S: Subject> Payers<S> {
             resource: Id::new("example", document).expect("a resource"),
             action: read(),
             approval: Approval::NotRequired,
-            budget: Some(Budget::new(
-                unit(),
-                NonZeroU64::new(limit).expect("a limit"),
-                Window::Grant,
-            )),
+            budget: limit.map(|limit| Budget::new(unit(), NonZeroU64::new(limit).expect("a limit"), Window::Grant)),
         });
         let deadline = Duration::from_secs(START + 3_600);
         let approve = auth.approve_client(&access, request.as_ref().expect("a request"), &permissions, deadline);

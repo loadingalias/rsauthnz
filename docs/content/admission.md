@@ -8,7 +8,6 @@ limits the rest: connections, the time of the header, and the size of the body.
 ```rust
 let builder = builder.drivers(NonZeroUsize::new(8).ok_or("no driver")?).admission(Admission {
     waiting_max: 64,
-    share_max: 8,
     budget: Some(Budget {
         interval: Duration::from_millis(1),
         burst: 1_000,
@@ -20,12 +19,14 @@ let builder = builder.drivers(NonZeroUsize::new(8).ok_or("no driver")?).admissio
 | --- | --- | --- |
 | `drivers` | 1 | The commits, and the sign-ins with their signature check, at one time. Use more with a store that commits in parallel, such as PostgreSQL |
 | `waiting_max` | 64 | The requests that wait for a driver |
-| `share_max` | 8 | The sign-ins and approvals of one passkey that wait or run. So a flood with one passkey leaves places for the others |
 | `budget` | None | The commits over time: `burst` at once, and one more in each `interval` |
 
 A request over a limit gets `503` with `Retry-After: 1` and `{"recovery":"restart"}`, before the store does work for it. A
-check of a session or of an agent request takes no driver, so these limits never refuse it. The operations of one grant with
-a budget or an approval take turns, one driver at a time, so a burst of one agent leaves the other drivers to other people.
+check of a session or of an agent request takes no driver, so these limits never refuse it.
+
+The queue is fair, and you set nothing for it. A flood with one passkey, or a burst of one agent, takes at most half of the
+places, and only its first waiting request goes before the later requests of other people. The operations of one grant with a
+budget or an approval also take turns, one driver at a time, so the burst leaves the other drivers to other people.
 
 [Check a host at its limits](host-limits.md) shows how the examples stay available under a flood.
 

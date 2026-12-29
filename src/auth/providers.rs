@@ -1078,7 +1078,8 @@ impl<S: Store + Journal + Clone> Auth<S> {
         let request = self.api_request(&link, &mut grant, (call.method, call.url, None));
         let mut request = request.await?;
         // The charge reads its window in its turn, so the parallel calls on this server do not conflict.
-        let mut slot = self.queue(None, scope.turn(), self.now()).await?;
+        let share = Some(scope.root().as_bytes());
+        let mut slot = self.queue(share, scope.turn(), self.now()).await?;
         let unit = Id::new(PROVIDER, "call").expect("a valid identifier");
         let ((store, ..), now) = (slot.parts(), self.now());
         scope.charge(store, &unit, 1, now).await?;

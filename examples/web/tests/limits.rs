@@ -125,7 +125,7 @@ async fn the_request_after_the_last_waiting_place_gets_503_and_a_page_still_serv
     assert_eq!(sign_up(&site, "late").await, StatusCode::OK);
 }
 
-/// Contract: one credential holds at most 8 places, also while its sign-ins verify. The next sign-in of that credential
+/// Contract: the sign-ins of one credential take at most half of the waiting places. The next sign-in of that credential
 /// gets `503` at once. A sign-in of another credential waits for its turn, and each place is free again after its
 /// sign-in.
 #[tokio::test]
@@ -144,14 +144,15 @@ async fn the_sign_in_after_the_share_of_a_credential_gets_503_and_another_creden
     let other = assertion(&site, &bob, bob_handle).await;
 
     store.close();
-    let mut waiting: Vec<Waiting> = (0..8)
+    // Each driver takes a sign-in and waits for the store.
+    let mut waiting: Vec<Waiting> = (0..web::DRIVERS.get() + web::PENDING_MAX / 2)
         .map(|_| status(&site, "POST", "/sign-in/finish", &flood))
         .collect();
     for request in &mut waiting {
         assert_eq!(poll(request), None);
     }
-    let mut ninth = status(&site, "POST", "/sign-in/finish", &flood);
-    assert_eq!(poll(&mut ninth), Some(StatusCode::SERVICE_UNAVAILABLE));
+    let mut late = status(&site, "POST", "/sign-in/finish", &flood);
+    assert_eq!(poll(&mut late), Some(StatusCode::SERVICE_UNAVAILABLE));
     let mut other = status(&site, "POST", "/sign-in/finish", &other);
     assert_eq!(poll(&mut other), None);
 

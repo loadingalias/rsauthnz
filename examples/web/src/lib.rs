@@ -41,9 +41,6 @@ pub const BODY_BYTES_MAX: usize = rsauthnz_http::routes::BODY_BYTES_MAX;
 /// The most requests that wait for a driver. The next one gets the overload response.
 pub const PENDING_MAX: usize = 64;
 
-/// The most waiting sign-ins of one credential. A flood with one credential thus leaves places for each other one.
-pub const SHARE_MAX: usize = 8;
-
 /// The drivers of the `Auth`: the most commits, and the most sign-in verifications, at one time.
 pub const DRIVERS: NonZeroUsize = NonZeroUsize::new(2).expect("2 is not zero");
 
@@ -114,7 +111,6 @@ impl<S: Store + Journal + Clone + Send + Sync + 'static> App<S> {
         let custody = Arc::new(custody(directory)?);
         let admission = Admission {
             waiting_max: PENDING_MAX,
-            share_max: SHARE_MAX,
             budget: Some(Budget {
                 interval: COMMIT_INTERVAL,
                 burst: COMMIT_BURST,

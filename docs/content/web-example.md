@@ -80,7 +80,7 @@ does work for it. [Check a host at its limits](host-limits.md) gives the load te
 | Request body (`BODY_BYTES_MAX`) | 16 KiB | `413` |
 | Commits, and sign-in verifications, at one time (`DRIVERS`) | 2 | The request waits |
 | Requests that wait (`PENDING_MAX`) | 64 | `503` |
-| Places of one passkey among them (`SHARE_MAX`) | 8 | `503` |
+| Places of one passkey among them | Half | `503` |
 | Commits (`COMMIT_INTERVAL`, `COMMIT_BURST`) | 20 in each second, after a burst of 100 | `503` |
 | Audit and outcome records (`RETENTION`) | 1 hour | A pass deletes them |
 

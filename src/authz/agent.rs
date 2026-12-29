@@ -421,11 +421,15 @@ impl Granted {
         self.grants().any(limits)
     }
 
+    /// The grant of the owner: the grant of the scope, or the first ancestor of the grant of a child.
+    pub(crate) fn root(&self) -> &Key {
+        &self.chain.first().unwrap_or(&self.grant).0
+    }
+
     /// The key of the turn of an operation that the owner limits with a budget or an approval, or `None` with no limit:
     /// the grant of the owner. A child also charges the budgets of its ancestors, so it shares their turn.
     pub(crate) fn turn(&self) -> Option<&Key> {
-        let (grant, _) = self.chain.first().unwrap_or(&self.grant);
-        (self.budgeted() || self.needs_approval()).then_some(grant)
+        (self.budgeted() || self.needs_approval()).then(|| self.root())
     }
 
     /// Whether the scope charges exactly the cost that the approval of `operation` shows. With no budget, the scope or

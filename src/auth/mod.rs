@@ -10,10 +10,11 @@
 //!   commit takes one driver of a bounded pool ([`Builder::drivers`]). Each driver is an independent committer under
 //!   the rules of several application servers, so a pool adds no rule to the commit protocol. A request that finds no
 //!   free driver waits in a queue of [`Admission::waiting_max`] places, and at that limit it refuses with
-//!   [`Error::Overload`]. A sign-in and an approval also take a place of their passkey, at most
-//!   [`Admission::share_max`]. The operations of one owner grant with a budget or an approval take turns, one driver at a
-//!   time. A store with one writer has a pool of one. A request holds no driver while the custody of the issuer signs or
-//!   makes a key, so a custody that waits, such as a key service, delays no other commit.
+//!   [`Error::Overload`]. The sign-ins and approvals of one passkey, and the operations of one owner grant, leave places
+//!   for each other request, and a burst of them delays it by about one commit. The operations of one owner grant with a
+//!   budget or an approval take turns, one driver at a time. A store with one writer has a pool of one. A request holds
+//!   no driver while the custody of the issuer signs or makes a key, so a custody that waits, such as a key service,
+//!   delays no other commit.
 //! - **Entropy.** `Auth` takes one root generator ([`Builder::random`], by default [`random::system`](crate::random::system)). It derives the
 //!   generator of each driver and of each request from it with [`ChaCha20Rng::child`], so one seed replays the whole
 //!   stack. In a copy of the process that a fork made, each draw refuses with [`Error::Fork`], so a child never repeats
@@ -110,7 +111,7 @@ pub use manage::{AccountExport, INVITATION_LIFETIME, invite_action, invite_resou
 use moves::Moved;
 pub use moves::{Export, Import};
 pub use pool::{Admission, Budget};
-use pool::{Driven, Pool, Share};
+use pool::{Driven, Pool};
 pub use providers::{PROVIDER, ProviderAction, ProviderFetch, ProviderReply, ProviderRequest, ProviderStart};
 
 use crate::account::{self, Account, FRESH_MAX, Fresh, Name};
@@ -177,10 +178,9 @@ pub const EXPIRY_INTERVAL: Duration = Duration::from_secs(1);
 /// The most ended records of each kind that one expiry pass removes.
 pub const EXPIRY_BATCH: NonZeroUsize = NonZeroUsize::new(256).expect("256 is not zero");
 
-/// The default admission: 64 waiting requests, 8 for one passkey, and no commit budget.
+/// The default admission: 64 waiting requests, and no commit budget.
 pub const ADMISSION: Admission = Admission {
     waiting_max: 64,
-    share_max: 8,
     budget: None,
 };
 
@@ -1373,19 +1373,17 @@ impl<S: Store + Journal + Clone> Auth<S> {
         self.queue(share, None, now).await
     }
 
-    /// A slot for the only request of this server that has the turn `turn`.
+    /// A slot for a request of the share `share` of the queue, the only one of this server that has the turn `turn`.
     async fn queue(
         &self,
         share: Option<&[u8]>,
         turn: Option<&Key>,
         now: Reading,
     ) -> Result<Slot<'_, S>, Error<<S as Store>::Error>> {
-        let acquired = self.inner.pool.acquire(share, turn).await;
-        let (driven, share) = acquired.map_err(|_| Error::Overload)?;
+        let driven = self.inner.pool.acquire(share, turn).await;
         let mut slot = Slot {
             auth: self,
-            driven: Some(driven),
-            _share: share,
+            driven: Some(driven.map_err(|_| Error::Overload)?),
         };
         slot.prepare(now).await?;
         Ok(slot)
@@ -1396,7 +1394,6 @@ impl<S: Store + Journal + Clone> Auth<S> {
         let mut slot = Slot {
             auth: self,
             driven: Some(self.inner.pool.idle()?),
-            _share: None,
         };
         slot.prepare(now).await.ok()?;
         Some(slot)
@@ -1488,7 +1485,7 @@ impl<S: Store + Journal + Clone> Auth<S> {
     ///
     /// # Errors
     ///
-    /// [`Error::Overload`] also when the passkey of `assertion` holds [`Admission::share_max`] places.
+    /// [`Error::Overload`] also when the passkey of `assertion` has no place left ([`Admission::waiting_max`]).
     /// [`Error::Passkey`] for each refusal of the assertion, and [`Error::Outcome`] with [`Recovery::Lookup`] when the
     /// outcome stays unknown: no session. The errors of [`Auth::slot`] and [`Slot::commit`].
     pub async fn sign_in(
@@ -1497,8 +1494,7 @@ impl<S: Store + Journal + Clone> Auth<S> {
         replaces: Option<&Access>,
     ) -> Result<Opened, Error<<S as Store>::Error>> {
         let now = self.now();
-        let share: Box<[u8]> = assertion.id().into();
-        let mut slot = self.take(Some(&share), now).await?;
+        let mut slot = self.take(Some(assertion.id()), now).await?;
         let (store, driver, random) = slot.parts();
         let records = self.inner.rp.sign_in_read(store, assertion, now).await?;
         let (proposal, plan, opening) = records.verify()?.open(&self.inner.sessions, replaces, random, driver)?;
@@ -1690,7 +1686,6 @@ pub struct Slot<'a, S: Store + Journal + Clone> {
     auth: &'a Auth<S>,
     /// The driver, until the drop.
     driven: Option<Driven<S>>,
-    _share: Option<Share<'a, S>>,
 }
 
 impl<S: Store + Journal + Clone> fmt::Debug for Slot<'_, S> {
