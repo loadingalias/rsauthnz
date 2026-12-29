@@ -82,7 +82,7 @@ bytes:
 let answer = client.call(&cli, "/deploy", &operation, Value::Text("staging")).await?;
 ```
 
-With no browser on the computer, give `None` in place of the address, show the user code, and call `finish_cli(&request, None)`
+With no browser on the computer, give `None` in place of the address, and show the user code. Then call `finish_cli(&request, None)`
 every 5 seconds until it gives the CLI. An agent does the same with `finish_agent`.
 
 ## Handle an error

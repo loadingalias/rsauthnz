@@ -98,8 +98,8 @@ An invitation lets one person make one account. To accept no other sign-up, give
 Each person who has the link can use it, one time, for 24 hours. The part after `#` never goes to a server or into its log. The
 activation refuses if the policy no longer permits the person who invited. After a lost answer of `invite`, make a new invitation.
 
-For the first account, or when each administrator lost access, call `operator_invite` in a program that only you can run, such as a
-command on the server. It needs no signed-in person and no policy:
+For the first account, or when each administrator lost access, call `operator_invite` in a command that only you can run on the
+server. It needs no signed-in person and no policy:
 
 ```rust
 let invitation = auth.operator_invite(&Name::new("admin@app.example")?).await?;

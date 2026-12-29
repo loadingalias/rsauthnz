@@ -26,7 +26,7 @@ The adapter renews the session. After half of the idle time, the next call of `s
 [`asserted()`](#check-a-request-without-a-store-read) in a page gives the browser a new cookie. So a person who comes back
 within half of the idle time stays signed in until the lifetime ends.
 
-The old cookie stays valid until the first request with the new one. So a lost response of a renewal signs nobody out: the
+The old cookie stays valid until the first request with the new one. So a lost response of a renewal signs nobody out. The
 browser continues with the old cookie, and the adapter renews again after the grace time.
 
 Each page must therefore make one of these calls. A page of a server that renders HTML can call `session()` when it loads. A
