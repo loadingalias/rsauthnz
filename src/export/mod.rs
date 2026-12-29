@@ -146,6 +146,8 @@ use crate::time::Reading;
 use crate::transition::Key;
 
 /// The first item of the header of a stream. Its number changes with the form of the stream.
+// A new form of the stream or of the mark record needs a new seed `fuzz/seeds/export/stream`: the stream of the first
+// test of `tests/passkey/export.rs`, then eight `0xff` bytes.
 pub const FORMAT: &str = "rsauthnz.export.6";
 
 /// The first item of the manifest, the bytes that the key of the source signs.
