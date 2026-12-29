@@ -425,6 +425,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "rsauthnz-guides"
+version = "0.0.0"
+dependencies = [
+ "http",
+ "rsauthnz",
+ "rsauthnz-conformance",
+ "rsauthnz-http",
+ "rsauthnz-policy",
+ "rsauthnz-postgres",
+ "rsauthnz-rsnetwork",
+ "rscrypto",
+ "rsnetwork",
+]
+
+[[package]]
 name = "rsauthnz-http"
 version = "0.1.0-alpha.2"
 dependencies = [

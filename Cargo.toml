@@ -52,7 +52,7 @@ workspace = true
 
 [workspace]
 resolver = "3"
-members = [".", "rsauthnz-conformance", "rsauthnz-http", "rsauthnz-policy", "rsauthnz-postgres", "rsauthnz-rsnetwork", "rspostgres", "xtask", "xtask/portable", "bench", "examples/storage-binding", "examples/native-cli", "examples/operation-approval", "examples/quickstart", "examples/web", "examples/native-agent"]
+members = [".", "rsauthnz-conformance", "rsauthnz-http", "rsauthnz-policy", "rsauthnz-postgres", "rsauthnz-rsnetwork", "rspostgres", "xtask", "xtask/guides", "xtask/portable", "bench", "examples/storage-binding", "examples/native-cli", "examples/operation-approval", "examples/quickstart", "examples/web", "examples/native-agent"]
 
 # `rust-version` is the oldest stable release that builds the published crates. CI builds them with it.
 [workspace.package]

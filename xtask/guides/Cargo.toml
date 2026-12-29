@@ -1,0 +1,23 @@
+[package]
+name = "rsauthnz-guides"
+description = "The Rust code of docs/content. Each block compiles with the values that its guide gives, and nothing runs it."
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+http = "1.5"
+rsauthnz = { workspace = true, features = ["native-custody"] }
+rsauthnz-conformance.workspace = true
+rsauthnz-http.workspace = true
+rsauthnz-policy.workspace = true
+rsauthnz-postgres = { path = "../../rsauthnz-postgres", features = ["tokio"], optional = true }
+rsauthnz-rsnetwork.workspace = true
+rscrypto = { workspace = true, features = ["chacha20-rng"] }
+rsnetwork.workspace = true
+
+[features]
+# The blocks on Tokio. A check with no features also checks the bindings without Tokio.
+tokio = ["dep:rsauthnz-postgres", "rsauthnz-rsnetwork/tokio"]
+
+# A block is a fragment, so the lints of the workspace do not apply.
+[lints]
