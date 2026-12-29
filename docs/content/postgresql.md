@@ -10,7 +10,7 @@
 
 1. Make a role for the site in each database, with a SCRAM-SHA-256 password. It needs `CREATE` on the schema for the first
    start, which makes the tables. The server needs a TLS certificate for its host name.
-2. Connect with the feature `tokio` of `rsauthnz-postgres`, and give the store to the `Auth` of each server:
+2. [Add `rsauthnz-postgres`](alpha.md#add-postgresql-or-rsnetwork). Connect, and give the store to the `Auth` of each server:
 
    ```rust
    use core::num::NonZeroUsize;
@@ -20,12 +20,12 @@
    use rsauthnz::store::{Capacity, Retention};
    use rsauthnz_postgres::{Database, Password, Postgres, Settings};
 
-   let database = |host: &str, name: &str, password: String| Database {
+   let database = |host: &str, name: &str, password: Password| Database {
        host: host.into(),
        port: 5432,
        database: name.into(),
        user: "auth".into(),
-       password: Password::new(password),
+       password,
    };
    let settings = Settings {
        store: "example".into(),
@@ -39,8 +39,8 @@
        },
        signatures: Capacity::default(),
    };
-   let store = database("db.example.com", "auth", store_password);
-   let journal = database("journal.example.com", "auth_journal", journal_password);
+   let store = database("db.example.com", "auth", Password::new(store_password)?);
+   let journal = database("journal.example.com", "auth_journal", Password::new(journal_password)?);
    let store = Postgres::connect(store, journal, None, settings).await?;
    let drivers = NonZeroUsize::new(8).ok_or("no driver")?;
    let auth = Auth::builder("https://app.example", "Example").drivers(drivers).build(store, &custody, clock).await?;

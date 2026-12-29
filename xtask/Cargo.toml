@@ -1,14 +1,12 @@
 [package]
 name = "xtask"
-version = "0.0.0"
 description = "The commands of the repository. `cargo xtask --help` lists them."
 edition.workspace = true
 license.workspace = true
-publish.workspace = true
 
 [dependencies]
 # The SHA-256 of the evidence digest. rscrypto is the only source of hashes.
-rscrypto = { version = "=0.16.1", default-features = false, features = ["sha2"] }
+rscrypto = { workspace = true, features = ["sha2"] }
 
 [lints]
 workspace = true

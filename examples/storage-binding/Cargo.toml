@@ -1,24 +1,22 @@
 [package]
 name = "storage-binding"
-version = "0.0.0"
 description = "A storage binding of rsauthnz on files with one writer: the example of the storage binding guide."
 edition.workspace = true
 license.workspace = true
-publish.workspace = true
 
 [dependencies]
 # The storage contract that the binding implements.
-rsauthnz = { version = "=0.1.0-alpha.1", path = "../.." }
+rsauthnz.workspace = true
 # The conformance suite, whose test controls the binding implements.
-rsauthnz-conformance = { version = "=0.1.0-alpha.1", path = "../../rsauthnz-conformance" }
+rsauthnz-conformance.workspace = true
 # The only source of checksums. CRC-32C finds a torn write at the end of a file.
-rscrypto = { version = "=0.16.1", default-features = false, features = ["crc32"] }
+rscrypto = { workspace = true, features = ["crc32"] }
 
 [dev-dependencies]
 # The generator of the site, and the keys of the test authenticator.
-rscrypto = { version = "=0.16.1", default-features = false, features = ["chacha20-rng", "ecdsa-p256", "ed25519", "ml-dsa", "sha2"] }
+rscrypto = { workspace = true, features = ["chacha20-rng", "ecdsa-p256", "ed25519", "ml-dsa", "sha2"] }
 # The JSON of the test authenticator.
-rscodec = { version = "0.3.0", default-features = false, features = ["json"] }
+rscodec = { workspace = true, features = ["json"] }
 
 [lints]
 workspace = true

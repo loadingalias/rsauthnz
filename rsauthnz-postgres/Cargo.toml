@@ -1,35 +1,36 @@
 [package]
 name = "rsauthnz-postgres"
-version = "0.1.0-alpha.1"
+version.workspace = true
 description = "The official PostgreSQL binding of the rsauthnz storage contract, on the owned client rspostgres."
-repository = "https://github.com/loadingalias/rsauthnz"
+repository.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
-publish.workspace = true
+# It waits for a release of rsnetwork on crates.io.
+publish = false
 
 [package.metadata.docs.rs]
 all-features = true
 
 [dependencies]
-rsauthnz = { version = "=0.1.0-alpha.1", path = ".." }
-rspostgres = { version = "=0.1.0-alpha.1", path = "../rspostgres" }
+rsauthnz.workspace = true
+rspostgres.workspace = true
 # The keyed hash of the record keys of one read.
-rscrypto = { version = "=0.16.1", default-features = false, features = ["siphash"] }
+rscrypto = { workspace = true, features = ["siphash"] }
 # The transport of a pooled connection.
-rsnetwork = { git = "https://github.com/loadingalias/rsnetwork", branch = "main", default-features = false, features = ["tls"] }
+rsnetwork.workspace = true
 
 [features]
 # The constructor `Postgres::connect` on Tokio.
 tokio = ["rspostgres/tokio"]
 
 [dev-dependencies]
-rsauthnz = { version = "=0.1.0-alpha.1", path = "..", features = ["native-custody"] }
-rsauthnz-conformance = { version = "=0.1.0-alpha.1", path = "../rsauthnz-conformance" }
-rspostgres = { version = "=0.1.0-alpha.1", path = "../rspostgres", features = ["tokio"] }
-rscrypto = { version = "=0.16.1", default-features = false, features = ["alloc", "chacha20-rng", "ecdsa-p256", "ed25519", "ml-dsa", "sha2"] }
+rsauthnz = { workspace = true, features = ["native-custody"] }
+rsauthnz-conformance.workspace = true
+rspostgres = { workspace = true, features = ["tokio"] }
+rscrypto = { workspace = true, features = ["alloc", "chacha20-rng", "ecdsa-p256", "ed25519", "ml-dsa", "sha2"] }
 # The JSON of the test authenticator.
-rscodec = { version = "0.3.0", default-features = false, features = ["json"] }
+rscodec = { workspace = true, features = ["json"] }
 tokio = { version = "1.54.1", default-features = false, features = ["net", "rt", "time"] }
 
 [[test]]

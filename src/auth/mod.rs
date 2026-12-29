@@ -735,7 +735,7 @@ impl Builder {
     /// # Errors
     ///
     /// - [`Error::Clock`] if a reading of `clock` has no bound.
-    /// - [`Error::Random`] with no root generator on a target with no source of the operating system.
+    /// - [`Error::Random`] if the builder has no root generator and the operating system gives no entropy.
     /// - [`Error::Custody`] if a custody refuses its key. [`Error::Secret`] if the store holds the check value of another
     ///   secret, and [`Error::Issuer`] if the custody of the issuer does not hold the key that signs. For a key that is
     ///   lost, use [`Builder::replace_lost_keys`].
@@ -980,11 +980,13 @@ impl Builder {
     }
 }
 
-/// The root generator from the source of the operating system, or `None` on a target with no such source.
+/// The root generator from the operating system, or `None` if it gives no entropy.
 fn system() -> Option<ChaCha20Rng> {
     cfg_select! {
-        all(target_family = "wasm", target_os = "unknown") => None,
-        _ => Some(crate::random::system()),
+        any(target_os = "linux", target_os = "android", target_os = "macos", windows) => {
+            ChaCha20Rng::try_generate().ok()
+        }
+        _ => None,
     }
 }
 
@@ -1883,7 +1885,7 @@ pub enum Error<E> {
     Early(Duration),
     /// A reading of the clock at the build has no bound.
     Clock,
-    /// The build has no root generator on a target with no source of the operating system: give one with
+    /// The operating system gives no entropy, or this crate has no source for the target: give a root generator with
     /// [`Builder::random`].
     Random,
     /// This process is a copy that a fork made, so a draw could repeat a value of its parent. Build a new `Auth` in the
@@ -2064,7 +2066,7 @@ impl<E: fmt::Display> fmt::Display for Error<E> {
             Self::Overload => f.write_str("the host or the replay share has no room for the request now"),
             Self::Early(wait) => write!(f, "sign-in options wait {} ms for the replay floor", wait.as_millis()),
             Self::Clock => f.write_str("a reading of the clock has no bound"),
-            Self::Random => f.write_str("this target has no random source of the operating system"),
+            Self::Random => f.write_str("the operating system gives no entropy: use `Builder::random`"),
             Self::Fork => f.write_str("this process is a copy that a fork made"),
             Self::Secret => f.write_str(
                 "the store has the check value of another site secret: use the custody of the site, or \

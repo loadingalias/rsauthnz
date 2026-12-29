@@ -1,34 +1,35 @@
 [package]
 name = "rspostgres"
-version = "0.1.0-alpha.1"
+version.workspace = true
 description = "A PostgreSQL client: protocol 3 over the TLS of rsnetwork, with SCRAM-SHA-256 and channel binding."
-repository = "https://github.com/loadingalias/rsauthnz"
+repository.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
-publish.workspace = true
+# It waits for a release of rsnetwork on crates.io.
+publish = false
 
 [package.metadata.docs.rs]
 all-features = true
 
 [dependencies]
 # The TLS stream of the client and its awaited calls (`bind::tls::Stream`), which each runtime binding drives.
-rsnetwork = { git = "https://github.com/loadingalias/rsnetwork", branch = "main", default-features = false, features = ["os-entropy", "tls"] }
+rsnetwork = { workspace = true, features = ["os-entropy"] }
 # SCRAM-SHA-256: PBKDF2, HMAC, and SHA-256, and SHA-384 and SHA-512 for the certificate hash of channel binding. The
 # seeded generator gives the nonce. Its `alloc` gives `SecretString`, and its `std` gives the run-time CPU detection
 # of x86_64.
-rscrypto = { version = "=0.16.1", default-features = false, features = ["alloc", "chacha20-rng", "hmac", "pbkdf2", "sha2", "std"] }
+rscrypto = { workspace = true, features = ["alloc", "chacha20-rng", "hmac", "pbkdf2", "sha2", "std"] }
 # The base64 of the SCRAM messages. Its `std` detects DIT on aarch64, so the encoding of the proof runs in a `with_dit`
 # scope.
-rscodec = { version = "0.3.0", default-features = false, features = ["base64", "std"] }
+rscodec = { workspace = true, features = ["base64", "std"] }
 # The Tokio binding: a connected Tokio TCP stream, and the transport of rsnetwork on it. Its `rt` resolves a host name.
-rsnetwork-tokio = { git = "https://github.com/loadingalias/rsnetwork", branch = "main", optional = true }
+rsnetwork-tokio = { workspace = true, optional = true }
 tokio = { version = "1.54.1", default-features = false, features = ["net", "rt"], optional = true }
 
 # The rsasync binding, on the targets of the workers of rsasync.
 [target.'cfg(all(any(target_os = "linux", target_os = "macos"), any(target_arch = "x86_64", target_arch = "aarch64")))'.dependencies]
-rsnetwork-rsasync = { git = "https://github.com/loadingalias/rsnetwork", branch = "main", optional = true }
-rsasync = { git = "https://github.com/loadingalias/rsasync", branch = "main", default-features = false, features = ["movable"], optional = true }
+rsnetwork-rsasync = { workspace = true, optional = true }
+rsasync = { workspace = true, features = ["movable"], optional = true }
 
 [features]
 tokio = ["dep:rsnetwork-tokio", "dep:tokio"]

@@ -285,7 +285,7 @@ client.add_web_key(&agent, &web).await?;
 Then it signs each request to another site just before it sends it:
 
 ```rust
-let mut request = Request::get("https://shop.example/cart").body(Vec::new())?;
+let mut request = Request::get("https://shop.example/cart").body(())?;
 client.sign_web(&agent, &web, &mut request).await?;
 ```
 

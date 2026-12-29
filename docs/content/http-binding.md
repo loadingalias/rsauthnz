@@ -97,6 +97,8 @@ The response keeps its `Problem` for your server, and the client never gets the 
 refusal of the route set and of your routes:
 
 ```rust
+use core::error::Error as _;
+
 if let Some(problem) = response.extensions().get::<Problem>() {
     eprintln!("{problem}: {:?}", problem.source());
 }

@@ -1,27 +1,41 @@
 # Quickstart: passkeys and sessions
 
-Run a site where a person makes a passkey, signs in, and signs out. Then use the same code in your own project.
+Make a site where a person makes a passkey, signs in, and signs out.
 
-## Run it
+## Make the site
 
-You need a checkout of this repository, [rustup](https://rustup.rs), and a browser with a passkey provider, such as Chrome. For
-Safari, first [use HTTPS on localhost](web-example.md#use-https-on-localhost): it keeps no session cookie over HTTP.
+You need Rust 1.101 or later, and a browser with a passkey provider, such as Chrome. For Safari, first
+[use HTTPS on localhost](web-example.md#use-https-on-localhost): it keeps no session cookie over HTTP.
 
-1. In the root of the checkout, make a private directory for the secret of the site, and start the server:
+1. Make a project, and a private directory for the secret of the site:
 
    ```sh
-   mkdir -m 700 secrets
-   cargo run --locked -p quickstart
+   cargo new site && cd site
+   mkdir -m 700 secrets && echo /secrets/ >> .gitignore
    ```
 
-2. Open `http://localhost:8080`. Enter `alice`, select **Sign up**, and make a passkey. A sign-up opens no session, so the page
-   asks you to sign in.
-3. Select **Sign in with a passkey**. The page shows `Signed in as alice`.
-4. Select **Sign out**.
-5. Stop the server with Ctrl+C, and delete the passkey from its provider.
+2. Give `Cargo.toml` these dependencies:
+
+   ```toml
+   [dependencies]
+   axum = { version = "0.8.9", default-features = false, features = ["http1", "tokio"] }
+   rsasync = { version = "0.1.1", default-features = false, features = ["std"] }
+   rsauthnz = { version = "=0.1.0-alpha.2", features = ["native-custody"] }
+   rsauthnz-conformance = "=0.1.0-alpha.2"
+   rsauthnz-http = "=0.1.0-alpha.2"
+   tokio = { version = "1.54.1", default-features = false, features = ["macros", "net", "rt-multi-thread"] }
+   ```
+
+3. Put [the server](#the-server) in `src/main.rs`, and [the page](#the-page) in `index.html`.
+4. Run `cargo run`, and open `http://localhost:8080`.
+5. Enter `alice`, select **Sign up**, and make a passkey. A sign-up opens no session, so the page asks you to sign in.
+6. Select **Sign in with a passkey**. The page shows `Signed in as alice`. Then select **Sign out**.
+7. Stop the server with Ctrl+C, and delete the passkey from its provider.
 
 The server keeps the accounts in memory, so a restart removes them. An old passkey then gives `rsauthnz: refuse (403)`. Delete it,
 and sign up again.
+
+A checkout of this repository has the same site. Make `secrets` in its root, and run `cargo run --locked -p quickstart`.
 
 ## The server
 
@@ -105,34 +119,6 @@ async fn main() -> Result<(), Box<dyn core::error::Error>> {
   show();
 </script>
 ```
-
-## Use it in your own project
-
-1. Make a project, and copy four files of the checkout into it:
-
-   ```sh
-   cargo new site && cd site
-   checkout=/path/to/rsauthnz
-   cp "$checkout"/{rust-toolchain.toml,Cargo.lock,examples/quickstart/index.html} .
-   cp "$checkout"/examples/quickstart/src/main.rs src/
-   mkdir -m 700 secrets && echo /secrets/ >> .gitignore
-   ```
-
-   The toolchain file selects the tested nightly, and the lock file selects the tested version of each dependency.
-
-2. Give `Cargo.toml` these dependencies:
-
-   ```toml
-   [dependencies]
-   axum = { version = "=0.8.9", default-features = false, features = ["http1", "tokio"] }
-   rsasync = { git = "https://github.com/loadingalias/rsasync", branch = "main", default-features = false, features = ["std"] }
-   rsauthnz = { git = "https://github.com/loadingalias/rsauthnz", branch = "main", features = ["native-custody"] }
-   rsauthnz-conformance = { git = "https://github.com/loadingalias/rsauthnz", branch = "main" }
-   rsauthnz-http = { git = "https://github.com/loadingalias/rsauthnz", branch = "main" }
-   tokio = { version = "=1.54.1", default-features = false, features = ["macros", "net", "rt-multi-thread"] }
-   ```
-
-3. Run `cargo run`.
 
 ## Before production
 

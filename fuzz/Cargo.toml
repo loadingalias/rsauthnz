@@ -2,10 +2,8 @@
 # libFuzzer, which holds C++, stays out of each library closure. `docs/content/fuzzing.md` gives the campaign.
 [package]
 name = "rsauthnz-fuzz"
-version = "0.0.0"
 edition = "2024"
 license = "Apache-2.0"
-publish = false
 
 [package.metadata]
 cargo-fuzz = true
@@ -23,8 +21,8 @@ rsauthnz = { path = ".." }
 rsauthnz-conformance = { path = "../rsauthnz-conformance" }
 # The PostgreSQL client, and the SCRAM of a server that knows the password, for the target `postgres`.
 rspostgres = { path = "../rspostgres" }
-rscodec = { version = "0.3.0", default-features = false, features = ["base64", "std"] }
-rscrypto = { version = "=0.16.1", default-features = false, features = ["alloc", "chacha20-rng", "hmac", "pbkdf2", "sha2", "std"] }
+rscodec = { version = "0.4.0", default-features = false, features = ["base64", "std"] }
+rscrypto = { version = "0.16.1", default-features = false, features = ["alloc", "chacha20-rng", "hmac", "pbkdf2", "sha2", "std"] }
 
 [workspace]
 

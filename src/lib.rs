@@ -3,10 +3,6 @@
 //! [`auth::Auth`] is the short path: one value serves the passkey sign-up and sign-in and the sessions of a site, and
 //! `rsauthnz-http` serves its routes. Each other module is the explicit path on the same mechanisms.
 
-// `std::random::SystemRng`, the OS source of `random::system` (issue 130703). A target with no OS source has no
-// `random::system`. Review this gate at each move of the pinned nightly.
-#![cfg_attr(not(all(target_family = "wasm", target_os = "unknown")), feature(random))]
-
 extern crate alloc;
 
 pub mod account;

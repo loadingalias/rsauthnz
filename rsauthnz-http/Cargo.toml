@@ -1,35 +1,38 @@
 [package]
 name = "rsauthnz-http"
-version = "0.1.0-alpha.1"
+version.workspace = true
 description = "The HTTP binding of rsauthnz on `http` 1.x values: origin and CSRF checks, cookies, JSON bodies, redirects, and safe error responses."
-repository = "https://github.com/loadingalias/rsauthnz"
+repository.workspace = true
+keywords = ["http", "mcp", "oauth", "passkeys", "sessions"]
+categories = ["authentication", "web-programming"]
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
-publish.workspace = true
+# The tests use files of the repository.
+exclude = ["/tests"]
 
 [dependencies]
 # The request and response values of the frameworks that mount the binding, such as axum, hyper, and tower. A caret
 # requirement lets an application unify `http` 1.x with its framework.
 http = "1.5"
 # The recovery of each outcome of a transition, and the `Auth` of the route set.
-rsauthnz = { version = "=0.1.0-alpha.1", path = ".." }
+rsauthnz.workspace = true
 # The JSON of the bodies and the answers of the route set, and the base64url of a session key.
-rscodec = { version = "0.3.0", default-features = false, features = ["base64", "json"] }
+rscodec = { workspace = true, features = ["base64", "json"] }
 # The generator of each signature of a backend, which its custody takes.
-rscrypto = { version = "=0.16.1", default-features = false, features = ["chacha20-rng"] }
+rscrypto = { workspace = true, features = ["chacha20-rng"] }
 
 [dev-dependencies]
 # The file custody of the site secret of the route tests.
-rsauthnz = { version = "=0.1.0-alpha.1", path = "..", features = ["native-custody"] }
+rsauthnz = { workspace = true, features = ["native-custody"] }
 # The memory binding and the effect executor commit the issue of the credential of the signature tests: only the
 # receipt of an accepted transition gives its bytes.
-rsauthnz-conformance = { version = "=0.1.0-alpha.1", path = "../rsauthnz-conformance" }
+rsauthnz-conformance.workspace = true
 # The stored policy of the decision tests.
-rsauthnz-policy = { version = "=0.1.0-alpha.1", path = "../rsauthnz-policy" }
+rsauthnz-policy.workspace = true
 # The composite keys of the issuer and of the agent, which sign in place of custody in the signature tests, and the keys
 # of the test authenticator of the route tests.
-rscrypto = { version = "=0.16.1", default-features = false, features = ["ecdsa-p256", "ed25519", "ml-dsa", "mldsa65-ed25519", "sha2"] }
+rscrypto = { workspace = true, features = ["ecdsa-p256", "ed25519", "ml-dsa", "mldsa65-ed25519", "sha2"] }
 
 [lints]
 workspace = true

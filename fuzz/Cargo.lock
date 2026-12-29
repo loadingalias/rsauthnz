@@ -77,19 +77,19 @@ checksum = "f8dcc9c7d52a811697d2151c701e0d08956f92b0e24136cf4cf27b57a6a0d9bf"
 
 [[package]]
 name = "rsauthnz"
-version = "0.1.0-alpha.1"
+version = "0.1.0-alpha.2"
 dependencies = [
- "rscodec 0.3.0",
- "rscrypto 0.16.1",
+ "rscodec",
+ "rscrypto",
  "rstypes",
 ]
 
 [[package]]
 name = "rsauthnz-conformance"
-version = "0.1.0-alpha.1"
+version = "0.1.0-alpha.2"
 dependencies = [
  "rsauthnz",
- "rscrypto 0.16.1",
+ "rscrypto",
 ]
 
 [[package]]
@@ -99,33 +99,19 @@ dependencies = [
  "libfuzzer-sys",
  "rsauthnz",
  "rsauthnz-conformance",
- "rscodec 0.3.0",
- "rscrypto 0.16.1",
+ "rscodec",
+ "rscrypto",
  "rspostgres",
 ]
 
 [[package]]
 name = "rscodec"
-version = "0.3.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6a2b62934d32ef9f0a1ed86be313b5c8469692d9ce5f019f181b392fbdcfc5f3"
-dependencies = [
- "rscrypto 0.15.0",
-]
-
-[[package]]
-name = "rscodec"
 version = "0.4.0"
-source = "git+https://github.com/loadingalias/rscodec?branch=main#bc57508fe59aa42326b73abb3611b91a68e8d836"
-dependencies = [
- "rscrypto 0.16.1",
-]
-
-[[package]]
-name = "rscrypto"
-version = "0.15.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f761a7e78f29ea5e01ec4e910ae3c665f32f62869ff4327fdff5398f1682cb60"
+checksum = "5721e9d9944079f29a1d197db895188b952d089776112d916398ee9943811322"
+dependencies = [
+ "rscrypto",
+]
 
 [[package]]
 name = "rscrypto"
@@ -139,7 +125,7 @@ version = "0.4.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6f77ac77814a09b35d197423156ae7347d6d3b114e1e4512c6b0bb5f521fdff2"
 dependencies = [
- "rscrypto 0.16.1",
+ "rscrypto",
  "rustls",
  "rustls-pki-types",
  "rustls-webpki",
@@ -149,10 +135,10 @@ dependencies = [
 [[package]]
 name = "rsnetwork"
 version = "0.1.0-alpha.2"
-source = "git+https://github.com/loadingalias/rsnetwork?branch=main#987f2a88f498786488d1b986468fbe7752957ded"
+source = "git+https://github.com/loadingalias/rsnetwork?branch=main#dd6d33ead36fd0e866ad2c0610fcdc38908b1053"
 dependencies = [
- "rscodec 0.4.0",
- "rscrypto 0.16.1",
+ "rscodec",
+ "rscrypto",
  "rscrypto-rustls",
  "rstypes",
  "rustls",
@@ -160,17 +146,17 @@ dependencies = [
 
 [[package]]
 name = "rspostgres"
-version = "0.1.0-alpha.1"
+version = "0.1.0-alpha.2"
 dependencies = [
- "rscodec 0.3.0",
- "rscrypto 0.16.1",
+ "rscodec",
+ "rscrypto",
  "rsnetwork",
 ]
 
 [[package]]
 name = "rstypes"
-version = "0.1.0"
-source = "git+https://github.com/loadingalias/rsasync?branch=main#fadf97f466bef74ffbad87ffaf0cd79eab04e3ac"
+version = "0.1.1"
+source = "git+https://github.com/loadingalias/rsasync?branch=main#a7f545b76b25ec27fb9fb94e0e5d8b8c7c2fbabf"
 
 [[package]]
 name = "rustls"

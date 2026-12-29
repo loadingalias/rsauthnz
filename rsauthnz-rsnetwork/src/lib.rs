@@ -4,7 +4,11 @@
 //!
 //! The optional `tokio` and `rsasync` features add HTTPS fetches of bearer bridge client metadata in `documents`.
 
-#![cfg_attr(any(feature = "tokio", feature = "rsasync"), feature(allocator_ext))]
+#![cfg_attr(
+    any(feature = "tokio", feature = "rsasync"),
+    feature(allocator_ext),
+    expect(unstable_features, reason = "rsnetwork needs the pinned nightly too")
+)]
 
 #[cfg(any(
     feature = "tokio",

@@ -1,20 +1,18 @@
 [package]
 name = "rsauthnz-portable"
-version = "0.0.0"
 description = "The portable consumer of rsauthnz: the cases of the core through the public API, for a dedicated browser Worker and the mobile builds."
 edition.workspace = true
 license.workspace = true
-publish.workspace = true
 
 [dependencies]
 # The portable core, with its default features: no native custody.
-rsauthnz = { path = "../.." }
+rsauthnz.workspace = true
 # The memory binding and the conformance suite.
-rsauthnz-conformance = { path = "../../rsauthnz-conformance" }
+rsauthnz-conformance.workspace = true
 # The vector and WebAuthn formats. The core already enables each leaf.
-rscodec = { version = "0.3.0", default-features = false, features = ["base64", "hex", "json", "std"] }
+rscodec = { workspace = true, features = ["base64", "hex", "json", "std"] }
 # The generator of the host seed, and the composite keys that sign in place of custody.
-rscrypto = { version = "=0.16.1", default-features = false, features = ["chacha20-rng", "ecdsa-p256", "ed25519", "ml-dsa", "mldsa65-ed25519", "sha2"] }
+rscrypto = { workspace = true, features = ["chacha20-rng", "ecdsa-p256", "ed25519", "ml-dsa", "mldsa65-ed25519", "sha2"] }
 
 [lints]
 workspace = true

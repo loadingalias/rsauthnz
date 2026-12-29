@@ -1,11 +1,9 @@
 [package]
 name = "bench"
-version = "0.0.0"
 description = "The benchmarks of rsauthnz: each cell of docs/content/measurement.md."
 # Cargo gives each file of a `benches` directory of the root package to that package, so this directory has another name.
 edition.workspace = true
 license.workspace = true
-publish.workspace = true
 
 # `cargo bench --locked -p bench` lists the cells, and `cargo bench --locked -p bench -- <cell>...` measures them.
 [[bench]]
@@ -14,17 +12,17 @@ path = "cells.rs"
 harness = false
 
 [dev-dependencies]
-rsauthnz = { version = "=0.1.0-alpha.1", path = ".." }
+rsauthnz.workspace = true
 # The memory binding of the storage contract, and the executor of the effects of the driver on it.
-rsauthnz-conformance = { version = "=0.1.0-alpha.1", path = "../rsauthnz-conformance" }
+rsauthnz-conformance.workspace = true
 # The stored policy of the decision cells.
-rsauthnz-policy = { version = "=0.1.0-alpha.1", path = "../rsauthnz-policy" }
+rsauthnz-policy.workspace = true
 # The client whose reader the PostgreSQL cell measures.
-rspostgres = { version = "=0.1.0-alpha.1", path = "../rspostgres" }
+rspostgres.workspace = true
 # The test authenticator reads and writes JSON and base64url.
-rscodec = { version = "0.3.0", default-features = false, features = ["base64", "json"] }
+rscodec = { workspace = true, features = ["base64", "json"] }
 # The primitives of the floors, the keys of the fixtures, and the seeded random generator.
-rscrypto = { version = "=0.16.1", default-features = false, features = ["chacha20-rng", "ecdsa-p256", "ed25519", "ml-dsa", "mldsa65-ecdsa-p256", "os-entropy", "rsa", "sha2"] }
+rscrypto = { workspace = true, features = ["chacha20-rng", "ecdsa-p256", "ed25519", "ml-dsa", "mldsa65-ecdsa-p256", "os-entropy", "rsa", "sha2"] }
 
 [lints]
 workspace = true

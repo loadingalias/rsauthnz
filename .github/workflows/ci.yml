@@ -1,9 +1,10 @@
-# The CI gate on each push to main: `cargo xtask check`, then the tests on
-# glibc and on x86_64 musl.
+# The CI gate on each push to main: `cargo xtask check`, a check of the
+# published crates with stable Rust, then the tests on glibc and on x86_64 musl.
 #
 # Each version comes from a file that `machine update all` writes:
 # rust-toolchain.toml, .config/nextest.toml, and Cargo.lock. A pin change
-# reaches CI with the next commit. The first two files make the cache key.
+# reaches CI with the next commit. The first two files and `rust-version`, the
+# stable release, make the cache key.
 #
 # The tests use the `ci` profile of .config/nextest.toml through
 # NEXTEST_PROFILE, not a `--profile` argument: `cargo xtask test` runs the
@@ -51,7 +52,12 @@ jobs:
         run: |
           set -euo pipefail
           sum=$(cat rust-toolchain.toml .config/nextest.toml | sha256sum | cut -c1-16)
-          echo "tooling=tooling-$RUNNER_ARCH-$sum" >> "$GITHUB_OUTPUT"
+          stable=$(sed -nE 's/^rust-version = "([^"]+)"/\1/p' Cargo.toml)
+          test -n "$stable"
+          {
+            echo "stable=$stable"
+            echo "tooling=tooling-$RUNNER_ARCH-$sum-$stable"
+          } >> "$GITHUB_OUTPUT"
 
       - name: Restore Rust and cargo-nextest
         id: tooling
@@ -94,16 +100,21 @@ jobs:
           sudo -E apt-get install -y -qq --no-install-recommends postgresql-15 postgresql-19
 
       # rustup as `machine install` installs it, the toolchain of
-      # rust-toolchain.toml, and cargo-nextest at the version of
-      # .config/nextest.toml from its crates.io source with --locked.
+      # rust-toolchain.toml, the stable release of `rust-version`, and
+      # cargo-nextest at the version of .config/nextest.toml from its crates.io
+      # source with --locked.
       - name: Install Rust and cargo-nextest
         if: steps.tooling.outputs.cache-hit != 'true'
         shell: bash
+        env:
+          STABLE: ${{ steps.key.outputs.stable }}
         run: |
           set -euo pipefail
           curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs |
             sh -s -- -y --no-modify-path --profile minimal --default-toolchain none
           rustup toolchain install
+          rustup toolchain install "$STABLE" --profile minimal \
+            --target aarch64-apple-darwin,x86_64-pc-windows-msvc
           version=$(sed -nE 's/^nextest-version = \{ required = "([^"]+)".*/\1/p' .config/nextest.toml)
           test -n "$version"
           cargo install --locked "cargo-nextest@$version"
@@ -114,6 +125,15 @@ jobs:
       - name: cargo xtask check
         shell: bash
         run: cargo xtask check
+
+      # The borrow checker of the pinned nightly accepts code that stable Rust refuses.
+      - name: Check the published crates with stable Rust
+        shell: bash
+        env:
+          STABLE: ${{ steps.key.outputs.stable }}
+        run: |
+          cargo "+$STABLE" check --locked -p rsauthnz -p rsauthnz-conformance -p rsauthnz-policy -p rsauthnz-http \
+            --all-features --target x86_64-unknown-linux-gnu --target aarch64-apple-darwin --target x86_64-pc-windows-msvc
 
       - name: cargo xtask test
         shell: bash

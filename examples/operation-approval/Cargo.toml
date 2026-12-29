@@ -1,10 +1,8 @@
 [package]
 name = "operation-approval"
-version = "0.0.0"
 description = "A bank site where the owner of an agent gets a notice of one payment, approves it with a passkey, and the payment consumes the approval."
 edition.workspace = true
 license.workspace = true
-publish.workspace = true
 
 [[bin]]
 name = "bank"
@@ -18,23 +16,23 @@ bytes = "1.12"
 h2 = "=0.4.20"
 http = "1.5"
 # The physical clock of the system. `std` gives the clock with no runtime of the family.
-rsasync = { git = "https://github.com/loadingalias/rsasync", branch = "main", default-features = false, features = ["std"] }
+rsasync = { workspace = true, features = ["std"] }
 # The `Auth` of the bank, the approvals, and the file custody of the keys of the bank and the agent.
-rsauthnz = { version = "=0.1.0-alpha.1", path = "../..", features = ["native-custody"] }
+rsauthnz = { workspace = true, features = ["native-custody"] }
 # The memory binding: a restart loses each account, grant, and approval.
-rsauthnz-conformance = { version = "=0.1.0-alpha.1", path = "../../rsauthnz-conformance" }
+rsauthnz-conformance.workspace = true
 # The route set of the `Auth`, the browser adapter, and the HTTP message signatures of the agent.
-rsauthnz-http = { version = "=0.1.0-alpha.1", path = "../../rsauthnz-http" }
+rsauthnz-http.workspace = true
 # The JSON of the payments and the answers, and the base64url of the keys and the credentials.
-rscodec = { version = "0.3.0", default-features = false, features = ["base64", "json", "std"] }
+rscodec = { workspace = true, features = ["base64", "json", "std"] }
 # The random generator that custody takes.
-rscrypto = { version = "=0.16.1", default-features = false, features = ["chacha20-rng"] }
+rscrypto = { workspace = true, features = ["chacha20-rng"] }
 # The runtime of the server and of the agent.
 tokio = { version = "=1.54.1", default-features = false, features = ["macros", "net", "rt", "rt-multi-thread", "time"] }
 
 [dev-dependencies]
 # The test authenticator signs with these keys.
-rscrypto = { version = "=0.16.1", default-features = false, features = ["chacha20-rng", "ecdsa-p256", "ed25519", "ml-dsa", "sha2"] }
+rscrypto = { workspace = true, features = ["chacha20-rng", "ecdsa-p256", "ed25519", "ml-dsa", "sha2"] }
 # `oneshot` drives the router in process for the steps of the browser, from the closure of axum.
 tower = { version = "=0.5.3", default-features = false, features = ["util"] }
 

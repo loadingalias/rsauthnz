@@ -1,28 +1,36 @@
 [package]
 name = "rsauthnz"
-version = "0.1.0-alpha.1"
+version.workspace = true
 description = "Authentication and authorization: passkeys, sessions, recovery, and human-owned agent grants."
-repository = "https://github.com/loadingalias/rsauthnz"
+repository.workspace = true
+keywords = ["agents", "authorization", "passkeys", "sessions", "webauthn"]
+categories = ["authentication", "web-programming"]
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
-publish.workspace = true
+# The package is at the root of the workspace, so it names its files.
+include = ["/src", "/LICENSE", "/README.md"]
 
+# docs.rs shows the custody of each system.
 [package.metadata.docs.rs]
 all-features = true
+targets = ["x86_64-unknown-linux-gnu", "aarch64-apple-darwin", "x86_64-pc-windows-msvc"]
 
 [dependencies]
-# The physical-time reading of the family, which evidence times use. Like each owned crate,
-# rstypes comes from its Git `main`. Each direct user of rscrypto takes the same exact crates.io release.
-rstypes = { git = "https://github.com/loadingalias/rsasync", branch = "main", default-features = false }
+# The physical-time reading of the family, which evidence times use.
+rstypes.workspace = true
 # The only source of signatures, digests, the HKDF of the site secret, and the seeded random generator. Its `alloc` gives the owners that clear a
 # secret when they drop (`SecretVec`), and it builds each secret key of custody in place in its allocation. Its `std`
 # gives the run-time CPU detection of x86_64: without it, each primitive uses its compile-time backend there, such as
 # the portable SHA-256 on a CPU with SHA-NI.
-rscrypto = { version = "=0.16.1", default-features = false, features = ["alloc", "blake3", "chacha20-rng", "chacha20poly1305", "ecdsa-p256", "ecdsa-p384", "ed25519", "hkdf", "hpke", "ml-dsa", "mldsa65-ecdsa-p256", "mldsa65-ed25519", "rsa", "sha2", "siphash", "slh-dsa", "std", "x-wing", "xchacha20poly1305"] }
+rscrypto = { workspace = true, features = ["alloc", "blake3", "chacha20-rng", "chacha20poly1305", "ecdsa-p256", "ecdsa-p384", "ed25519", "hkdf", "hpke", "ml-dsa", "mldsa65-ecdsa-p256", "mldsa65-ed25519", "rsa", "sha2", "siphash", "slh-dsa", "std", "x-wing", "xchacha20poly1305"] }
 # The JSON reader and writer and base64url of the passkey ceremonies, the base64url of session identifiers, and the
 # hex text of recovery codes. Its `std` detects DIT on aarch64, so the secret kernels run in a `with_dit` scope.
-rscodec = { version = "0.3.0", default-features = false, features = ["base64", "hex", "json", "std"] }
+rscodec = { workspace = true, features = ["base64", "hex", "json", "std"] }
+
+# The seed of `random::system`. The host of another target gives its own.
+[target.'cfg(any(target_os = "linux", target_os = "android", target_os = "macos", windows))'.dependencies]
+rscrypto = { workspace = true, features = ["os-entropy"] }
 
 [features]
 # The native custody bindings: key files under OS file permissions on Linux, macOS, and Windows, and the login
@@ -31,7 +39,7 @@ native-custody = []
 
 [dev-dependencies]
 # The memory binding and the effect executor commit the transitions of the tests and of the doctests: only the
-# receipt of an accepted transition gives a prepared artifact.
+# receipt of an accepted transition gives a prepared artifact. With no version, Cargo leaves this cycle out of the package.
 rsauthnz-conformance = { path = "rsauthnz-conformance" }
 
 [target.'cfg(any(target_os = "linux", target_os = "macos", windows))'.dev-dependencies]
@@ -46,15 +54,30 @@ workspace = true
 resolver = "3"
 members = [".", "rsauthnz-conformance", "rsauthnz-http", "rsauthnz-policy", "rsauthnz-postgres", "rsauthnz-rsnetwork", "rspostgres", "xtask", "xtask/portable", "bench", "examples/storage-binding", "examples/native-cli", "examples/operation-approval", "examples/quickstart", "examples/web", "examples/native-agent"]
 
-# `rust-version` is the release number of the nightly that rust-toolchain.toml pins. Cargo then
-# refuses an older toolchain with one message. A crate that turns on an unstable feature also needs
-# that nightly. Set it again when the pin moves.
+# `rust-version` is the oldest stable release that builds the published crates. CI builds them with it.
 [workspace.package]
+version = "0.1.0-alpha.2"
 edition = "2024"
 license = "Apache-2.0"
+repository = "https://github.com/loadingalias/rsauthnz"
 rust-version = "1.101"
-# Cargo refuses each publication until the first alpha.
-publish = false
+
+# Each alpha has an exact pin. rsnetwork takes rsasync and rstypes from Git, so this workspace does too, and a build has one
+# copy of each. A published package names only the version of `rstypes`.
+[workspace.dependencies]
+rsauthnz = { version = "=0.1.0-alpha.2", path = "." }
+rsauthnz-conformance = { version = "=0.1.0-alpha.2", path = "rsauthnz-conformance" }
+rsauthnz-http = { version = "=0.1.0-alpha.2", path = "rsauthnz-http" }
+rsauthnz-policy = { version = "=0.1.0-alpha.2", path = "rsauthnz-policy" }
+rsauthnz-rsnetwork = { version = "=0.1.0-alpha.2", path = "rsauthnz-rsnetwork" }
+rspostgres = { version = "=0.1.0-alpha.2", path = "rspostgres" }
+rsasync = { git = "https://github.com/loadingalias/rsasync", branch = "main", default-features = false }
+rscodec = { version = "0.4.0", default-features = false }
+rscrypto = { version = "0.16.1", default-features = false }
+rsnetwork = { git = "https://github.com/loadingalias/rsnetwork", branch = "main", default-features = false, features = ["tls"] }
+rsnetwork-rsasync = { git = "https://github.com/loadingalias/rsnetwork", branch = "main" }
+rsnetwork-tokio = { git = "https://github.com/loadingalias/rsnetwork", branch = "main" }
+rstypes = { version = "0.1.1", git = "https://github.com/loadingalias/rsasync", branch = "main", default-features = false }
 
 [workspace.lints.cargo]
 unknown_lints = "deny"
@@ -71,6 +94,8 @@ unsafe_op_in_unsafe_fn = "deny"
 # Unsafe code is denied everywhere. Each necessary unsafe region is the
 # smallest private module or item, with a reasoned `#[expect(unsafe_code)]`.
 unsafe_code = "deny"
+# The published crates build with stable Rust.
+unstable_features = "deny"
 # Library documentation and `Debug` coverage.
 missing_docs = "deny"
 missing_debug_implementations = "deny"

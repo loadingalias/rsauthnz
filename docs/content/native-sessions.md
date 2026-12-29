@@ -9,7 +9,7 @@ Browser JavaScript has no access to the TLS exporter, so it cannot use this path
 ## Prepare both ends
 
 - The agent has a credential for the audience of the site ([Get an agent credential](grants.md#get-an-agent-credential)).
-- Both ends use `rsauthnz-rsnetwork`: `Tls` wraps an `rsnetwork::tls::Stream`, and `Quic` wraps an
+- Both ends use [`rsauthnz-rsnetwork`](alpha.md#add-postgresql-or-rsnetwork): `Tls` wraps an `rsnetwork::tls::Stream`, and `Quic` wraps an
   `rsnetwork::quic::Connection`.
 - Set `key_exchange: KeyExchangeProfile::Strict` in the TLS profile of both ends. A classical key exchange refuses.
 - Both ends know one name of your protocol, such as `acme:telemetry.v1`.

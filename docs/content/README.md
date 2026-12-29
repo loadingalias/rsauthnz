@@ -1,6 +1,7 @@
 # rsauthnz documentation
 
 **Do not use in production.** Start with the [quickstart](quickstart.md). It runs a site with passkeys and sessions on your computer.
+[Use the alpha](alpha.md) gives each crate, its toolchain, and what has run.
 
 Each guide gives the shortest path to one result. The reference gives each signature, limit, and error:
 
@@ -91,8 +92,8 @@ cargo doc --locked --no-deps --workspace --all-features --open
 
 ## Support
 
-Use the toolchain in [rust-toolchain.toml](../../rust-toolchain.toml). rsauthnz needs a nightly, because it uses the features `random`
-and `allocator_ext`.
+The crates on crates.io build with stable Rust 1.101. A checkout uses the nightly of
+[rust-toolchain.toml](../../rust-toolchain.toml), which rsnetwork needs.
 
-The test suite passes on macOS 27 (aarch64), and on Ubuntu 26.04 (x86_64) with glibc and with musl. Another platform, a browser, or a
-provider has only the evidence that its guide names.
+The test suite passes on macOS 27 (aarch64), Ubuntu 26.04 (x86_64, glibc), and Debian 12 (x86_64, musl). Another platform, a
+browser, or a provider has only the evidence that its guide names.
