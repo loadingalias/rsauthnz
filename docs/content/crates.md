@@ -1,17 +1,16 @@
-# Use the alpha
+# Choose the crates
 
-`0.1.0-alpha.2` is for early adopters. **Do not use it in production.** No independent audit covers it, and each part can change
-before 0.1.0. A release with another form of the stored records refuses your store, and leaves it as it is.
+**Do not use them in production.** No independent audit covers them, and each minor version before 1.0 can change the API. A
+release with another form of the stored records refuses your store, and leaves it as it is.
 
 | Crate | What it gives |
 | --- | --- |
-| [`rsauthnz`](https://docs.rs/rsauthnz/0.1.0-alpha.2) | Passkeys, sessions, recovery, agents, grants, and approvals |
-| [`rsauthnz-http`](https://docs.rs/rsauthnz-http/0.1.0-alpha.2) | The [routes of a site](http-binding.md), and the [client](client.md) of an agent or a CLI |
-| [`rsauthnz-policy`](https://docs.rs/rsauthnz-policy/0.1.0-alpha.2) | The [policy as data](policy.md) |
-| [`rsauthnz-conformance`](https://docs.rs/rsauthnz-conformance/0.1.0-alpha.2) | The [memory store](memory-binding.md), and the tests of a [storage binding](storage-binding.md) |
+| [`rsauthnz`](https://docs.rs/rsauthnz) | Passkeys, sessions, recovery, agents, grants, and approvals |
+| [`rsauthnz-http`](https://docs.rs/rsauthnz-http) | The [routes of a site](http-binding.md), and the [client](client.md) of an agent or a CLI |
+| [`rsauthnz-policy`](https://docs.rs/rsauthnz-policy) | The [policy as data](policy.md) |
+| [`rsauthnz-conformance`](https://docs.rs/rsauthnz-conformance) | The [memory store](memory-binding.md), and the tests of a [storage binding](storage-binding.md) |
 
-They need stable Rust 1.101 or later. The [quickstart](quickstart.md) has the lines for `Cargo.toml`. Keep the `=` of each
-version: an alpha works only with the same version of the other crates.
+They need stable Rust 1.101 or later. The [quickstart](quickstart.md) has the lines for `Cargo.toml`.
 
 ## Add PostgreSQL or rsnetwork
 

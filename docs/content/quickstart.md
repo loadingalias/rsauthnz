@@ -20,9 +20,9 @@ You need Rust 1.101 or later, and a browser with a passkey provider, such as Chr
    [dependencies]
    axum = { version = "0.8.9", default-features = false, features = ["http1", "tokio"] }
    rsasync = { version = "0.1.1", default-features = false, features = ["std"] }
-   rsauthnz = { version = "=0.1.0-alpha.2", features = ["native-custody"] }
-   rsauthnz-conformance = "=0.1.0-alpha.2"
-   rsauthnz-http = "=0.1.0-alpha.2"
+   rsauthnz = { version = "0.1.0", features = ["native-custody"] }
+   rsauthnz-conformance = "0.1.0"
+   rsauthnz-http = "0.1.0"
    tokio = { version = "1.54.1", default-features = false, features = ["macros", "net", "rt-multi-thread"] }
    ```
 

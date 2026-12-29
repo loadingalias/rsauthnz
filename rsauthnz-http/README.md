@@ -1,6 +1,6 @@
 # rsauthnz-http
 
-**Do not use in production.** The API can change before release.
+**Do not use in production.** Each minor version before 1.0 can change the API.
 
 `rsauthnz-http` serves [rsauthnz](../README.md) routes with `http` requests and responses.
 For [browser state changes](../docs/content/http-binding.md#the-state-change-check), it checks `Origin` and `Sec-Fetch-Site`.

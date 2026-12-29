@@ -56,21 +56,21 @@ members = [".", "rsauthnz-conformance", "rsauthnz-http", "rsauthnz-policy", "rsa
 
 # `rust-version` is the oldest stable release that builds the published crates. CI builds them with it.
 [workspace.package]
-version = "0.1.0-alpha.2"
+version = "0.1.0"
 edition = "2024"
 license = "Apache-2.0"
 repository = "https://github.com/loadingalias/rsauthnz"
 rust-version = "1.101"
 
-# Each alpha has an exact pin. rsnetwork takes rsasync and rstypes from Git, so this workspace does too, and a build has one
-# copy of each. A published package names only the version of `rstypes`.
+# rsnetwork takes rsasync and rstypes from Git, so this workspace does too, and a build has one copy of each. A published
+# package names only the version of `rstypes`.
 [workspace.dependencies]
-rsauthnz = { version = "=0.1.0-alpha.2", path = "." }
-rsauthnz-conformance = { version = "=0.1.0-alpha.2", path = "rsauthnz-conformance" }
-rsauthnz-http = { version = "=0.1.0-alpha.2", path = "rsauthnz-http" }
-rsauthnz-policy = { version = "=0.1.0-alpha.2", path = "rsauthnz-policy" }
-rsauthnz-rsnetwork = { version = "=0.1.0-alpha.2", path = "rsauthnz-rsnetwork" }
-rspostgres = { version = "=0.1.0-alpha.2", path = "rspostgres" }
+rsauthnz = { version = "0.1.0", path = "." }
+rsauthnz-conformance = { version = "0.1.0", path = "rsauthnz-conformance" }
+rsauthnz-http = { version = "0.1.0", path = "rsauthnz-http" }
+rsauthnz-policy = { version = "0.1.0", path = "rsauthnz-policy" }
+rsauthnz-rsnetwork = { version = "0.1.0", path = "rsauthnz-rsnetwork" }
+rspostgres = { version = "0.1.0", path = "rspostgres" }
 rsasync = { git = "https://github.com/loadingalias/rsasync", branch = "main", default-features = false }
 rscodec = { version = "0.4.0", default-features = false }
 rscrypto = { version = "0.16.1", default-features = false }

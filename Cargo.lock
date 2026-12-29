@@ -406,7 +406,7 @@ dependencies = [
 
 [[package]]
 name = "rsauthnz"
-version = "0.1.0-alpha.2"
+version = "0.1.0"
 dependencies = [
  "rsauthnz-conformance",
  "rscodec",
@@ -418,7 +418,7 @@ dependencies = [
 
 [[package]]
 name = "rsauthnz-conformance"
-version = "0.1.0-alpha.2"
+version = "0.1.0"
 dependencies = [
  "rsauthnz",
  "rscrypto",
@@ -441,7 +441,7 @@ dependencies = [
 
 [[package]]
 name = "rsauthnz-http"
-version = "0.1.0-alpha.2"
+version = "0.1.0"
 dependencies = [
  "http",
  "rsauthnz",
@@ -453,7 +453,7 @@ dependencies = [
 
 [[package]]
 name = "rsauthnz-policy"
-version = "0.1.0-alpha.2"
+version = "0.1.0"
 dependencies = [
  "rsauthnz",
  "rsauthnz-conformance",
@@ -471,7 +471,7 @@ dependencies = [
 
 [[package]]
 name = "rsauthnz-postgres"
-version = "0.1.0-alpha.2"
+version = "0.1.0"
 dependencies = [
  "rsauthnz",
  "rsauthnz-conformance",
@@ -484,7 +484,7 @@ dependencies = [
 
 [[package]]
 name = "rsauthnz-rsnetwork"
-version = "0.1.0-alpha.2"
+version = "0.1.0"
 dependencies = [
  "rsasync",
  "rsauthnz",
@@ -558,7 +558,7 @@ dependencies = [
 
 [[package]]
 name = "rspostgres"
-version = "0.1.0-alpha.2"
+version = "0.1.0"
 dependencies = [
  "rsasync",
  "rscodec",

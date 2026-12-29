@@ -10,7 +10,7 @@
 
 1. Make a role for the site in each database, with a SCRAM-SHA-256 password. It needs `CREATE` on the schema for the first
    start, which makes the tables. The server needs a TLS certificate for its host name.
-2. [Add `rsauthnz-postgres`](alpha.md#add-postgresql-or-rsnetwork). Connect, and give the store to the `Auth` of each server:
+2. [Add `rsauthnz-postgres`](crates.md#add-postgresql-or-rsnetwork). Connect, and give the store to the `Auth` of each server:
 
    ```rust
    use core::num::NonZeroUsize;
