@@ -14,7 +14,7 @@ use crate::account::{
     self, Account, Activity, FRESH_MAX, Fresh, INVITATION_BYTES, Invite, Issuer, Link, Name, Records,
 };
 use crate::authz;
-use crate::grant::Listed;
+use crate::grant::{Ack, Listed};
 use crate::id::{Action, Human, Id, Principal, Resource};
 use crate::local::enroll::Device;
 use crate::passkey::{self, Decision, Response, UserHandle};
@@ -299,19 +299,21 @@ impl<S: Store + Journal + Clone> Auth<S> {
     /// The erasure of `account`, the account of `access`. It needs a fresh user verification, and it cannot be undone. Its
     /// first commit ends each passkey, provider link, session, CLI, and agent of the account, and frees its name. The next
     /// commits delete the records of the account before the answer. When one of them fails, the next requests of the site
-    /// continue the deletion, on each server.
+    /// continue the deletion, on each server. It gives the acknowledgement of the end of the agents ([`Auth::pending`] with
+    /// `None`). Show it now, because the person has no session for a later lookup.
     ///
     /// Then tell the provider of the passkeys that the account has none (`signalAllAcceptedCredentials`).
     ///
-    /// Cost class: [`Mutate`](crate::limits::Class::Mutate). The commit of [`Records::erase`], and one commit of
-    /// [`Records::purge`] for each 10 sessions or passkeys: at most 64 before the answer.
+    /// Cost class: [`Mutate`](crate::limits::Class::Mutate). The commit of [`Records::erase`], one commit of
+    /// [`Records::purge`] for each 10 sessions or passkeys, at most 64 before the answer, and the reads of
+    /// [`Auth::pending`].
     ///
     /// # Errors
     ///
     /// [`Error::Account`] with no fresh user verification, and [`Error::Passkey`] for each refusal of
-    /// [`Records::erase`]. The errors of [`Auth::slot`] and [`Slot::commit`]. After each error, the account is complete or
-    /// erased, never a part of it.
-    pub async fn erase_account(&self, access: &Access, account: &Account) -> Result<(), Error<<S as Store>::Error>> {
+    /// [`Records::erase`]. The errors of [`Auth::slot`], [`Slot::commit`], and [`Auth::pending`]. After each error, the
+    /// account is complete or erased, never a part of it.
+    pub async fn erase_account(&self, access: &Access, account: &Account) -> Result<Ack, Error<<S as Store>::Error>> {
         let now = self.now();
         let fresh = Fresh::check(access, FRESH_MAX, now)?;
         let mut slot = self.take(None, now).await?;
@@ -324,7 +326,8 @@ impl<S: Store + Journal + Clone> Auth<S> {
                 break;
             }
         }
-        Ok(())
+        drop(slot);
+        self.pending(access, None).await
     }
 
     /// An invitation of a new account with the name `name`, from the session of `access`. The authorization policy

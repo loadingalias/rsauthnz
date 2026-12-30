@@ -69,7 +69,7 @@ impl Records<'_> {
     ///
     /// After a lost response, look up the operation of the proposal. The commit cannot be undone.
     ///
-    /// Cost class: [`Mutate`](crate::limits::Class::Mutate). Four keyed reads in three store calls, and one commit.
+    /// Cost class: [`Mutate`](crate::limits::Class::Mutate). Three keyed reads and one commit.
     ///
     /// # Errors
     ///

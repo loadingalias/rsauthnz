@@ -36,7 +36,7 @@
 //! | `POST /passkeys/remove` | `{"id":…}` | `{"rpId":…}`: the server never accepts the passkey again. Needs a fresh user verification |
 //! | `POST /account/rename` | `{"name":…,"displayName":…}` | The names of `GET /session`. A new account name needs a fresh user verification |
 //! | `POST /account/export` | `{}`, or `{"after":…}` with the `next` of the page before | One page of the data of the account ([`Auth::export_account`]): `{"form":"rsauthnz.account.export.1","accountId":…}`, the names of `GET /session`, `"passkeys"` as in `GET /account` with no `"retired"`, `"links"` as in `GET /provider/links`, `"clis"` as in `GET /clis`, `"sessions"` as in `GET /sessions`, `"agents"` as in `GET /agents`, and `"next"`: the cursor of the next page, or `null`. Only the first page has items in `"passkeys"`, `"links"`, and `"clis"`. Needs a fresh user verification |
-//! | `POST /account/erase` | `{"name":…}` | `{"rpId":…,"userId":…}`, and the cookie ends: the account of the session is erased for good ([`Auth::erase_account`]). The name must be the name of the account. Needs a fresh user verification |
+//! | `POST /account/erase` | `{"name":…}` | `{"rpId":…,"userId":…}`, and the cookie ends: the account of the session is erased for good ([`Auth::erase_account`]). `202`, also with the members of `GET /grants/pending`, while an open hold of an agent can still commit its effect. The name must be the name of the account. Needs a fresh user verification |
 //! | `POST /invitations` | `{"name":…}` | `{"invitation":…}` after the commit: the value, in base64url, for the recipient |
 //! | `POST /issuer/rotate` | `{"rotation":"routine"}`, or `{"rotation":"emergency","compromise":…}` with the time of compromise in decimal seconds since the Unix epoch | `{}` after the commit of the rotation of the issuer key ([`Auth::rotate_issuer`]). A routine rotation has the lead [`LEAD_DEFAULT`]. Needs a fresh user verification and a permit of [`issuer::action`](rsauthnz::auth::issuer::action) |
 //! | `POST /invitation/options` | `{"invitation":…}` | The creation options of the first passkey of the invitation |
@@ -641,13 +641,11 @@ impl<S: Store + Journal + Clone> Routes<S> {
         let [name] = fields(self.site.json_change(request, BODY_BYTES_MAX)?, ["name"])?;
         let (access, account) = self.session(request).await?;
         (Name::new(&name)? == *account.name()).ok_or_else(refuse)?;
-        self.auth.erase_account(&access, &account).await?;
+        let ack = self.auth.erase_account(&access, &account).await?;
         let rp_id = self.auth.relying_party().id();
-        let mut response = reply(|place| {
-            place.object(|object| {
-                object.member("rpId").str(rp_id)?;
-                object.member("userId").base64url(&account.handle().to_bytes())
-            })
+        let mut response = agents::acked(&ack, |object| {
+            object.member("rpId").str(rp_id)?;
+            object.member("userId").base64url(&account.handle().to_bytes())
         })?;
         self.site.clear_session(response.headers_mut(), SESSION);
         Ok(response)

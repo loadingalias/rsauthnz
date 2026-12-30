@@ -45,7 +45,7 @@ answer is in Unix seconds.
 | `removePasskey(id)` * | Ends a passkey for good. The password manager forgets it |
 | `renameAccount(name, displayName)` * | Changes the names, also in the password manager. A new display name alone needs no recent sign-in |
 | `exportAccount()` * | Gives the [data of the account](accounts.md#export-an-account) as one object |
-| `eraseAccount(name)` * | [Ends the account](accounts.md#erase-an-account) for good. Ask the person to type the name |
+| `eraseAccount(name)` * | [Ends the account](accounts.md#erase-an-account) for good. Ask the person to type the name. With `{ until, holds }`, an [open hold](budgets.md#wait-for-open-holds-after-a-revocation) can still commit |
 
 ### Identity providers
 

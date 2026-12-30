@@ -93,14 +93,15 @@ A backend in another process makes these calls through [`rsauthnz_http::Backend`
 ## Wait for open holds after a revocation
 
 A revocation refuses the next request of the agent at once. But an effect with an open hold can still commit in your
-database. So `revokeGrant`, `revokeAgent`, and the stop of each agent answer `202` while such a hold is open:
+database. So `revokeGrant`, `revokeAgent`, the stop of each agent, and `eraseAccount` answer `202` while such a hold is open:
 
 ```json
 {"until":1800000300,"holds":[{"operation":"<base64url>","agent":"rsauthnz:…","deadline":1800000300}]}
 ```
 
 Tell the owner that these operations can still complete. After `until`, your application starts none of them. Read
-`GET /grants/pending?agent=…` until the answer is `{}`. Then no effect of the grant can commit any more.
+`GET /grants/pending?agent=…` until the answer is `{}`. Then no effect of the grant can commit any more. An erased account has no
+session for this read, so look up each named operation with `auth.hold_outcome`.
 
 - To make the wait short, settle right after your transaction. To end it now, commit the refusal of each named operation with
   no receipt, and then void it.

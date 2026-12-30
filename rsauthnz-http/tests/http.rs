@@ -344,27 +344,30 @@ fn the_sign_in_of_the_module_tells_the_provider_to_forget_only_a_removed_passkey
 fn the_changes_of_the_module_tell_the_provider_after_their_commit() {
     let response = browser_module();
     let module = str::from_utf8(response.body()).unwrap();
-    let (_, remove) = module
-        .split_once("export async function removePasskey(id) {")
-        .expect("the removal");
-    let (remove, _) = remove.split_once("\n}\n").expect("the end of the removal");
+    let steps = |function: &str| {
+        let start = format!("export async function {function} {{\n");
+        let (_, body) = module.split_once(&start).expect("the function");
+        let (body, _) = body.split_once("\n}\n").expect("the end of the function");
+        body.lines().map(str::trim).collect::<Vec<_>>()
+    };
     assert_eq!(
-        remove
-            .lines()
-            .map(str::trim)
-            .filter(|line| !line.is_empty())
-            .collect::<Vec<_>>(),
+        steps("removePasskey(id)"),
         [
             r#"const { rpId } = await change("/passkeys/remove", { id });"#,
             "await signalDeleted({ rpId, credentialId: id });"
         ]
     );
+    assert_eq!(
+        steps("eraseAccount(name)"),
+        [
+            r#"const { rpId, userId, ...open } = await change("/account/erase", { name });"#,
+            "await signalAccepted({ rpId, userId, credentialIds: [] });",
+            "return open;"
+        ]
+    );
     assert!(module.contains(
         r#"signalRenamed(await change("/account/rename", { name, displayName: displayName.normalize("NFC") }));"#
     ));
-    assert!(
-        module.contains(r#"signalAccepted({ ...(await change("/account/erase", { name })), credentialIds: [] });"#)
-    );
 }
 
 #[test]

@@ -179,8 +179,11 @@ export async function exportAccount() {
 }
 
 /** Erases the account `name` for good, and the provider forgets its passkeys. */
-export const eraseAccount = async (name) =>
-  signalAccepted({ ...(await change("/account/erase", { name })), credentialIds: [] });
+export async function eraseAccount(name) {
+  const { rpId, userId, ...open } = await change("/account/erase", { name });
+  await signalAccepted({ rpId, userId, credentialIds: [] });
+  return open;
+}
 
 /** An invitation of a new account `name`, for its recipient. */
 export const invite = async (name) => (await change("/invitations", { name })).invitation;
@@ -288,9 +291,8 @@ export const signalRenamed = ({ rpId, userId, name, displayName }) =>
   notify("signalCurrentUserDetails", { rpId, userId, name, displayName });
 
 async function notify(method, details) {
-  const call = globalThis.PublicKeyCredential?.[method];
-  if (!call) return false;
-  await call.call(PublicKeyCredential, details);
+  if (!globalThis.PublicKeyCredential?.[method]) return false;
+  await PublicKeyCredential[method](details);
   return true;
 }
 

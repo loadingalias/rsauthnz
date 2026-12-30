@@ -355,14 +355,14 @@ impl<S: Store + Journal + Clone> Routes<S> {
         let [agent] = fields(self.site.json_change(request, BODY_BYTES_MAX)?, ["agent"])?;
         let agent = agent.parse()?;
         let (access, _) = self.session(request).await?;
-        acked(self.auth.revoke_agent(&access, &agent).await?)
+        acked(&self.auth.revoke_agent(&access, &agent).await?, |_| Ok(()))
     }
 
     /// The one stop of the account: each of its agents and each of their grants end in one commit.
     pub(super) async fn stop_agents<B: AsRef<[u8]>>(&self, request: &Request<B>) -> Answer {
         self.site.json_change(request, BODY_BYTES_MAX)?;
         let (access, _) = self.session(request).await?;
-        acked(self.auth.stop_agents(&access).await?)
+        acked(&self.auth.stop_agents(&access).await?, |_| Ok(()))
     }
 
     /// One page of the agents of the account, each with its grant, the last use of the grant, and the current window of
@@ -458,7 +458,7 @@ impl<S: Store + Journal + Clone> Routes<S> {
         let [agent] = fields(self.site.json_change(request, BODY_BYTES_MAX)?, ["agent"])?;
         let agent = agent.parse()?;
         let (access, _) = self.session(request).await?;
-        acked(self.auth.revoke_grant(&access, &agent).await?)
+        acked(&self.auth.revoke_grant(&access, &agent).await?, |_| Ok(()))
     }
 
     /// The acknowledgement of the end or the change of the grant of the agent of the query `?agent=…`, or of the stop of
@@ -466,7 +466,7 @@ impl<S: Store + Journal + Clone> Routes<S> {
     pub(super) async fn pending<B>(&self, request: &Request<B>) -> Answer {
         let agent = parameter(request.uri(), "agent=").map(str::parse).transpose()?;
         let (access, _) = self.session(request).await?;
-        acked(self.auth.pending(&access, agent.as_ref()).await?)
+        acked(&self.auth.pending(&access, agent.as_ref()).await?, |_| Ok(()))
     }
 
     /// The OAuth request of the query of the consent page, for the review: the client, the resource, and the requested
@@ -877,18 +877,19 @@ fn refused<B, E: core::error::Error + Send + Sync + 'static>(request: &Request<B
     }
 }
 
-/// The answer of a change that open holds can follow ([`Ack`]): `{}` when it is done, or `202` with
-/// `{"until":…,"holds":[{"operation":…,"agent":…,"deadline":…}]}`, each time in seconds since the Unix epoch and each
-/// operation in base64url.
-fn acked(ack: Ack) -> Answer {
-    let Ack::Pending { holds, until } = ack else {
-        return Ok(done());
-    };
+/// The answer of a change that open holds can follow ([`Ack`]): the members of `members`. When the change is not done, it
+/// is `202`, also with `"until":…,"holds":[{"operation":…,"agent":…,"deadline":…}]`, each time in seconds since the Unix
+/// epoch and each operation in base64url.
+pub(super) fn acked(ack: &Ack, members: impl Fn(&mut json::Object<'_>) -> Result<(), json::Error>) -> Answer {
     let mut response = reply(|place| {
         place.object(|out| {
+            members(out)?;
+            let Ack::Pending { holds, until } = ack else {
+                return Ok(());
+            };
             out.member("until").u64(until.as_secs())?;
             out.member("holds").array(|items| {
-                for hold in &holds {
+                for hold in holds {
                     items.item().object(|item| {
                         item.member("operation").base64url(hold.operation.as_bytes())?;
                         item.member("agent").str(&hold.agent.to_string())?;
@@ -899,6 +900,8 @@ fn acked(ack: Ack) -> Answer {
             })
         })
     })?;
-    *response.status_mut() = http::StatusCode::ACCEPTED;
+    if matches!(ack, Ack::Pending { .. }) {
+        *response.status_mut() = http::StatusCode::ACCEPTED;
+    }
     Ok(response)
 }

@@ -147,6 +147,9 @@ CLIs, sessions, agents with their grants, and activity, and it holds no secret. 
 Another person can then take its name. Ask the person to type the name before the call. After a lost answer, call `session()`. It
 gives `null` for an erased account.
 
+With `{ until, holds }` in the answer, an effect with an [open hold](budgets.md#wait-for-open-holds-after-a-revocation) can still
+commit. Show it at once, because the person has no session for a later lookup.
+
 These places keep data of the account. Delete it there as your rules require:
 
 | Place | Data | Until |
@@ -154,6 +157,7 @@ These places keep data of the account. Delete it there as your rules require:
 | The [audit log](storage.md#read-the-audit-log), and the [receipts](receipts.md) of an auditor | The identifier of the account, and the identifiers, key fingerprints, and grants of its agents | The end of their retention |
 | The [restore journal](restore.md#prepare-for-a-restore), and each snapshot of the store | The records of the account from before the erasure | You delete them |
 | Open sign-ups, enrollments, and approvals | Names and public keys | Their end, at most 24 hours |
+| The refresh token of each [OAuth client](bearer-bridge.md) | The identifiers of the account and of the agent | The deadline of the grant |
 | The [open holds](budgets.md#hold-the-amount-for-an-effect-in-your-database) of its agents | The identifiers of the account and of the agent, and the amount. The effect can still commit | You settle each hold |
 | Your application | Its own records, and the relations of a [stored policy](policy.md) | You delete them |
 

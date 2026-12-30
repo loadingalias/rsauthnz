@@ -193,6 +193,27 @@ fn a_revocation_waits_for_each_open_hold_of_the_grant() {
     assert_eq!(ready(auth.pending(&access, Some(agent))), Ok(Ack::Done));
 }
 
+/// Contract: the answer of an erasure names each open hold of the agents of the account, with its deadline. The person
+/// has no session for a later lookup, so an answer without them says that no effect can commit any more.
+#[test]
+fn an_erasure_names_each_open_hold_of_the_agents_of_the_account() {
+    let site = publishing("hold-erase");
+    // The floor of the start: past it, only open holds keep an acknowledgement pending.
+    site.advance(DEADLINE_MAX.as_secs());
+    let mut shop = Shop::new(site);
+    let open = shop.hold(1, "release-1", 10).expect("a hold");
+    let body = br#"{"name":"alice"}"#;
+    let (status, answer) = shop.site.send(&mut shop.alice, "POST", "/account/erase", body);
+    assert_eq!(status, StatusCode::ACCEPTED, "{answer}");
+    let (operation, agent, deadline) = (base64url(b"release-1"), &shop.agent, open.deadline.as_secs());
+    let hold = format!(r#"{{"operation":"{operation}","agent":"{agent}","deadline":{deadline}}}"#);
+    let members = format!(r#","until":{deadline},"holds":[{hold}]}}"#);
+    assert!(
+        answer.starts_with(r#"{"rpId":"app.example","userId":""#) && answer.ends_with(&members),
+        "{answer}"
+    );
+}
+
 /// Contract (`Policy_bad` of a publication model): after a policy change, the acknowledgement names each
 /// open hold that checked the earlier version, so the administrator does not see the change as complete while the
 /// application can still commit such an effect. The holds of the current version do not hold it up. On a busy site, they
