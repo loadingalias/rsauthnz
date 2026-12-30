@@ -39,49 +39,52 @@ agent.
 
 ## Check the log
 
-An auditor keeps the keys of the site, the last checkpoint, and the receipts. The file `auditor.txt` holds the line
+An auditor keeps the keys of the site, the receipts, and the last checkpoint. The file `auditor.txt` holds the line
 `Authorization: Bearer <secret>`.
 
-1. Get the keys over a connection to the site that you trust. Get them again after each rotation, and keep the earlier ones,
-   because a receipt needs the key that signed it:
+1. Get the keys over a connection to the site that you trust. Get them again after each rotation, and keep each receipt with the
+   keys that verified it:
 
    ```sh
    curl https://app.example/audit/keys --output keys.cbor
    ```
 
-2. Get the last checkpoint. `size` is the number of records of your last one, here 21, and asks for the proof from it:
+2. Get the receipt of a commit. Its name is the `txn` of its [security events](events.md#read-an-event). `size` is the number of
+   records of your last checkpoint, here 21, and asks for the proof that the log extends it:
 
    ```sh
-   curl 'https://app.example/audit/checkpoint?size=21' --header @auditor.txt --output checkpoint.cbor
-   ```
-
-3. Get the receipt of a commit. Its name is the `txn` of its [security events](events.md#read-an-event):
-
-   ```sh
-   curl "https://app.example/audit/receipt?txn=$txn" --header @auditor.txt --output receipt.cbor
+   curl "https://app.example/audit/receipt?txn=$txn&size=21" --header @auditor.txt --output receipt.cbor
    ```
 
    After `204`, no checkpoint covers the record yet. Ask again after the seconds of `Retry-After`. After `404`, the log has no such
    record, or its retention ended.
 
-4. Check the files. Keep `now` as the next `last`:
+3. Check the receipt, and keep its checkpoint as the next `last`. For the first receipt, send no `size`, and give `None`:
 
    ```rust
    let verifier = Verifier::new("https://app.example", &keys, Limits::default())?;
-   let now = verifier.checkpoint(&checkpoint, Some(&last))?;
-   let receipt = verifier.receipt(&receipt)?;
+   let receipt = verifier.receipt(&receipt, Some(&last))?;
+   let last = receipt.checkpoint;
    ```
 
    The verifier also runs in a browser ([Run the portable core](portable-core.md)). [`rsauthnz::receipt`](../../src/receipt/mod.rs)
    has an example of the complete path.
 
-Get a checkpoint at least one time in each audit retention of the site. After a longer time, the site can have no proof from your
-last one.
+4. Get a checkpoint at least one time in each audit retention of the site, also when you need no receipt. After a longer time, the
+   site can have no proof from your last one:
+
+   ```sh
+   curl 'https://app.example/audit/checkpoint?size=21' --header @auditor.txt --output checkpoint.cbor
+   ```
+
+   ```rust
+   let last = verifier.checkpoint(&checkpoint, Some(&last))?;
+   ```
 
 | `receipt::Error` | Cause | What to do |
 | --- | --- | --- |
 | `Log` | The site lost records in a [restore](restore.md), or no server ran the loop for longer than the audit retention. It started a new log | Ask the site. Then follow the new log: check the bytes again with `None` |
-| `Proof` | An earlier record changed, or the site gave no proof from your last checkpoint | Keep both checkpoints as evidence, and ask the site |
+| `Proof` | An earlier record changed, the receipt is of another log than yours, or the site gave no proof from your last checkpoint | Keep the bytes and your last checkpoint as evidence, and ask the site |
 | `Cose` | The bytes changed, or they are of another site or key | Get the keys again |
 
 After an emergency [rotation of the issuer key](custody.md#rotate-the-issuer-key), drop each earlier key and get your receipts
@@ -101,8 +104,8 @@ The receipts are COSE Receipts ([RFC 9942](https://www.rfc-editor.org/rfc/rfc994
 [RFC 9162](https://www.rfc-editor.org/rfc/rfc9162) and SHA-256, in deterministic CBOR.
 
 - A receipt is `[entry, COSE_Sign1]`. The leaf is the hash of the bytes `entry`:
-  `["rsauthnz.receipt.entry.1", txn, audit record]`. The `COSE_Sign1` has one inclusion proof. Its payload is detached: it is the
-  root that the proof gives.
+  `["rsauthnz.receipt.entry.1", txn, audit record]`. The `COSE_Sign1` has one inclusion proof, and at most one consistency proof.
+  Its payload is detached: it is the root that the inclusion proof gives.
 - A checkpoint is a `COSE_Sign1` with the root as its payload, and at most one consistency proof.
 - The protected header of both has these items:
 

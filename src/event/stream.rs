@@ -223,7 +223,7 @@ impl Stream {
     /// Whether the stream gives `event`: a type that its receiver asked for, a gap, or its own verification.
     pub(crate) fn takes(&self, event: &Event) -> bool {
         if event.is(Type::Verification) {
-            return event.members.iter().any(|(_, text)| **text == *self.id);
+            return event.member("stream") == Some(&*self.id);
         }
         event.is(Type::Lost) || self.types & (1 << event.kind) != 0
     }

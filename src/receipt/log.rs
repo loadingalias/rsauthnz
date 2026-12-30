@@ -14,7 +14,7 @@ use core::ops::Range;
 use core::time::Duration;
 
 use super::tree::{self, Hash};
-use super::{Checkpoint, Error, Signed, commit, entry};
+use super::{CONSISTENCY, Checkpoint, Error, INCLUSION, Proof, Signed, commit, entry, proof};
 use crate::cbor::{self, Value};
 use crate::limits::Limits;
 use crate::store::{self, Kind, Record, Store};
@@ -289,17 +289,33 @@ impl Head {
         first: Option<u64>,
     ) -> Result<Vec<u8>, Failure<S::Error>> {
         let signed = self.signed.as_ref().ok_or(Error::Early)?;
-        let size = signed.checkpoint.size;
-        let mut earlier = None;
-        if let Some(first) = first.filter(|first| (1..size).contains(first)) {
-            let path = self.hashes(store, &tree::consistency(first, size)).await?;
-            earlier = path.map(|path| (first, path));
-        }
-        Ok(signed.extending(earlier))
+        let growth = self.growth(store, first, signed.checkpoint.size).await?;
+        Ok(signed.extending(growth.as_slice()))
     }
 
-    /// The receipt of the commit with the name `name` ([`commit`]).
-    pub(crate) async fn receipt<S: Store>(&self, store: &mut S, name: &str) -> Result<Vec<u8>, Failure<S::Error>> {
+    /// The consistency proof from the first `first` records to the checkpoint with `size` records, or `None` for a number
+    /// that needs no proof, and when the retention ended a tile of the proof.
+    async fn growth<S: Store>(
+        &self,
+        store: &mut S,
+        first: Option<u64>,
+        size: u64,
+    ) -> Result<Option<Proof>, Failure<S::Error>> {
+        let Some(first) = first.filter(|first| (1..size).contains(first)) else {
+            return Ok(None);
+        };
+        let path = self.hashes(store, &tree::consistency(first, size)).await?;
+        Ok(path.map(|path| proof(CONSISTENCY, [first, size], &path)))
+    }
+
+    /// The receipt of the commit with the name `name` ([`commit`]). For a number `first` of records of an earlier
+    /// checkpoint, it also has the consistency proof of [`Self::extending`].
+    pub(crate) async fn receipt<S: Store>(
+        &self,
+        store: &mut S,
+        name: &str,
+        first: Option<u64>,
+    ) -> Result<Vec<u8>, Failure<S::Error>> {
         let position = name.get(..32).and_then(|hex| u128::from_str_radix(hex, 16).ok());
         let prefix = store::prefix(Kind::Audit, &position.ok_or(Error::Unknown)?.to_be_bytes());
         let records = store.range(&prefix, None, PAGE).await.map_err(Failure::Store)?;
@@ -311,10 +327,11 @@ impl Head {
         let signed = self.signed.as_ref();
         let covers = signed.filter(|signed| index < signed.checkpoint.size);
         let signed = covers.ok_or(Error::Early)?;
-        let path = self
-            .hashes(store, &tree::inclusion(index, signed.checkpoint.size))
-            .await?;
-        Ok(signed.receipt(&entry, index, &path.ok_or(Error::Unknown)?))
+        let size = signed.checkpoint.size;
+        let path = self.hashes(store, &tree::inclusion(index, size)).await?;
+        let mut proofs = vec![proof(INCLUSION, [size, index], &path.ok_or(Error::Unknown)?)];
+        proofs.extend(self.growth(store, first, size).await?);
+        Ok(signed.receipt(&entry, &proofs))
     }
 
     /// The index of the leaf `leaf` of the audit record at `key`: a search for the last tile that starts at or before

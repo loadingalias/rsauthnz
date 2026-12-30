@@ -100,8 +100,8 @@
 //! | `GET` or `POST /ssf/status` | `{"stream_id","status"}` with that secret | The status of the stream |
 //! | `POST /ssf/verify` | `{"stream_id","state"}` with that secret | `204`. The stream gives a verification event |
 //! | `POST /ssf/poll` | The poll request of RFC 8936 with that secret | `{"sets":{…},"moreAvailable":…}` at once ([`Auth::poll_events`]) |
-//! | `GET /audit/receipt?txn=…` | | The receipt of the commit of a security event, as `application/cbor` ([`Auth::receipt`]), or `204` with `Retry-After` before the first checkpoint that covers it. Needs [`Builder::receipts`](rsauthnz::auth::Builder::receipts) and the secret of an auditor as a bearer token |
-//! | `GET /audit/checkpoint` or `GET /audit/checkpoint?size=…` | | The last checkpoint, with the proof that it extends the one of the size ([`Auth::checkpoint`]), with that secret |
+//! | `GET /audit/receipt?txn=…` | | The receipt of the commit of a security event, as `application/cbor` ([`Auth::receipt`]), or `204` with `Retry-After` before the first checkpoint that covers it. `&size=…` as below. Needs [`Builder::receipts`](rsauthnz::auth::Builder::receipts) and the secret of an auditor as a bearer token |
+//! | `GET /audit/checkpoint` | | The last checkpoint ([`Auth::checkpoint`]), with that secret. `?size=…`, the number of records of an earlier checkpoint, adds the proof that the log extends it |
 //! | `GET /audit/keys` | | The `COSE_KeySet` of the keys that sign the checkpoints ([`Auth::receipt_keys`]) |
 //!
 //! Each other path gets `404` with no body. A browser change passes [`Site::check_change`] with at most [`BODY_BYTES_MAX`] bytes.

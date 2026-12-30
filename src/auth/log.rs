@@ -135,11 +135,12 @@ impl<S: Store + Journal + Clone> Auth<S> {
     }
 
     /// The receipt of the commit with the name `commit` ([`receipt::commit`](crate::receipt::commit)), such as the `txn`
-    /// of a security event: the audit record, its inclusion proof, and the last checkpoint. An auditor checks it with
+    /// of a security event: the audit record, its inclusion proof, and the last checkpoint. With `first`, it also has the
+    /// proof of [`Auth::checkpoint`]. An auditor checks both with
     /// [`Verifier::receipt`](crate::receipt::Verifier::receipt).
     ///
     /// Cost class: [`Verify`](crate::limits::Class::Verify). One bounded range read, one read of the head, one keyed read
-    /// for each doubling of the log, and one read of at most 16 keys.
+    /// for each doubling of the log, and one read of at most 16 keys for each proof.
     ///
     /// # Errors
     ///
@@ -147,8 +148,8 @@ impl<S: Store + Journal + Clone> Auth<S> {
     /// [`receipt::Error::Early`](Refused::Early) for a record that waits for the next checkpoint,
     /// [`receipt::Error::Record`](Refused::Record) for a record of the store that changed, and
     /// [`receipt::Error::Off`](Refused::Off) for a site that makes no receipts. [`Error::Store`] if a read fails.
-    pub async fn receipt(&self, commit: &str) -> Result<Vec<u8>, Error<<S as Store>::Error>> {
-        Ok(self.head().await?.receipt(&mut self.store(), commit).await?)
+    pub async fn receipt(&self, commit: &str, first: Option<u64>) -> Result<Vec<u8>, Error<<S as Store>::Error>> {
+        Ok(self.head().await?.receipt(&mut self.store(), commit, first).await?)
     }
 
     /// The last checkpoint of the log. With `first`, the number of records of an earlier checkpoint, it has the proof

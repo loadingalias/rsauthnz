@@ -17,7 +17,7 @@ use rsauthnz::auth;
 use rsauthnz::receipt::Error;
 use rsauthnz::store::{Journal, Store};
 
-use super::{Answer, Routes, status};
+use super::{Answer, Routes, parameter, status};
 use crate::bridge::bearer_token;
 use crate::response::cbor;
 
@@ -31,7 +31,7 @@ const KEYS: &str = "/audit/keys";
 impl<S: Store + Journal + Clone> Routes<S> {
     /// The answer to the `GET` request `request` of an auditor, or of any client for the keys.
     pub(super) async fn audit<B>(&self, request: &Request<B>) -> Answer {
-        let (path, query) = (request.uri().path(), request.uri().query());
+        let (path, commit) = (request.uri().path(), parameter(request.uri(), "txn="));
         if path != KEYS {
             let secret = bearer_token(request).unwrap_or_default();
             match self.auth.auditor(secret.as_bytes()) {
@@ -40,14 +40,15 @@ impl<S: Store + Journal + Clone> Routes<S> {
                 None => return Ok(status(StatusCode::NOT_FOUND)),
             }
         }
-        let served = match (path, query.map(|query| query.split_once('='))) {
+        // The number of records of the last checkpoint of the auditor.
+        let Ok(size) = parameter(request.uri(), "size=").map(str::parse).transpose() else {
+            return Ok(status(StatusCode::BAD_REQUEST));
+        };
+        let served = match (path, commit) {
             (KEYS, _) => self.auth.receipt_keys().await,
-            (RECEIPT, Some(Some(("txn", commit)))) => self.auth.receipt(commit).await,
-            (CHECKPOINT, None) => self.auth.checkpoint(None).await,
-            (CHECKPOINT, Some(Some(("size", size)))) if let Ok(size) = size.parse() => {
-                self.auth.checkpoint(Some(size)).await
-            }
-            (RECEIPT | CHECKPOINT, _) => return Ok(status(StatusCode::BAD_REQUEST)),
+            (CHECKPOINT, _) => self.auth.checkpoint(size).await,
+            (RECEIPT, Some(commit)) => self.auth.receipt(commit, size).await,
+            (RECEIPT, None) => return Ok(status(StatusCode::BAD_REQUEST)),
             _ => return Ok(status(StatusCode::NOT_FOUND)),
         };
         Ok(match served {

@@ -171,7 +171,8 @@ guides! {
     receipts {
         use receipt::*;
         fn report(_: impl core::error::Error) {}
-        let (interval, keys, checkpoint, last, receipt): (Duration, Vec<u8>, Vec<u8>, Checkpoint, Vec<u8>) = any();
+        let (interval, keys, checkpoint, receipt): (Duration, Vec<u8>, Vec<u8>, Vec<u8>) = any();
+        let (verifier, last): (Verifier, Checkpoint) = any();
     }
     sessions { use session::Policy; }
     short_secret -> Problem { let (push, repository): (Id<Action>, Id<Resource>) = any(); }

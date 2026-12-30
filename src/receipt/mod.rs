@@ -10,8 +10,9 @@
 //!   appends the records and signs after their commits ([`Auth::append_log`](crate::auth::Auth::append_log)).
 //! - **Receipt.** A [`Receipt`] is one audit record with its inclusion proof and a checkpoint. It stays valid after the
 //!   retention of the record.
-//! - **Growth.** A checkpoint can have a consistency proof from an earlier one. It shows that the log still has each
-//!   record of the earlier one, with no change and at its place.
+//! - **Growth.** A checkpoint and a receipt can have a consistency proof from an earlier checkpoint. It shows that the
+//!   log still has each record of the earlier one, with no change and at its place. A receipt with no such proof can be
+//!   of a second log that the site shows to nobody else.
 //! - **Name.** The log gets a new name ([`Checkpoint::log`]) when the site lost records: after a restore of its store,
 //!   and when the retention of a record ended before its append. Thus a verifier sees each loss.
 //!
@@ -47,11 +48,11 @@
 //! while ready(auth.append_log())? {}
 //! let log = ready(store::settled(&mut auth.store(), None, NonZeroUsize::MIN))?;
 //! let commit = receipt::commit(&log.records[0].0);
-//! let (keys, receipt) = (ready(auth.receipt_keys())?, ready(auth.receipt(&commit))?);
+//! let (keys, receipt) = (ready(auth.receipt_keys())?, ready(auth.receipt(&commit, None))?);
 //!
-//! // An auditor needs the keys and no store.
+//! // An auditor needs the keys and no store. It has no earlier checkpoint yet, and it keeps `receipt.checkpoint`.
 //! let verifier = Verifier::new("https://app.example", &keys, Limits::default())?;
-//! let receipt = verifier.receipt(&receipt)?;
+//! let receipt = verifier.receipt(&receipt, None)?;
 //! assert_eq!((receipt.commit, receipt.index), (commit.as_str(), 0));
 //! assert_eq!(receipt.record, &*log.records[0].1.data);
 //! # std::fs::remove_dir_all(&dir)?;
@@ -198,33 +199,27 @@ pub(crate) struct Signed {
 }
 
 impl Signed {
-    /// The receipt of the leaf with the input `entry` at `index` and the inclusion path `path`: the array of `entry` and
-    /// the checkpoint with its proof. The root is not in it, so each verifier computes the root.
-    fn receipt(&self, entry: &[u8], index: u64, path: &[Hash]) -> Vec<u8> {
-        let proof = proof([self.checkpoint.size, index], path);
-        let sign1 = self.sign1(Value::Null, Some((INCLUSION, &proof)));
-        cbor::form([Value::Bytes(entry), sign1]).into_vec()
+    /// The receipt of the leaf with the input `entry`: the array of `entry` and the checkpoint with `proofs`, the inclusion
+    /// proof first. The root is not in it, so each verifier computes the root.
+    fn receipt(&self, entry: &[u8], proofs: &[Proof]) -> Vec<u8> {
+        cbor::form([Value::Bytes(entry), self.sign1(Value::Null, proofs)]).into_vec()
     }
 
-    /// The checkpoint with its root, and with the consistency path of `earlier` from its number of records.
-    fn extending(&self, earlier: Option<(u64, Vec<Hash>)>) -> Vec<u8> {
-        let proof = earlier.map(|(first, path)| proof([first, self.checkpoint.size], &path));
-        let proof = proof.as_deref().map(|proof| (CONSISTENCY, proof));
-        cbor::encoded(&self.sign1(Value::Bytes(&self.checkpoint.root), proof)).into_vec()
+    /// The checkpoint with its root and with `proofs`: one consistency proof, or none.
+    fn extending(&self, proofs: &[Proof]) -> Vec<u8> {
+        cbor::encoded(&self.sign1(Value::Bytes(&self.checkpoint.root), proofs)).into_vec()
     }
 
-    /// The `COSE_Sign1` with the payload `payload` and the proof `proof` of a kind.
-    fn sign1<'a>(&'a self, payload: Value<'a>, proof: Option<(u64, &'a [u8])>) -> Value<'a> {
-        let proofs = proof.map(|(kind, proof)| {
+    /// The `COSE_Sign1` with the payload `payload` and one proof of each kind of `proofs`.
+    fn sign1<'a>(&'a self, payload: Value<'a>, proofs: &'a [Proof]) -> Value<'a> {
+        let kinds = proofs.iter().map(|(kind, proof)| {
             let proofs = Value::Array(vec![Value::Bytes(proof)]);
-            (
-                Value::Unsigned(PROOFS),
-                Value::Map(vec![(Value::Negative(kind), proofs)]),
-            )
+            (Value::Negative(*kind), proofs)
         });
+        let header = (Value::Unsigned(PROOFS), Value::Map(kinds.collect()));
         let items = vec![
             Value::Bytes(&self.header),
-            Value::Map(proofs.into_iter().collect()),
+            Value::Map((!proofs.is_empty()).then_some(header).into_iter().collect()),
             payload,
             Value::Bytes(&self.signature),
         ];
@@ -232,24 +227,31 @@ impl Signed {
     }
 }
 
-/// The form of the proof with the path `path` and its two numbers: the size of the tree and the index of the leaf, or
-/// the sizes of the two trees.
-fn proof([first, second]: [u64; 2], path: &[Hash]) -> Box<[u8]> {
+/// A proof in its CBOR form with its kind: [`INCLUSION`] or [`CONSISTENCY`].
+type Proof = (u64, Box<[u8]>);
+
+/// The proof of the kind `kind` with the path `path` and its two numbers: the size of the tree and the index of the leaf,
+/// or the sizes of the two trees.
+fn proof(kind: u64, [first, second]: [u64; 2], path: &[Hash]) -> Proof {
     let path = path.iter().map(|hash| Value::Bytes(hash)).collect();
-    cbor::form([Value::Unsigned(first), Value::Unsigned(second), Value::Array(path)])
+    let form = cbor::form([Value::Unsigned(first), Value::Unsigned(second), Value::Array(path)]);
+    (kind, form)
 }
 
-/// The two numbers and the path of the one proof of the kind `kind` in the unprotected header `header`.
-fn read_proof(header: &[(Value<'_>, Value<'_>)], kind: u64, limits: Limits) -> Result<([u64; 2], Vec<Hash>), Error> {
-    let one = match header {
-        [(Value::Unsigned(PROOFS), Value::Map(kinds))] => match kinds.as_slice() {
-            [(Value::Negative(held), Value::Array(proofs))] if *held == kind => proofs.as_slice(),
-            _ => &[],
-        },
-        _ => &[],
+/// The two numbers and the path of a proof.
+type Path = ([u64; 2], Vec<Hash>);
+
+/// The one proof of the kind `kind` in the unprotected header `header`, or `None` for a header without it.
+fn read_proof(header: &[(Value<'_>, Value<'_>)], kind: u64, limits: Limits) -> Result<Option<Path>, Error> {
+    let [(Value::Unsigned(PROOFS), Value::Map(kinds))] = header else {
+        return Ok(None);
     };
-    let [Value::Bytes(proof)] = one else {
-        return Err(Error::Proof);
+    let held = kinds.iter().find(|(held, _)| *held == Value::Negative(kind));
+    let Some((_, Value::Array(proofs))) = held else {
+        return Ok(None);
+    };
+    let [Value::Bytes(proof)] = proofs.as_slice() else {
+        return Ok(None);
     };
     let form = cbor::decode(proof, limits).map_err(cose::Error::from)?;
     let read = || {
@@ -263,7 +265,7 @@ fn read_proof(header: &[(Value<'_>, Value<'_>)], kind: u64, limits: Limits) -> R
         });
         Some(([*first, *second], path.collect::<Option<_>>()?))
     };
-    read().ok_or(Error::Cose(cose::Error::Malformed))
+    read().map(Some).ok_or(Error::Cose(cose::Error::Malformed))
 }
 
 /// A verified receipt: the record is in the log of the checkpoint.
@@ -302,8 +304,8 @@ pub struct Verifier {
 impl Verifier {
     /// The verifier of the site at `origin`, such as `https://app.example`, that trusts the keys `keys`: a
     /// `COSE_KeySet` ([`Auth::receipt_keys`](crate::auth::Auth::receipt_keys)). Get the keys over a channel that you
-    /// trust, and keep each one: the site rotates its key, and a receipt needs the key that signed it. A key of another
-    /// algorithm than the default composite has no effect. [`Limits::bytes`] bounds a receipt with its audit record.
+    /// trust. The site rotates its key, so keep each receipt with the keys that verified it. A key of another algorithm
+    /// than the default composite has no effect. [`Limits::bytes`] bounds a receipt with its audit record.
     ///
     /// Cost class: [`Verify`](crate::limits::Class::Verify). One check of a point and one SHA-256 digest for each key.
     ///
@@ -335,15 +337,18 @@ impl Verifier {
         })
     }
 
-    /// The receipt `bytes` of one audit record ([`Auth::receipt`](crate::auth::Auth::receipt)).
+    /// The receipt `bytes` of one audit record ([`Auth::receipt`](crate::auth::Auth::receipt)). With `earlier`, the last
+    /// checkpoint that you accepted, the record is in the log that you follow: ask for the receipt with
+    /// [`Checkpoint::size`] of `earlier`, and keep [`Receipt::checkpoint`] as the next last one. With `None`, the record
+    /// can be in another log of the site.
     ///
     /// Cost class: [`Verify`](crate::limits::Class::Verify).
     ///
     /// # Errors
     ///
-    /// [`Error::Cose`] with [`cose::Error::Signature`] for a changed record, proof, or checkpoint, and with each other
-    /// refusal of the form, of the origin, and of the key. [`Error::Proof`] for a proof of another tree.
-    pub fn receipt<'a>(&self, bytes: &'a [u8]) -> Result<Receipt<'a>, Error> {
+    /// [`Error::Cose`] with [`cose::Error::Signature`] for a changed record, proof, or checkpoint. [`Error::Proof`] for a
+    /// proof of another tree. The other errors of [`Verifier::checkpoint`].
+    pub fn receipt<'a>(&self, bytes: &'a [u8], earlier: Option<&Checkpoint>) -> Result<Receipt<'a>, Error> {
         let malformed = || Error::Cose(cose::Error::Malformed);
         let Value::Array(items) = cbor::decode(bytes, self.limits).map_err(cose::Error::from)? else {
             return Err(malformed());
@@ -357,10 +362,10 @@ impl Verifier {
         let [_, Value::Map(header), payload @ Value::Null, _] = sign1.as_mut_slice() else {
             return Err(malformed());
         };
-        let ([size, index], path) = read_proof(header, INCLUSION, self.limits)?;
+        let ([size, index], path) = read_proof(header, INCLUSION, self.limits)?.ok_or(Error::Proof)?;
         let root = tree::included(&tree::leaf(entry), index, size, &path).ok_or(Error::Proof)?;
         *payload = Value::Bytes(&root);
-        let checkpoint = self.verify(&Sign1::from_value(Value::Array(sign1), self.limits)?)?;
+        let checkpoint = self.follow(&Sign1::from_value(Value::Array(sign1), self.limits)?, earlier)?;
         (checkpoint.size == size).ok_or(Error::Proof)?;
         let Value::Array(items) = cbor::decode(entry, self.limits).map_err(cose::Error::from)? else {
             return Err(malformed());
@@ -389,32 +394,26 @@ impl Verifier {
     /// because it changed a record or because the retention of the hashes ended. [`Error::Cose`] for each refusal of the
     /// form, of the origin, of the key, and of the signature.
     pub fn checkpoint(&self, bytes: &[u8], earlier: Option<&Checkpoint>) -> Result<Checkpoint, Error> {
-        let sign1 = Sign1::decode(bytes, self.limits)?;
-        let checkpoint = self.verify(&sign1)?;
-        let Some(earlier) = earlier else {
-            return Ok(checkpoint);
-        };
-        (checkpoint.log == earlier.log).ok_or(Error::Log)?;
-        let path = match sign1.unprotected().entries() {
-            [] => Vec::new(),
-            header => {
-                let (sizes, path) = read_proof(header, CONSISTENCY, self.limits)?;
-                (sizes == [earlier.size, checkpoint.size]).ok_or(Error::Proof)?;
-                path
-            }
-        };
-        let (first, later) = ((earlier.size, &earlier.root), (checkpoint.size, &checkpoint.root));
-        tree::extends(first, later, &path).ok_or(Error::Proof)?;
-        Ok(checkpoint)
+        self.follow(&Sign1::decode(bytes, self.limits)?, earlier)
     }
 
-    /// The checkpoint that `sign1` signs with a key of the verifier.
-    fn verify(&self, sign1: &Sign1<'_>) -> Result<Checkpoint, Error> {
+    /// The checkpoint that `sign1` signs with a key of the verifier, and that extends `earlier`.
+    fn follow(&self, sign1: &Sign1<'_>, earlier: Option<&Checkpoint>) -> Result<Checkpoint, Error> {
         let read = Checkpoint::read(sign1.protected().entries(), sign1.payload());
         let (checkpoint, origin, kid) = read.ok_or(cose::Error::Malformed)?;
         (origin == self.origin).ok_or(cose::Error::Issuer)?;
         let key = self.keys.iter().find(|key| key.kid() == kid);
         sign1.verify(key.ok_or(cose::Error::KeyId)?, &mut SignatureBudget::new(&self.limits))?;
+        let Some(earlier) = earlier else {
+            return Ok(checkpoint);
+        };
+        (checkpoint.log == earlier.log).ok_or(Error::Log)?;
+        let sizes = [earlier.size, checkpoint.size];
+        let proof = read_proof(sign1.unprotected().entries(), CONSISTENCY, self.limits)?;
+        // Two checkpoints of one size need no proof.
+        let (shown, path) = proof.unwrap_or_else(|| (sizes, Vec::new()));
+        let (first, later) = ((earlier.size, &earlier.root), (checkpoint.size, &checkpoint.root));
+        (shown == sizes && tree::extends(first, later, &path)).ok_or(Error::Proof)?;
         Ok(checkpoint)
     }
 }

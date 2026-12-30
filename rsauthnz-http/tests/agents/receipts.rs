@@ -64,13 +64,21 @@ impl Site {
         }
     }
 
-    /// Checks that `verifier` accepts the receipt of the record at the place `index` of `log`.
-    fn check(&self, verifier: &Verifier, log: &[(RecordKey, Record)], index: usize) {
+    /// The receipt of `commit` that the site gives to an auditor whose last checkpoint is `earlier`.
+    fn receipt(&self, commit: &str, earlier: Option<&Checkpoint>) -> Vec<u8> {
+        let size = earlier.map_or_else(String::new, |earlier| format!("&size={}", earlier.size));
+        let response = self.audit(&format!("/audit/receipt?txn={commit}{size}"), SECRET);
+        assert_eq!(response.status(), StatusCode::OK, "{commit}");
+        response.into_body()
+    }
+
+    /// Checks that `verifier`, whose last checkpoint is `earlier`, accepts the receipt of the record at the place `index`
+    /// of `log`.
+    fn check(&self, verifier: &Verifier, log: &[(RecordKey, Record)], index: usize, earlier: Option<&Checkpoint>) {
         let (key, record) = &log[index];
         let commit = receipt::commit(key);
-        let response = self.audit(&format!("/audit/receipt?txn={commit}"), SECRET);
-        assert_eq!(response.status(), StatusCode::OK, "the record {index}");
-        let receipt = verifier.receipt(response.body()).expect("a valid receipt");
+        let bytes = self.receipt(&commit, earlier);
+        let receipt = verifier.receipt(&bytes, earlier).expect("a valid receipt");
         let place = u64::try_from(index).expect("a small log");
         assert_eq!((receipt.commit, receipt.index), (commit.as_str(), place));
         assert_eq!(receipt.record, &*record.data);
@@ -97,7 +105,7 @@ fn an_auditor_checks_the_receipt_of_an_event_with_the_public_keys_alone() {
     let response = site.audit(&path, SECRET);
     assert_eq!(response.headers()["content-type"], "application/cbor");
     let (verifier, bytes) = (site.verifier(), response.into_body());
-    let receipt = verifier.receipt(&bytes).expect("a valid receipt");
+    let receipt = verifier.receipt(&bytes, None).expect("a valid receipt");
     let log = site.log();
     let held = log.iter().find(|(key, _)| receipt::commit(key) == commit);
     assert_eq!(receipt.commit, commit);
@@ -107,7 +115,7 @@ fn an_auditor_checks_the_receipt_of_an_event_with_the_public_keys_alone() {
     for at in 0..bytes.len() - (3_309 + 64) {
         let mut changed = bytes.clone();
         changed[at] ^= 1;
-        assert!(verifier.receipt(&changed).is_err(), "the byte {at}");
+        assert!(verifier.receipt(&changed, None).is_err(), "the byte {at}");
     }
 
     let unknown = format!("/audit/receipt?txn={}", "0".repeat(48));
@@ -167,13 +175,14 @@ fn two_hosts_append_each_record_one_time_and_no_commit_waits_for_a_signature() {
     assert_eq!(log.len(), records + 1, "a site with no commit appends nothing");
     assert_eq!(site.checkpoint(&verifier, None), Ok(second));
     for index in 0..records {
-        peer.check(&verifier, &log, index);
+        peer.check(&verifier, &log, index, Some(&first));
     }
 }
 
 /// Contract: an auditor finds each loss of records. A log with another record in the place of an earlier one does not
-/// extend the checkpoint of the auditor, such as after a rollback of the store that the operator hides. The restore
-/// that the operator runs gives the log another name. A move changes neither the name nor a record.
+/// extend the checkpoint of the auditor, such as after a rollback of the store that the operator hides. The auditor also
+/// refuses a receipt of that log, because the site could give the checkpoints of the first one. The restore that the
+/// operator runs gives the log another name. A move changes neither the name nor a record.
 #[test]
 fn an_auditor_finds_a_hidden_rollback_and_a_restore_and_follows_a_move() {
     let site = Site::with("receipts-source", receipts);
@@ -199,6 +208,10 @@ fn an_auditor_finds_a_hidden_rollback_and_a_restore_and_follows_a_move() {
         .expect("the same first records");
     assert!((common.log == second.log) && (common.size > second.size));
     assert_eq!(hidden.checkpoint(&verifier, Some(&second)), Err(Error::Proof));
+    let place = usize::try_from(first.size).expect("a small log");
+    let changed = receipt::commit(&hidden.log()[place].0);
+    let bytes = hidden.receipt(&changed, Some(&second));
+    assert_eq!(verifier.receipt(&bytes, Some(&second)).err(), Some(Error::Proof));
 
     let restored = site.restored(&snapshot, receipts);
     restored.append();
@@ -212,7 +225,7 @@ fn an_auditor_finds_a_hidden_rollback_and_a_restore_and_follows_a_move() {
     let after = moved.verifier();
     let last = moved.checkpoint(&after, Some(&next)).expect("the log of the source");
     assert!(last.size > next.size);
-    moved.check(&after, &moved.log(), 0);
+    moved.check(&after, &moved.log(), 0, Some(&next));
 }
 
 /// Contract: a host that runs its loop keeps the name of the log, also when the site has no commit for longer than the
@@ -295,7 +308,7 @@ fn a_long_log_gives_receipts_and_proofs_from_its_tiles() {
         .collect();
     assert_eq!(checkpoint.root, root(&leaves));
     for index in [0, 1, 255, 256, 65_535, 65_536, 65_791, 65_792, size - 1] {
-        site.check(&verifier, &log, index);
+        site.check(&verifier, &log, index, None);
     }
     for size in [1, 256, 257, 65_535, 65_536, 65_793] {
         let earlier = Checkpoint {

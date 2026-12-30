@@ -14,17 +14,17 @@ const KEYS: &[u8] = include_bytes!("../../tests/receipt/keys.cbor");
 
 static SITE: LazyLock<(Verifier, Receipt<'_>, Checkpoint)> = LazyLock::new(|| {
     let verifier = Verifier::new("https://app.example", KEYS, Limits::default()).expect("the keys");
-    let receipt = verifier.receipt(RECEIPT).expect("the receipt");
+    let receipt = verifier.receipt(RECEIPT, None).expect("the receipt");
     let later = verifier.checkpoint(CHECKPOINT, Some(&receipt.checkpoint));
     (verifier, receipt, later.expect("the later checkpoint"))
 });
 
 fuzz_target!(|data: &[u8]| {
     let (verifier, receipt, later) = &*SITE;
-    if let Ok(read) = verifier.receipt(data) {
-        assert_eq!(read, *receipt, "another receipt passes");
-    }
     for earlier in [None, Some(&receipt.checkpoint)] {
+        if let Ok(read) = verifier.receipt(data, earlier) {
+            assert_eq!(read, *receipt, "another receipt passes");
+        }
         if let Ok(read) = verifier.checkpoint(data, earlier) {
             assert_eq!(read, *later, "another checkpoint passes");
         }

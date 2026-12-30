@@ -321,7 +321,7 @@ fn receipt() -> Verdict {
     const CHECKPOINT: &[u8] = include_bytes!("../../../tests/receipt/checkpoint.cbor");
     const KEYS: &[u8] = include_bytes!("../../../tests/receipt/keys.cbor");
     let verifier = Verifier::new("https://app.example", KEYS, Limits::default()).map_err(|error| error.to_string())?;
-    let receipt = verifier.receipt(RECEIPT).map_err(|error| error.to_string())?;
+    let receipt = verifier.receipt(RECEIPT, None).map_err(|error| error.to_string())?;
     let (index, earlier) = (receipt.index, receipt.checkpoint);
     let later = verifier.checkpoint(CHECKPOINT, Some(&earlier));
     let later = later.map_err(|error| error.to_string())?;
@@ -329,7 +329,7 @@ fn receipt() -> Verdict {
     let mut places = RECEIPT.windows(receipt.record.len());
     let place = places.position(|bytes| bytes == receipt.record);
     *place.and_then(|place| changed.get_mut(place)).ok_or("no record")? ^= 1;
-    let refused = verifier.receipt(&changed).err();
+    let refused = verifier.receipt(&changed, None).err();
     expect(refused == Some(receipt::Error::Cose(cose::Error::Signature)), || {
         format!("a changed record gives {refused:?}")
     })?;
