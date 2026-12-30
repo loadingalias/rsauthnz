@@ -18,15 +18,17 @@
 //! - **Clock.** A commit with a deadline reads `clock_timestamp()` of the store database in its transaction, after its
 //!   dependencies ([`Clock::Step`]), with the bound that the operator states ([`Settings::clock_bound`]).
 //!
-//! [`Postgres::connect`] makes the two pools and the tables, and gives the store of an `Auth`:
+//! With the feature `tokio`, [`Postgres::connect`](Postgres) makes the two pools and the tables, and gives the store of
+//! an `Auth`:
 //!
 //! ```no_run
+//! # #[cfg(feature = "tokio")]
+//! # mod example {
 //! use core::time::Duration;
 //!
 //! use rsauthnz::store::{Capacity, Retention};
 //! use rsauthnz_postgres::{Database, Error, Password, Postgres, Settings};
 //!
-//! # #[cfg(feature = "tokio")]
 //! async fn connect(store: Password, journal: Password) -> Result<impl rsauthnz::store::Store, Error> {
 //!     let database = |host: &str, name: &str, password| Database {
 //!         host: host.into(),
@@ -53,6 +55,7 @@
 //!     // `None` trusts the anchors of the operating system.
 //!     Postgres::connect(store, journal, None, settings).await
 //! }
+//! # }
 //! ```
 
 use core::fmt;

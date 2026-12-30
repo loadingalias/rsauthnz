@@ -2,11 +2,11 @@
 //! channel binding, the extended query with binary values, and transactions.
 //!
 //! - **One engine.** [`Engine`] runs the protocol with no I/O. [`Client`] awaits each exchange of it on the TLS stream
-//!   of a runtime binding of rsnetwork: [`tokio::start`] with the `tokio` feature, and `rsasync::start_local` and
+//!   of a runtime binding of rsnetwork: `tokio::start` with the `tokio` feature, and `rsasync::start_local` and
 //!   `rsasync::start_movable` with the `rsasync` feature, on Linux and macOS.
 //! - **TLS always.** The client sends no byte of the protocol in the clear. [`Entry::Request`] asks each server for
 //!   TLS with the SSLRequest, and refuses a server that answers no ([`Error::TlsRefused`]). [`Entry::Direct`] starts
-//!   TLS at once, with the ALPN `postgresql`, for PostgreSQL 17 and later. The trust roots of [`Tls`] check the
+//!   TLS at once, with the ALPN `postgresql`, for PostgreSQL 17 and later. The trust roots of `Tls` check the
 //!   certificate of the server and its name.
 //! - **Key exchange.** The default TLS profile offers X25519MLKEM768, X25519, and P-256.
 //!   The client sends a key share for the first two groups.
@@ -116,7 +116,7 @@ pub struct Limits {
     /// The most iterations of PBKDF2 that a server can ask SCRAM for.
     pub scram_iterations_max: u32,
     /// The most time of one exchange, such as a statement and its answer. A server that is gone gives no sign, so a
-    /// longer exchange closes the connection ([`Error::Timeout`]). A [`tokio::Connector`] opens each connection in
+    /// longer exchange closes the connection ([`Error::Timeout`]). A `tokio::Connector` opens each connection in
     /// this time.
     pub reply_time_max: Duration,
 }
