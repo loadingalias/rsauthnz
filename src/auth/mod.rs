@@ -703,6 +703,29 @@ impl Builder {
         self.activate(store, &mut random, activation).await
     }
 
+    /// Gives `store` the record forms of this release at `now` ([`Driver::upgrade`]). Call it one time, when each server of
+    /// the site runs this release. Until then, the operator can go back to the release before it. The servers serve
+    /// during the call. After an error, call it again: it continues, and so does the next [`Builder::build`].
+    ///
+    /// Cost class: [`Mutate`](crate::limits::Class::Mutate). One pass over the credentials of the site, a page at a time.
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`Builder::restore`].
+    pub async fn upgrade<S: Store + Journal>(
+        &self,
+        store: &mut S,
+        now: Reading,
+    ) -> Result<(), Error<<S as Store>::Error>> {
+        now.bound().ok_or(Error::Clock)?;
+        let mut random = self.draw(b"upgrade\0")?;
+        let activation = |driver: &mut Driver| {
+            driver.upgrade(now);
+            Ok(())
+        };
+        self.activate(store, &mut random, activation).await
+    }
+
     /// The generator of `label` for one operation before the build.
     fn draw<E>(&self, label: &[u8; 8]) -> Result<ChaCha20Rng, Error<E>> {
         match &self.random {
@@ -726,11 +749,11 @@ impl Builder {
     }
 
     /// Builds the `Auth` of the site on `store`, with the site secret of `custody` and the time of `clock`. It reads the
-    /// clock once, opens or makes the secret, starts each driver, and writes the check value of the secret when the
-    /// store has none.
+    /// clock once, opens or makes the secret, starts each driver, completes an upgrade that stopped
+    /// ([`Builder::upgrade`]), and writes the check value of the secret when the store has none.
     ///
     /// Cost class: [`Mutate`](crate::limits::Class::Mutate). One secret operation of the custody, one start of each
-    /// driver, and at most one commit.
+    /// driver, and at most one commit. After an upgrade that stopped, also its remaining pages.
     ///
     /// # Errors
     ///
@@ -845,6 +868,12 @@ impl Builder {
                 turn: None,
             };
             start(&mut driven, now).await?;
+            if index == 0 {
+                // One driver completes an upgrade that stopped.
+                driven.driver.convert(false);
+                driven.driver.run(&mut driven.store).await?;
+                serving(driven.driver.status())?;
+            }
             if index == 0 && self.moved.lost && self.moved.names.is_none() {
                 // Before the other drivers start, because each running driver reads each journal entry of the pages.
                 moves::rekey(&mut driven, &form, &check, &rp, now).await?;

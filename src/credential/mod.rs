@@ -520,7 +520,7 @@ impl Draft {
         Ok(self.issuance.prepared(artifact))
     }
 
-    /// The bytes that custody signs, before the signature, for a record that keeps the artifact without its signature.
+    /// The bytes that custody signs, before the signature.
     pub(crate) const fn unsigned(&self) -> &Unsigned {
         &self.unsigned
     }
@@ -541,16 +541,6 @@ impl Unsigned {
             protected,
             payload,
         })
-    }
-
-    /// The unsigned bytes that a record keeps: the encoded protected bucket and the encoded claims, which `key` signs.
-    /// The record that keeps them is the record of this crate, so the bytes are the bytes of an earlier draft.
-    pub(crate) fn from_parts(key: TrustedKey, protected: &[u8], payload: &[u8]) -> Self {
-        Self {
-            key,
-            protected: protected.to_vec(),
-            payload: payload.to_vec(),
-        }
     }
 
     /// The encoded protected bucket.
@@ -958,6 +948,11 @@ impl<'a> Verified<'a, '_> {
     /// The `cnf` key of a credential, or `None` for a receipt.
     pub(crate) const fn confirmation(&self) -> Option<&TrustedKey> {
         self.confirmation.as_ref()
+    }
+
+    /// The COSE Key Thumbprint of the issuer key that verified the artifact.
+    pub(crate) const fn kid(&self) -> &[u8; 32] {
+        &self.kid
     }
 
     /// The algorithm of the issuer key that verified the artifact.

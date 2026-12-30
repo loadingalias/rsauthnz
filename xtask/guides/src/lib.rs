@@ -94,7 +94,7 @@ guides! {
     )
 
     algorithm_retirement {} authorization {} budgets {} custody {} memory_binding {} passkeys {} restore {}
-    vocabulary {}
+    upgrade {} vocabulary {}
     accounts { use rsauthnz::account::Name; }
     admission { use rsauthnz::auth::{Admission, Budget}; }
     agent_enrollment {

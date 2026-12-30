@@ -660,7 +660,7 @@ impl Exporter {
         let mut out = Vec::new();
         match (self.read, output) {
             (Read::Mark, Output::Read(Some(record))) => {
-                let state = record::State::read(&record, self.limits).ok_or(Error::Open)?;
+                let state = record::State::read(&record, self.limits).map_err(|_| Error::Open)?;
                 self.header.generation = state.closed.ok_or(Error::Open)?;
                 self.header.mark = state.mark;
                 self.head = state.mark;
@@ -1065,7 +1065,7 @@ impl Importer {
         };
         if self.step == Step::Mark {
             // The closed mark record of the header, which the first write lands alone.
-            let state = record::State::read(&record, self.limits).ok_or(Error::Form)?;
+            let state = record::State::read(&record, self.limits).map_err(|_| Error::Form)?;
             let header = self.header.as_ref().ok_or(Error::Form)?;
             let closed = state.closed == Some(header.generation) && state.mark == header.mark;
             (kind == Kind::Mark && closed).ok_or(Error::Form)?;

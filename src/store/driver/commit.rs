@@ -3,17 +3,19 @@
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::mem;
-use core::time::Duration;
 
 use super::help::Helping;
+use super::record::Forms;
 use super::turn::{self, Phase as TurnPhase, Turn};
 use super::{
     Abandoned, Answer, Committing, Core, Deciding, Effect, Error, Gathering, Guard, JOURNAL_ENTRIES_MAX, Output,
-    Pending, Plan, Refreshing, Settled, TURN_ROUNDS, Writing, clock, earliest, latest, outcome_key, release,
+    Pending, Plan, Refreshing, Settled, Status, TURN_ROUNDS, Writing, clock, earliest, latest, outcome_key, release,
+    unvoided,
 };
 use crate::id::AuthorityVersion;
 use crate::store::journal::{self, Anchor, Body, Entries, Mark};
 use crate::store::{Commit, Instance, Kind, Sequence, ended_key, intent_records, outcome_of};
+use crate::time::Reading;
 use crate::transition::{self, Change, Dependency, Effect as Call, Intent, Key, Operation, Outcome, Proposal};
 
 /// A submitted commit.
@@ -26,6 +28,10 @@ pub(super) struct Submitted {
     entries: Entries,
     /// The key and the version of the journal intent of the commit.
     intent: Option<(Key, AuthorityVersion)>,
+    /// Whether the writes have the forms of the release before this one, or `None` when no form of them changed.
+    earlier: Option<bool>,
+    /// The instance of the decision, or `None` before the driver serves.
+    at: Option<Instance>,
     /// The turn of the owners of the anchor change, or `None` for a commit that changes no anchor.
     turn: Option<Turn>,
     /// The reservation of the turns can have landed.
@@ -39,8 +45,9 @@ pub(super) struct Submitted {
     created: Vec<(Key, AuthorityVersion)>,
     /// The reads of the records of `created` and of their dead-version records.
     dead: Gathering,
-    /// The earliest time of the audit reading, which the patience of a held turn of a peer compares.
-    time: Duration,
+    /// The audit reading, which the patience of a held turn of a peer compares.
+    now: Reading,
+    /// The reservations after the first.
     rounds: u32,
     /// The sequence of the end entry once appended.
     end: Option<Sequence>,
@@ -73,10 +80,8 @@ enum CommitPhase {
     Commit,
     /// The result of the commit.
     Result(Commit),
-    /// The creation entry, then a sync.
-    Creation(Writing),
-    /// The void of the end entry, then a sync.
-    Void(Writing),
+    /// The entry that the answer waits for, then a sync: the creation entry, or the void of the end entry.
+    Last(Writing),
     /// The release of the turns and of the journal intent.
     Release(Committing),
     Done,
@@ -92,6 +97,7 @@ impl Submitted {
 
     /// The commit of `proposal` with `plan`. The journal intent and the guards of the owner turns join the proposal.
     pub(super) fn new(core: &mut Core, mut proposal: Proposal, plan: Plan) -> Result<Self, Error> {
+        let earlier = proposal.lower(core.record.forms == Forms::Earlier);
         let entries = journal::entries(&proposal, &plan.replaced, &plan.anchors)?;
         let writes = entries.end.is_some() || !entries.creation.is_empty();
         (!(core.journal && writes) || core.history.entries().len() < JOURNAL_ENTRIES_MAX).ok_or(Error::Long)?;
@@ -176,21 +182,21 @@ impl Submitted {
                 proposal.mark(key, version);
             }
         }
-        // Each new record and its dead-version record, which the check reads under the held turns.
-        let dead = Gathering::new(created.iter().flat_map(|(key, _)| [key.clone(), ended_key(key)]));
         Ok(Self {
             operation: proposal.operation().clone(),
             proposal: Some(proposal),
             held: plan.held,
             entries,
             intent,
+            earlier,
+            at: (core.status == Status::Serving).then_some(core.instance),
             turn,
             reserving: false,
             owned: false,
             ending: false,
             created,
-            dead,
-            time: earliest(audit),
+            dead: Gathering::default(),
+            now: audit,
             rounds: 0,
             end: None,
             outcome: None,
@@ -199,10 +205,15 @@ impl Submitted {
         })
     }
 
-    /// The work of the commit in `instance` that the next start settles after a crash, or `None` when it left none.
-    pub(super) fn abandoned(&self, instance: Instance) -> Option<Abandoned> {
+    pub(super) fn resume(&mut self) {
+        self.phase = CommitPhase::Begin;
+    }
+
+    /// The work of the commit that the next start settles after a crash, or `None` when it left none.
+    pub(super) fn abandoned(&self) -> Option<Abandoned> {
         let turn = self.turn.clone().filter(|_| self.reserving);
-        let end = (self.ending && self.answer.is_none() && turn.is_none()).then_some(instance);
+        let ends = self.ending && self.answer.is_none() && turn.is_none();
+        let end = self.at.filter(|_| ends);
         (turn.is_some() || end.is_some()).then(|| Abandoned {
             operation: self.operation.id.clone(),
             turn,
@@ -217,9 +228,7 @@ impl Submitted {
             CommitPhase::Help(helping) => helping.effect(core),
             CommitPhase::Refresh(refreshing) => refreshing.effect(core),
             CommitPhase::Dead => self.dead.effect(),
-            CommitPhase::Entries(writing) | CommitPhase::Creation(writing) | CommitPhase::Void(writing) => {
-                writing.effect(core)
-            }
+            CommitPhase::Entries(writing) | CommitPhase::Last(writing) => writing.effect(core),
             CommitPhase::Commit => self
                 .proposal
                 .as_ref()
@@ -236,9 +245,7 @@ impl Submitted {
             CommitPhase::Help(helping) => helping.give(core, output),
             CommitPhase::Refresh(refreshing) => refreshing.give(core, output),
             CommitPhase::Dead => self.dead.give(output),
-            CommitPhase::Entries(writing) | CommitPhase::Creation(writing) | CommitPhase::Void(writing) => {
-                writing.give(core, output)
-            }
+            CommitPhase::Entries(writing) | CommitPhase::Last(writing) => writing.give(core, output),
             CommitPhase::Commit => {
                 let Output::Committed(result) = output else {
                     return Err(Error::Binding);
@@ -262,7 +269,20 @@ impl Submitted {
             }
             let operation = self.operation.id.clone();
             self.phase = match mem::replace(&mut self.phase, CommitPhase::Done) {
-                CommitPhase::Begin => self.reserve(core)?,
+                CommitPhase::Begin => {
+                    core.now = self.now;
+                    if *self.at.get_or_insert(core.instance) < core.since {
+                        // A restore came after the decision. It also decides each journal entry of the commit.
+                        let wrote = self.ending || self.outcome.is_some();
+                        let outcome = if wrote {
+                            Outcome::Unknown(self.operation.clone())
+                        } else {
+                            Outcome::Conflict
+                        };
+                        return Ok(Some(Some(Answer::Outcome(self.answer.take().unwrap_or(outcome)))));
+                    }
+                    self.begin(core)?
+                }
                 CommitPhase::Reserve(deciding) => match deciding.result.ok_or(Error::Binding)? {
                     Commit::Accepted => {
                         self.owned = true;
@@ -291,7 +311,7 @@ impl Submitted {
                                 self.owned = true;
                                 self.checking(core)
                             } else {
-                                CommitPhase::Help(Box::new(Helping::new(held, self.time, false)))
+                                CommitPhase::Help(Box::new(Helping::new(held, earliest(self.now), false)))
                             }
                         }
                     }
@@ -330,19 +350,9 @@ impl Submitted {
                         .take()
                         .map(|proposal| Outcome::Accepted(proposal.accept()));
                     self.turn = self.turn.take().map(|turn| turn.with(TurnPhase::Made));
-                    if core.journal && !self.entries.creation.is_empty() {
-                        // The acknowledgement waits for the creation entry.
-                        let body = Body::Creation(self.entries.creation.clone());
-                        CommitPhase::Creation(Writing::new(core, [(operation, Pending::Body(body))])?)
-                    } else {
-                        self.answer = self.outcome.take();
-                        self.releasing(core)?
-                    }
+                    self.last(core)?
                 }
-                CommitPhase::Creation(_) | CommitPhase::Void(_) => {
-                    self.answer = self.outcome.take();
-                    self.releasing(core)?
-                }
+                CommitPhase::Last(_) => self.answering(core)?,
                 CommitPhase::Result(result) => {
                     self.outcome = Some(match result {
                         Commit::Recorded(stored) => self.repeated(&stored),
@@ -351,22 +361,66 @@ impl Submitted {
                         Commit::Full => Outcome::Refused(transition::Error::Full),
                         Commit::Conflict | Commit::Accepted => Outcome::Conflict,
                     });
-                    match self.end {
-                        // The commit wrote nothing, so the void of the end entry comes before the answer.
-                        Some(end) => {
-                            CommitPhase::Void(Writing::new(core, [(operation, Pending::Body(Body::Void(end)))])?)
-                        }
-                        None => {
-                            self.answer = self.outcome.take();
-                            self.releasing(core)?
-                        }
-                    }
+                    self.last(core)?
                 }
                 CommitPhase::Release(_) | CommitPhase::Done => {
                     return Ok(Some(self.answer.take().map(Answer::Outcome)));
                 }
             };
         }
+    }
+
+    /// The first work in the instance of `core`: all of it, or what remains after a later instance refused the commit. The
+    /// start read each accepted entry of the journal.
+    fn begin(&mut self, core: &mut Core) -> Result<CommitPhase, Error> {
+        if self.answer.is_some() {
+            return self.releasing(core);
+        }
+        if self.outcome.is_some() {
+            return self.last(core);
+        }
+        if self.earlier == Some(true)
+            && core.record.forms != Forms::Earlier
+            && let Some(proposal) = &mut self.proposal
+        {
+            proposal.raise();
+            self.earlier = Some(false);
+        }
+        if self.ending {
+            self.end = unvoided(&core.history, &self.operation.id);
+            self.ending = self.end.is_some();
+        }
+        if self.ending {
+            Ok(CommitPhase::Commit)
+        } else if self.owned {
+            Ok(self.checking(core))
+        } else {
+            self.reserve(core)
+        }
+    }
+
+    /// The entry that the answer waits for: the creation entry after the acceptance, which took the proposal, or the void
+    /// of the end entry of a commit that wrote nothing.
+    fn last(&mut self, core: &mut Core) -> Result<CommitPhase, Error> {
+        let body = if self.proposal.is_none() {
+            let creates = core.journal && !self.entries.creation.is_empty();
+            creates.then(|| Body::Creation(self.entries.creation.clone()))
+        } else {
+            self.end.map(Body::Void)
+        };
+        match body {
+            Some(body) => {
+                let entry = (self.operation.id.clone(), Pending::Body(body));
+                Ok(CommitPhase::Last(Writing::new(core, [entry])?))
+            }
+            None => self.answering(core),
+        }
+    }
+
+    /// The answer, then the release.
+    fn answering(&mut self, core: &mut Core) -> Result<CommitPhase, Error> {
+        self.answer = self.outcome.take();
+        self.releasing(core)
     }
 
     /// The reservation of the owner turns of an anchor change, or the check of another commit.
@@ -391,7 +445,7 @@ impl Submitted {
 
     /// The check, after the journal entries of the peers for an anchor change, and after the dead-version records of
     /// the new records of keys that can name a record again.
-    fn checking(&self, core: &Core) -> CommitPhase {
+    fn checking(&mut self, core: &Core) -> CommitPhase {
         if core.journal && self.owned {
             CommitPhase::Refresh(Refreshing::default())
         } else {
@@ -399,10 +453,12 @@ impl Submitted {
         }
     }
 
-    fn deadening(&self) -> CommitPhase {
+    fn deadening(&mut self) -> CommitPhase {
         if self.created.is_empty() {
             CommitPhase::Check
         } else {
+            let keys = self.created.iter().flat_map(|(key, _)| [key.clone(), ended_key(key)]);
+            self.dead = Gathering::new(keys);
             CommitPhase::Dead
         }
     }

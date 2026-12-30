@@ -203,17 +203,12 @@ fn a_restore_keeps_the_acknowledged_removal_of_one_server_and_the_acknowledged_p
         "the restore lost an acknowledged removal"
     );
 
-    // The new instance fences the second server. It joins the restored store with a start, and serves.
+    // The new instance refuses the commit of the second server, which joins the restored store and serves.
     let json = Get::new(&added, RP_ID, ORIGIN, site.options(at(29)), HANDLE).json();
     let fenced = through(&mut site, &mut second, |site| {
         let (proposal, plan, _) = site.sign_in(&json, at(30)).expect("a sign-in");
         site.node.commit(proposal, plan)
     });
-    assert!(matches!(fenced, Outcome::Unknown(_)), "{fenced:?}");
-    assert_eq!(
-        second.driver.status(),
-        Status::Refused(rsauthnz::store::driver::Error::Superseded)
-    );
-    second.join();
+    assert!(matches!(fenced, Outcome::Conflict), "{fenced:?}");
     through(&mut site, &mut second, |site| session(site, &added, 41));
 }

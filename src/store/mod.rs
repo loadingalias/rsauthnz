@@ -54,6 +54,7 @@ use crate::time::{Reading, ReadingSource, TimeError};
 use crate::transition::{self, Cause, Change, Key, Operation, OperationId, Proposal, Recover, Recovery};
 
 pub mod driver;
+pub(crate) mod earlier;
 pub mod journal;
 
 /// The failure of an operation that reads the store: a refusal `R` of the module of the operation, or a failed read with
@@ -501,9 +502,10 @@ impl Kind {
     ///   ([`crate::receipt`]) reads the longer prefix of one position (17 bytes).
     ///
     /// A longer prefix of a kind starts with its shortest one, such as the bindings of one administrator (65 bytes) or
-    /// the intents of one operation. Two operations read a kind whole, with the prefix of its byte alone, while no server
-    /// serves: an authority export ([`crate::export::Exporter`]), and the replacement of a lost site secret
-    /// ([`replace_lost_keys`](crate::auth::Builder::replace_lost_keys)).
+    /// the intents of one operation. Three rare operations read a kind whole, with the prefix of its byte alone: an authority
+    /// export ([`crate::export::Exporter`]), the replacement of a lost site secret
+    /// ([`replace_lost_keys`](crate::auth::Builder::replace_lost_keys)), and an upgrade ([`driver::Driver::upgrade`]). Only
+    /// the upgrade runs while the servers serve.
     #[must_use]
     pub const fn prefix_bytes(&self) -> Option<usize> {
         match self {
@@ -840,15 +842,18 @@ impl Insert {
     }
 
     /// Whether the replay floor record `floor` admits the signature at the store instance number `instance`: the floor
-    /// is of the start of `instance`, and the signature was created after the time of the floor. A store with no floor
-    /// of its current instance admits no signature, so no insert lands between a start and the write of its floor.
+    /// names `instance`, and the signature was created after the time of the floor. A floor of an earlier instance admits
+    /// no signature, so no insert lands between a start and the write of its floor. An upgrade names the next instance
+    /// before its start, so the floor also admits a signature in the instance before it.
     ///
     /// Cost class: [`Parse`](crate::limits::Class::Parse). One decode of the floor record.
     #[must_use]
     pub fn admits(&self, floor: Option<&Record>, instance: Instance) -> bool {
         floor
             .and_then(|record| driver::record::Floor::read(&record.data))
-            .is_some_and(|floor| floor.instance == instance && floor.end().is_some_and(|end| self.origin > end))
+            .filter(|floor| floor.serves(instance))
+            .and_then(|floor| floor.end())
+            .is_some_and(|end| self.origin > end)
     }
 }
 
@@ -972,6 +977,9 @@ pub trait Store {
     /// Otherwise it writes nothing. A commit is durable when it returns `Accepted`. An error is a crash, with an
     /// unknown outcome.
     ///
+    /// Write each change, also one at the version that the record has: an upgrade gives a record a new form and keeps its
+    /// version ([`driver::Driver::upgrade`]).
+    ///
     /// The step reads the last key of the audit log ([`Kind::Audit`]) for the position of its audit record
     /// ([`audit_key`]). It reads the key after it takes its locks, or after the number that [`Store::settle`] raises. Two
     /// steps that run at one time can read the same last key: they never wait for each other or refuse for it.
@@ -1048,7 +1056,7 @@ pub trait Store {
     /// another prefix. A prefix is the key of a kind alone, such as the prefix of the intent records ([`Kind::Intent`])
     /// that a worker reads after a crash. It can also be a kind and a 32-byte digest of an owner, such as the prefix of
     /// the administrator bindings of one local authority. The core reads no prefix shorter than
-    /// [`Kind::prefix_bytes`] of its kind, except the two operations that it names.
+    /// [`Kind::prefix_bytes`] of its kind, except the three operations that it names.
     fn range(
         &mut self,
         prefix: &Key,

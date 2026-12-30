@@ -16,8 +16,8 @@ use rsauthnz::limits::Limits;
 use rsauthnz::store::journal::{Append, Mark};
 use rsauthnz::store::{self, driver};
 use rsauthnz::store::{
-    Capacity, Commit, Declaration, Entry, Expiry, Insert, Inserted, Instance, Journal, JournalWrite, Kind, Reclaim,
-    Record, Restore, Sequence, Size, Store,
+    Capacity, Commit, CrashLoss, Declaration, Entry, Expiry, Insert, Inserted, Instance, Journal, JournalWrite, Kind,
+    Reclaim, Record, Restore, Sequence, Size, Store,
 };
 use rsauthnz::time::Reading;
 use rsauthnz::transition::{Change, Dependency, Key, Proposal};
@@ -88,10 +88,15 @@ enum Defect {
     NoAuditOrder,
     /// A start ignores the instance number of its source, so the source can have later positions in the audit log.
     IgnoredSource,
+    /// The commit writes a record only at a later version than the record has, so an upgrade changes no record.
+    LaterOnly,
+    /// A range read of a whole kind gives the records of one published prefix, as a store that partitions its keys by
+    /// that prefix reads one partition.
+    OnePartition,
 }
 
 impl Defect {
-    const ALL: [Self; 22] = [
+    const ALL: [Self; 24] = [
         Self::NoAtomicCheck,
         Self::LostOutcomes,
         Self::WriteSkew,
@@ -114,6 +119,8 @@ impl Defect {
         Self::NoReclaim,
         Self::NoAuditOrder,
         Self::IgnoredSource,
+        Self::LaterOnly,
+        Self::OnePartition,
     ];
 
     /// The cases that name the defect. A commit with no atomic check is a check-then-write path, so two concurrent
@@ -128,7 +135,8 @@ impl Defect {
             Self::RetriedSync => &[Case::FailedSync],
             Self::NoInstanceCheck | Self::RestoredInstance => &[Case::Fencing],
             Self::NoRetention => &[Case::Retention],
-            Self::OpenRange => &[Case::Range],
+            Self::OpenRange | Self::OnePartition => &[Case::Range],
+            Self::LaterOnly => &[Case::Commit],
             Self::NoDeadline => &[Case::Deadline],
             Self::NoInsertClock => &[Case::ReplayInsert],
             Self::NoShare => &[Case::ReplayCapacity],
@@ -195,6 +203,7 @@ impl Store for Broken {
             Defect::SmallCommit => declaration.commit_items_max = declaration.commit_items_max.strict_add(1),
             // With a journal, the driver refuses the second use of a bootstrap value before the commit.
             Defect::NoAtomicCheck => declaration.restore = Restore::Unsupported,
+            Defect::LaterOnly => declaration.crash_loss = CrashLoss::Unsynced,
             _ => {}
         }
         declaration
@@ -259,6 +268,15 @@ impl Store for Broken {
                 return self.memory.request(request, current);
             }
             Defect::NoDeadline => request.deadline = None,
+            Defect::LaterOnly => {
+                let reads = request.dependencies.clone();
+                request.changes.retain(|change| match change {
+                    Change::Write { key, version, .. } => {
+                        !reads.contains(&Dependency::Version(key.clone(), version.clone()))
+                    }
+                    Change::End(_) => true,
+                });
+            }
             Defect::NoRetention => request.audit.end = Some(proposal.audit().time.estimate()),
             Defect::NoAuditOrder => {
                 let commit = self.memory.request(request, instance)?;
@@ -283,7 +301,8 @@ impl Store for Broken {
             | Defect::GlobalCount
             | Defect::Evicting
             | Defect::NoReclaim
-            | Defect::IgnoredSource => {
+            | Defect::IgnoredSource
+            | Defect::OnePartition => {
                 return self.memory.commit(proposal, instance).await;
             }
         }
@@ -376,7 +395,16 @@ impl Store for Broken {
         limit: NonZeroUsize,
     ) -> Result<Vec<(Key, Record)>, Error> {
         if self.defect != Defect::OpenRange {
-            return self.memory.range(prefix, after, limit).await;
+            let mut page = self.memory.range(prefix, after, limit).await?;
+            if self.defect == Defect::OnePartition {
+                let partition = |key: &Key| {
+                    let bytes = Kind::of(key).and_then(|kind| kind.prefix_bytes());
+                    key.as_bytes().get(..bytes.unwrap_or(0)).map(<[u8]>::to_vec)
+                };
+                let first = page.first().map(|(key, _)| partition(key));
+                page.retain(|(key, _)| Some(partition(key)) == first);
+            }
+            return Ok(page);
         }
         let lower = match after {
             Some(after) if after >= prefix => Bound::Excluded(after.clone()),

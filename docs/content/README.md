@@ -54,6 +54,7 @@ cargo doc --locked --no-deps --workspace --all-features --open
 - [Store a site in PostgreSQL](postgresql.md)
 - [Hold keys in custody](custody.md)
 - [Run several servers](servers.md)
+- [Upgrade a site](upgrade.md)
 - [Limit the work of a site](admission.md)
 - [Restore a store](restore.md)
 - [Move a site to another store](export.md)

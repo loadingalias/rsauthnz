@@ -160,7 +160,7 @@ fn the_pages_of_each_list_give_each_item_of_the_account_once() {
 }
 
 /// Contract: an erasure needs a fresh user verification and the name of the account. It signs the browser out, ends the
-/// agents and the CLIs of the account, and leaves no activity, no name of one of them, and no key of a CLI. Another
+/// agents and the CLIs of the account, and leaves no activity, no name of one of them, and no fingerprint of a CLI. Another
 /// account stays. A restore from a snapshot before the erasure applies it again, and the other account signs in.
 #[test]
 fn an_erasure_ends_the_agents_and_the_clis_of_the_account_also_after_a_restore() {
@@ -173,11 +173,12 @@ fn an_erasure_ends_the_agents_and_the_clis_of_the_account_also_after_a_restore()
     let (agent, _) = site.granted(&mut alice, &key, READ);
     let (cli, credential) = site.cli(&alice, &laptop);
     assert_eq!(site.call(&cli, &laptop, &credential), Ok(()));
+    let fingerprint = thumbprint(&laptop.public);
     let person: [(&str, &[u8]); 4] = [
         ("name", b"alice"),
         ("name of an agent", b"build-agent"),
         ("name of a CLI", b"laptop"),
-        ("key of a CLI", &laptop.public),
+        ("fingerprint of a CLI", &fingerprint),
     ];
     let store = site.routes.auth().store();
     assert_eq!(ready(person::held(&store, &person)), person.map(|(what, _)| what));

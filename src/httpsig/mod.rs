@@ -786,7 +786,7 @@ impl Pending {
         now: Reading,
     ) -> Result<(Granted, Proposal), transition::Error> {
         let mut proposal = self.scope.propose(operation, request, now)?;
-        // The read of the floor at its version fences a commit of another instance: each start writes the floor again.
+        // A restore writes a later version of the floor, so a commit that crosses it conflicts.
         proposal.read(Dependency::Version(store::floor_key(), self.floor))?;
         let record = self.insert.record();
         proposal.write(self.insert.key().clone(), None, record.version, record.end, record.data)?;

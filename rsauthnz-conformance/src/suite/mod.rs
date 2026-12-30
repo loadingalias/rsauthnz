@@ -145,7 +145,7 @@ pub enum Fault {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Case {
     /// A commit writes its changes, its intents, its audit record, and its outcome record together, and a second
-    /// submission gets the outcome record.
+    /// submission gets the outcome record. It also writes a record at the version that the record has, as an upgrade does.
     Commit,
     /// A commit conflicts and writes nothing when a dependency of each kind does not hold: a policy version, a record
     /// version, or an absence. A commit whose dependencies hold commits.
@@ -207,7 +207,8 @@ pub enum Case {
     Expiry,
     /// A range read gives the records of its prefix after its key, in key order, up to its limit. It gives no record of
     /// another prefix, such as the administrator binding of another authority. A range of each prefix that the core reads
-    /// ([`Kind::prefix_bytes`]) gives the records of that prefix alone.
+    /// ([`Kind::prefix_bytes`]) gives the records of that prefix alone. A range of a whole kind, which an upgrade and an
+    /// authority export read, gives the records of each such prefix.
     Range,
     /// The largest commit that the limits of the suite admit lands in one atomic step at the commit bound of the
     /// binding ([`driver::commit_items_min`]): each dependency of a proposal, the dead-version record of each change of
@@ -218,7 +219,8 @@ pub enum Case {
     /// restore: the delayed commit of an abandoned history. Between a restore and the next start, a commit with the
     /// instance number at the snapshot, or of a start after it, refuses too. A join ([`Store::instance`]) installs
     /// no instance, so a driver of the open instance keeps committing when a peer joins. An activation fences the
-    /// commits and the journal appends of each driver of the earlier instance. Property: `NoStaleCommit`.
+    /// commits and the journal appends of each driver of the earlier instance. The driver then joins the later instance,
+    /// and its commit conflicts there when the activation is a restore. Property: `NoStaleCommit`.
     Fencing,
     /// Two drivers on the clones of one binding: the second one joins with no fence, and a restart of either one
     /// leaves the other committing. Two removals of the two sign-in methods of one account race: the removal that
@@ -384,7 +386,7 @@ impl Case {
             Self::Holds => cases::hold(make()).await,
             Self::AbsenceRace => cases::absence_race(make()).await,
             Self::Expiry => cases::expiry(make()).await,
-            Self::Range => cases::range(make()).await,
+            Self::Range => cases::range(make).await,
             Self::CommitSize => cases::largest_commit(make()).await,
             Self::Fencing => cases::fencing(make()).await,
             Self::Servers => cases::servers(make()).await,

@@ -7,7 +7,8 @@ The site does not serve during the move. Show a page that says so.
 
 ## Before you start
 
-- Run the same revision of rsauthnz at both ends. An import of another format refuses.
+- Run the same release of rsauthnz at both ends. The destination can also run the next one: then
+  [upgrade its store](upgrade.md) after the move. Another import refuses.
 - Keep the domain. A passkey works only at its domain, so an import into another one refuses.
 - The source has an [issuer key](custody.md#give-a-custody-to-a-site), which signs the stream.
 - The destination has a new store, which no server opened. The memory binding, the

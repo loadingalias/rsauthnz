@@ -164,19 +164,25 @@ copies, each commit at one copy ([binding guide](../../rsauthnz-conformance/src/
 | --- | --- |
 | `Take` | A start takes the next number from copy 1 in one atomic increment |
 | `RaiseCopy` | The start raises one other copy to its number, and never lowers it |
-| `Return` | The start returns once each copy holds its number. Its driver then reconciles and publishes the replay floor |
-| `Crash` | A start crashes before it returns, and leaves some copies behind |
-| `Send` | A driver serves the number of a start that returned, or joins the number of copy 1 when the floor names it. Its commit chooses a copy |
+| `Return` | The start returns once each copy holds its number, and its driver recovers alone. When an upgrade named the number, the driver joins its peers, or it takes the next number |
+| `Open` | The driver recovered. It publishes the replay floor with its number, and serves |
+| `Name` | An upgrade of the record forms names the next number in the floor. Only then a start takes it |
+| `Crash` | A start crashes before it serves, and leaves some copies behind |
+| `Send` | A driver serves the number of its own start. It can also join the number of copy 1 when the floor names it or the next one. Its commit chooses a copy |
 | `Land` | The commit lands at its copy at any later time, and compares the number of that copy |
 
 `NoStaleCommit` holds: no commit of an instance lands after a start of a later instance returned. `OneOwner` holds:
-no two starts take one number. `InFlight_reach` shows that a commit of an earlier instance can still land while a
-start raises the copies, before it returns. That commit lands before the reconciliation of the new instance, as a
-commit before the start does. `Early_bad` returns before the start raised each copy, and `Read_bad` takes the number
-from a read of copy 1 and a later write. Each violates its property.
+no two starts take one number. `Alone` holds: no driver serves a number while a start recovers in it. `InFlight_reach`
+shows that a commit of an earlier instance can still land while a start raises the copies, before it returns. That
+commit lands before the reconciliation of the new instance, as a commit before the start does. `EarlyJoin_reach` shows
+that a driver joins the number that an upgrade named before its start returned, so an upgrade stops no server.
+`Early_bad` returns before the start raised each copy. `Read_bad` takes the number from a read of copy 1 and a later
+write. `Named_bad` recovers in a number that an upgrade named. Each violates its property.
 
-On 2026-11-28 TLC 1.8.0 at `bc1b506bdcad` checked the five profiles on macOS 27.2 arm64. With two copies, two starts,
-and two commits, the search exhausted 765 distinct states. With three copies and three starts it exhausted 60,574.
+On 2026-12-30 TLC 1.8.0 at `cc8aa015febd` with JRE 21.0.13.1+2 checked the seven profiles on Ubuntu 26.04 (x86_64). With
+two copies, three starts, and two commits, the search exhausted 652,357 distinct states. With three copies it exhausted
+2,716,486. The 80 input files of the directory have SHA-256
+`f83472dcb9ec864e11aa6d0a9fd647e256db1396c6bb7a89616f530a105114a1`.
 
 ## Checks
 
@@ -196,9 +202,9 @@ Run `cargo xtask model replica-commit`.
 | `RepeatedKey` base and `Servers3` | No live record of a key is at or below a dead version of the key, and no create refuses its version (`NoRefusal`). |
 | `Recreate_reach` | A create after an end commits. |
 | `RepeatedKey.Journal_bad`, `Unchecked_bad`, `NoMerge_bad` | A check of the journal before the commit, and no check, each violate `Kept`. A stamp that does not observe the dead version violates `NoRefusal`. |
-| `CopyFence` base and `Copies3` | No commit of an earlier instance lands after a start returned, and no two starts take one number. |
-| `CopyFence.InFlight_reach` | A commit of an earlier instance lands while a later start raises the copies. |
-| `CopyFence.Early_bad`, `Read_bad` | A start that returns before it raised each copy violates `NoStaleCommit`. A number from a read and a later write violates `OneOwner`. |
+| `CopyFence` base and `Copies3` | No commit of an earlier instance lands after a start returned, no two starts take one number, and a start recovers alone. |
+| `CopyFence.InFlight_reach`, `EarlyJoin_reach` | A commit of an earlier instance lands while a later start raises the copies. A driver joins the number that an upgrade named before its start returned. |
+| `CopyFence.Early_bad`, `Read_bad`, `Named_bad` | A start that returns before it raised each copy violates `NoStaleCommit`. A number from a read and a later write violates `OneOwner`. A recovery in a number that an upgrade named violates `Alone`. |
 
 On 2026-11-27 the first 17 profiles passed on macOS 27.2.1 arm64 with TLC 1.8.0 at `bc1b506bdcad` and JRE 21.0.13.1+2.
 The replica searches exhausted 2,380 and 340,237 distinct states. The owner-turn searches exhausted 105 and 843.

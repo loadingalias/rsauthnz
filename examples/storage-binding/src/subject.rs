@@ -8,7 +8,7 @@ use rsauthnz::store::{Instance, Sequence};
 use rsauthnz::time::Reading;
 use rsauthnz_conformance::suite::{Fault, Subject};
 
-use crate::{Error, Files, Inner, JOURNAL_FILE, Log, State, form, replace};
+use super::{Error, Files, Inner, JOURNAL_FILE, Log, State, form, replace};
 
 impl Files {
     /// The shared state for a control. A control has no error, so it takes the state after a panic too.

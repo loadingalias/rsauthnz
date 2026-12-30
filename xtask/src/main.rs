@@ -280,9 +280,11 @@ impl Repo {
         if !args.is_empty() {
             return Ok(());
         }
+        // `--doc` ignores `doctest = false`. The two packages have the bindings as modules, which run their own doctests.
         step(
             "doctest",
-            &mut self.cargo(&["test", "--locked", "--doc", "--workspace", "--all-features", "--quiet"]),
+            self.cargo(&["test", "--locked", "--doc", "--workspace", "--all-features", "--quiet"])
+                .args(["--exclude", "upgrade", "--exclude", "earlier"]),
         )
     }
 

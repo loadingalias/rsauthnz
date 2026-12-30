@@ -8,8 +8,7 @@ leaves the others serving.
    `auth::Error::Secret` or `auth::Error::Issuer` for other keys.
 3. Set `Builder::drivers` to the commits that one server runs at one time. The default is 1. The store in memory needs no
    more than 1.
-4. Before you use a new release, check that its servers start. A server refuses with `driver::Error::Record`, and writes
-   nothing, when the store has another record form than its release.
+4. To take a new release, [upgrade the site](upgrade.md). It serves during the upgrade.
 
 ## What happens between servers
 
@@ -19,7 +18,7 @@ leaves the others serving.
 | A server stops inside such a change | The others finish it or cancel it. Until then, for at most 30 seconds, another such change of the account gets `409` |
 | A server loses the reply of a commit | It looks up the outcome itself, and answers with it |
 | The rules of a [stored policy](policy.md) change | The first decision of each other server refuses, and the next one uses the new rules |
-| An operator [restores the store](restore.md) | The next commit of a server that still runs has no known result. Then this server joins the restored store |
+| An operator [restores the store](restore.md) | The next commit of a server that still runs gets `409`, or it has no known result when a part of it was in the store. Then this server joins the restored store |
 
 ## What it costs
 

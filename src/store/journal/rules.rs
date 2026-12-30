@@ -294,16 +294,16 @@ fn all<T>(items: &[T], mut test: impl FnMut(&T) -> Result<bool, Error>) -> Resul
 /// the reads of the captured state. The snapshot keeps the mark with its link.
 ///
 /// An end entry is reflected when each of its facts holds, and a creation entry when the state holds each of its
-/// anchors, or a fact of `history` ends it, or it has an end and expiry removed it. A void, and an entry that a void cancels, need nothing. A floor is
-/// reflected when a later floor of its counter is at least as high, so a restore reads the highest floor of each
-/// counter after the mark.
+/// anchors, or a fact of `history` ends it, or it has an end and expiry removed it. A void, and an entry that a void
+/// cancels, need nothing. A floor is reflected when a later floor of its counter is at least as high, so a restore reads
+/// the highest floor of each counter after the mark. An entry with a key that `captured` did not read came after the
+/// capture, so it is not reflected.
 ///
 /// Cost class: [`Parse`](crate::limits::Class::Parse). It is linear in the entries.
 ///
 /// # Errors
 ///
-/// [`Error::Unread`] when `captured` lacks a read of a key of [`History::keys`], and [`Error::Versions`] for a version
-/// of another owner.
+/// [`Error::Versions`] for a version of another owner.
 pub fn low_water(history: &History, captured: &Reads) -> Result<Mark, Error> {
     let entries = history.entries();
     let voided = voids(entries);
@@ -321,20 +321,20 @@ pub fn low_water(history: &History, captured: &Reads) -> Result<Mark, Error> {
     }
     for (index, entry) in entries.iter().enumerate() {
         let reflected = match &entry.body {
-            Body::End(end) => voided.contains(&entry.sequence) || all(&end.facts, |fact| captured.holds(fact))?,
-            Body::Creation(anchors) => {
-                voided.contains(&entry.sequence)
-                    || all(anchors, |anchor| {
-                        Ok(captured.version(&anchor.key)?.is_some()
-                            || anchor.end.is_some()
-                            || state.ends(&anchor.key, &anchor.version)?)
-                    })?
-            }
-            Body::Floor(_) => !newest.contains(&entry.sequence),
-            Body::Void(_) => true,
+            _ if voided.contains(&entry.sequence) => Ok(true),
+            Body::End(end) => all(&end.facts, |fact| captured.holds(fact)),
+            Body::Creation(anchors) => all(anchors, |anchor| {
+                Ok(captured.version(&anchor.key)?.is_some()
+                    || anchor.end.is_some()
+                    || state.ends(&anchor.key, &anchor.version)?)
+            }),
+            Body::Floor(_) => Ok(!newest.contains(&entry.sequence)),
+            Body::Void(_) => Ok(true),
         };
-        if !reflected {
-            return Ok(history.before(index));
+        match reflected {
+            Ok(true) => {}
+            Ok(false) | Err(Error::Unread) => return Ok(history.before(index)),
+            Err(error) => return Err(error),
         }
     }
     Ok(history.head)

@@ -30,6 +30,7 @@ outside the failure domain of the snapshots. A restore also ends every browser s
 4. Start the first server. If your application takes [holds](budgets.md#hold-the-amount-for-an-effect-in-your-database),
    [settle them](#settle-the-holds-of-an-application) before this server takes a request.
 5. Start the other servers.
+6. If the snapshot is from before an [upgrade of the store](upgrade.md), upgrade the store again.
 
 Never skip step 3. After a restore, the build of an `Auth` refuses with `driver::Error::Restored`, but only when the
 journal proves the restore. A recent snapshot gives no such proof. The server then accepts what ended after the snapshot.

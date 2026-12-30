@@ -90,7 +90,7 @@ without a journal skips the restore cases. [`Report::skipped`] names each case t
 Implement [`Store::start`]. It gives a new [`Instance`], and each commit compares its instance with the number of
 the latest start ([step 4](#4-commit-a-proposal)). Thus a commit from an earlier start refuses, also when it arrives
 late over the network. The driver calls it only to activate the store: at its first start, after the store lost its
-state, and for a restore.
+state, and for work of the operator, such as a restore or an upgrade.
 
 Implement [`Store::instance`]. It gives the number that the latest start installed, and it writes nothing. Give
 `Instance(0)` when no start installed a number yet. A server that starts joins the store with this read, so the
@@ -158,6 +158,9 @@ Store each key and each record form as opaque bytes. The first byte of a key nam
 [`Kind::of`] gives it. The binding stores the records of every kind in the same way. These include the records that
 the driver writes for itself: the mark record ([`Kind::Mark`]) and the replay floor ([`Kind::ReplayFloor`]).
 
+During an upgrade, the servers of two releases use one store ([`Driver::upgrade`]). So a new version of your binding
+can add a table, an index, or a column with a default. It never changes one that the version before it uses.
+
 [`Store::read`]: rsauthnz::store::Store::read
 [`Store::read_keys`]: rsauthnz::store::Store::read_keys
 [`READ_KEYS_MAX`]: rsauthnz::store::READ_KEYS_MAX
@@ -195,7 +198,8 @@ atomic step:
    of the reading, or the clock record. Never choose a record that the proposal changes. Check both counts after
    the proposed removal. Give [`Commit::Full`] if no eligible record exists or the new record still does not fit.
 6. Remove each chosen record. Write each [`Change`] of [`Proposal::changes`], each record of [`intent_records`], and
-   the audit and the outcome record of [`retained`]. `Change::End` removes its record. [`audit_key`] gives the key of
+   the audit and the outcome record of [`retained`]. `Change::End` removes its record. Write a change at the version that
+   the record has too: an upgrade changes the form of a record and keeps its version. [`audit_key`] gives the key of
    the audit record from the last key of the audit log ([`Kind::Audit`]), the instance number, and the operation
    identity. Read that last key in the step, after the step takes its locks ([below](#the-settled-mark)).
 7. Make the writes durable, then give [`Commit::Accepted`].
@@ -370,8 +374,9 @@ reads them without a scan of other records.
 credentials and the activity of an account, 17 for the grants and sessions, and the kind byte alone for the intents,
 owner turns, issuers, workloads, open holds, and the audit log. A store that partitions its keys can use
 the first `prefix_bytes` bytes of each key as its partition key. Then each range of the core reads one partition. Only
-an authority export reads each kind whole, so read each partition of the kind in turn and merge the records in key
-order. The `Range` case of the suite reads a prefix of each length that `prefix_bytes` gives.
+rare operations of the operator, such as an authority export and an upgrade, read a kind whole. For them, read each
+partition of the kind in turn and merge the records in key order. The `Range` case of the suite reads a prefix of each
+length that `prefix_bytes` gives.
 
 [`Store::range`]: rsauthnz::store::Store::range
 [`Kind::prefix_bytes`]: rsauthnz::store::Kind::prefix_bytes
@@ -454,6 +459,7 @@ The documentation of the [`driver`] module gives each operation of the driver an
 [`Driver::start`]: rsauthnz::store::driver::Driver::start
 [`Driver::status`]: rsauthnz::store::driver::Driver::status
 [`Driver::restore`]: rsauthnz::store::driver::Driver::restore
+[`Driver::upgrade`]: rsauthnz::store::driver::Driver::upgrade
 [`Driver::submit`]: rsauthnz::store::driver::Driver::submit
 [`Driver::take`]: rsauthnz::store::driver::Driver::take
 [`Driver::lookup`]: rsauthnz::store::driver::Driver::lookup

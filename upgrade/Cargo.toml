@@ -1,0 +1,34 @@
+[package]
+name = "upgrade"
+description = "The evidence of an upgrade: servers of this release and of the release before it on one store."
+edition.workspace = true
+license.workspace = true
+
+# The bindings are modules of it, and their own packages run their tests.
+[lib]
+test = false
+doctest = false
+
+[features]
+default = ["tokio"]
+# The bindings take it from the package that they are a module of.
+tokio = []
+
+[dependencies]
+http = "1.5"
+rsauthnz = { workspace = true, features = ["native-custody"] }
+rsauthnz-conformance.workspace = true
+rsauthnz-http.workspace = true
+rscrypto = { workspace = true, features = ["crc32", "siphash"] }
+rsnetwork.workspace = true
+rspostgres = { workspace = true, features = ["tokio"] }
+
+[dev-dependencies]
+earlier = { path = "earlier" }
+# The JSON of the test authenticator, and its keys.
+rscodec = { workspace = true, features = ["base64", "json"] }
+rscrypto = { workspace = true, features = ["ecdsa-p256", "ed25519", "ml-dsa", "sha2"] }
+tokio = { version = "1.54.1", default-features = false, features = ["macros", "net", "rt", "time"] }
+
+[lints]
+workspace = true

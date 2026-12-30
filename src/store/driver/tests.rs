@@ -17,7 +17,7 @@ use crate::limits::{Limit, Limits};
 use crate::store::journal::{self, Anchor, Body, Mark, Role};
 use crate::store::{
     self, Capacity, Clock, Commit, CrashInjection, CrashLoss, Declaration, Expiry, Instance, Isolation, JournalWrite,
-    Kind, Profile, Record, Restore, Retention, intent_records, outcome_of, outcome_record,
+    Kind, Profile, Record, Restore, Retention, Sequence, intent_records, outcome_of, outcome_record,
 };
 use crate::time::{Reading, ReadingSource};
 use crate::transition::{
@@ -375,6 +375,15 @@ impl Double {
         if let Some(earlier) = self.records.get(&outcome) {
             return outcome_of(&proposal.operation().id, earlier).map_or(Commit::Conflict, Commit::Recorded);
         }
+        let mut reads = BTreeSet::new();
+        for dependency in proposal.dependencies() {
+            if let Dependency::Version(key, _) | Dependency::Absent(key) = dependency {
+                assert!(
+                    reads.insert(key),
+                    "a binding such as DynamoDB refuses a second check of a record"
+                );
+            }
+        }
         let holds = proposal.dependencies().iter().all(|dependency| match dependency {
             Dependency::Version(key, version) => self.records.get(key).is_some_and(|record| record.version == *version),
             Dependency::Absent(key) => !self.records.contains_key(key),
@@ -545,7 +554,8 @@ enum Point {
 
 /// For each crash point of the model, the effects of the next start give the model's outcome: a change that did not
 /// commit gets its void, also before its end entry, because a peer is not fenced and a delayed append could still land.
-/// A commit with no creation entry gets it, and a lookup reports a commit only after its creation entry.
+/// A commit with no creation entry gets it, and a lookup reports a commit only after its creation entry. The same holds for
+/// an operation that went on after the upgrade of a peer, and then crashed.
 #[test]
 fn each_crash_point_gives_the_model_outcome_after_the_next_start() {
     let reg = key(Kind::Registration, "reg-1");
@@ -554,13 +564,28 @@ fn each_crash_point_gives_the_model_outcome_after_the_next_start() {
     let rows = [
         ("cChecked", "e-1", Point::End, Fault::Fail, true, false, false),
         ("cJournaled", "e-1", Point::Commit, Fault::Fail, true, false, false),
+        ("cJournaled", "r-1", Point::Commit, Fault::Fail, true, false, false),
         ("cCommitted", "e-1", Point::Commit, Fault::Lost, false, true, true),
         ("cCreated", "i-1", Point::AfterCreation, Fault::Fail, false, false, true),
     ];
-    for (point, name, effect, fault, void, creation, commits) in rows {
-        let mut harness = Harness::serving(true);
-        let (proposal, plan) = if name == "e-1" { enrollment() } else { issue() };
+    for ((point, name, effect, fault, void, creation, commits), upgraded) in
+        rows.into_iter().flat_map(|row| [(row, false), (row, true)])
+    {
+        let point = format!("{point} of {name}, upgraded: {upgraded}");
+        let mut harness = Harness::new(declaration(true), earlier_store());
+        harness.driver.start(now());
+        harness.run(|_| None);
+        let (proposal, plan) = match name {
+            "e-1" => enrollment(),
+            "i-1" => issue(),
+            _ => (proposal(name, &[&key(Kind::Invitation, "inv-1")], &[]), Plan::default()),
+        };
         let ticket = harness.submit(proposal, plan);
+        if upgraded {
+            let mut second = peer(2);
+            second.upgrade(now());
+            drive(&mut second, &mut harness.double);
+        }
         let mut created = false;
         let at = |event: &Event| match effect {
             Point::End => *event == appended(Written::End, name),
@@ -587,10 +612,15 @@ fn each_crash_point_gives_the_model_outcome_after_the_next_start() {
         assert_eq!(harness.has(&appended(Written::Void, name)), void, "{point}");
         assert_eq!(harness.has(&appended(Written::Creation, name)), creation, "{point}");
         let found = harness.answers.remove(&lookup);
-        if commits {
-            assert_matches!(found, Some(Answer::Lookup(Lookup::Committed(_))), "{point}");
-        } else {
-            assert_matches!(found, Some(Answer::Lookup(Lookup::Unknown)), "{point}");
+        match name {
+            _ if commits => assert_matches!(found, Some(Answer::Lookup(Lookup::Committed(_))), "{point}"),
+            // No owner turn holds this change, so the start closes its operation.
+            "r-1" => assert_matches!(
+                found,
+                Some(Answer::Lookup(Lookup::Refused(transition::Error::Closed))),
+                "{point}"
+            ),
+            _ => assert_matches!(found, Some(Answer::Lookup(Lookup::Unknown)), "{point}"),
         }
         if name == "e-1" {
             assert_eq!(harness.holds(&a1s), commits, "{point}");
@@ -1375,6 +1405,36 @@ fn an_advance_moves_the_mark_past_the_reflected_entries() {
     assert!(harness.driver.allocate().unwrap().identity > first.identity);
 }
 
+/// Contract: a server starts at each moment of the work of its peers, as a rolling restart does. An enrollment, the
+/// removal of the new passkey, or a move of the mark between two reads of the start shows no restore.
+#[test]
+fn a_start_during_the_work_of_a_peer_serves() {
+    let base = Harness::serving(true).double;
+    let a1s = key(Kind::Credential, "a1s");
+    let mut held = passkeys();
+    held.push(anchor(&a1s, sign_in("a1")));
+    each_effect(|done, begun| {
+        let mut store = base.clone();
+        let [mut server, mut starting] = [2, 3].map(peer);
+        server.start(now());
+        step(&mut server, &mut store, usize::MAX);
+        let (enrollment, creates) = enrollment();
+        let removal = proposal("u-1", &[&a1s], &[]);
+        for (proposal, plan) in [(enrollment, creates), (removal, plan(&held, &[]))] {
+            server.submit(proposal, plan).unwrap();
+        }
+        server.advance(now());
+        let works = step(&mut server, &mut store, done);
+        starting.start(now());
+        let starts = step(&mut starting, &mut store, begun);
+        step(&mut server, &mut store, usize::MAX);
+        step(&mut starting, &mut store, usize::MAX);
+        let at = format!("effect {done} of the server, effect {begun} of the start");
+        assert_eq!([server.status(), starting.status()], [Status::Serving; 2], "{at}");
+        (works, starts)
+    });
+}
+
 /// How a test changes the store between two starts.
 #[derive(Clone, Copy, Debug)]
 enum Between {
@@ -1462,31 +1522,368 @@ fn a_start_on_a_rolled_back_store_refuses_and_a_crashed_start_does_not() {
     assert!(!harness.holds(&a1p));
 }
 
-/// Contract: a start refuses a store of another revision, whose mark record has another form, and changes nothing. So a
-/// server of that revision still serves the store.
+/// Contract: a start refuses a store of a release that it cannot read, whose mark record has another form, and changes
+/// nothing. So a server of that release still serves the store.
 #[test]
-fn a_start_refuses_a_store_of_another_revision_and_changes_nothing() {
+fn a_start_refuses_a_store_of_another_release_and_changes_nothing() {
     let mut double = Harness::serving(true).double;
     let mark = double.records.get_mut(&key(Kind::Mark, "")).unwrap();
-    assert!(mark.data[2..].starts_with(b"rsauthnz.store.mark.8"));
+    assert!(mark.data[2..].starts_with(b"rsauthnz.store.mark.9"));
     mark.data[22] = b'3';
     let mut harness = Harness::new(declaration(true), double.clone());
     harness.driver.start(now());
     harness.run(|_| None);
-    assert_eq!(harness.driver.status(), Status::Refused(Error::Record));
+    assert_eq!(harness.driver.status(), Status::Refused(Error::Release));
     let left = harness.double;
     assert_eq!((left.records, left.journal), (double.records, double.journal));
     assert_eq!(left.instance, double.instance);
 }
 
-/// A client waits and sends a request again only when the driver can serve it later: after a full queue, and before a
-/// start. The refusal of a proposal gives its own recovery. Each other refusal of the driver stays until the operator
-/// acts, so the client refuses, and does not send the request again in a loop.
+/// The binding of the CLI `c-1` of `a1` in the form of this release, and in the form of the release before it, which holds
+/// the time of its issue in the claims of its credential.
+fn cli_forms() -> [Box<[u8]>; 2] {
+    let [first, owner, origin, kid, expires, holder] = [1, 2, 3, 4, 5, 6].map(Value::Unsigned);
+    let (form, issued) = (Value::Text("rsauthnz.local.cli.5"), Value::Unsigned(900));
+    let fields = [&first, &owner, &origin, &kid, &issued, &expires, &holder].map(Clone::clone);
+    let current = cbor::form([form].into_iter().chain(fields).collect::<Vec<_>>());
+    let form = Value::Text("rsauthnz.local.cli.4");
+    let claims = Value::Bytes(&[0xa1, 6, 0x19, 0x03, 0x84]);
+    let fields = [
+        owner,
+        origin,
+        Value::Null,
+        kid,
+        expires,
+        holder,
+        first,
+        Value::Null,
+        claims,
+    ];
+    [
+        current,
+        cbor::form([form].into_iter().chain(fields).collect::<Vec<_>>()),
+    ]
+}
+
+/// The binding of the CLI `c-1`, whose decision read the replay floor of `store`, as an agent request does.
+fn cli(store: &Double) -> (Proposal, Plan) {
+    let c1 = key(Kind::Credential, "c-1");
+    let [current, earlier] = cli_forms();
+    let mut proposal = proposal("c-1", &[], &[]);
+    let floor = store.records[&store::floor_key()].version.clone();
+    proposal.read(Dependency::Version(store::floor_key(), floor)).unwrap();
+    proposal.write(c1.clone(), None, version(1), None, current).unwrap();
+    proposal.earlier(earlier);
+    (proposal, plan(&[], &[(c1, Role::Cli(account("a1")))]))
+}
+
+/// Runs at most `count` effects of `driver` on `double`, and gives whether it has another one.
+fn step(driver: &mut Driver, double: &mut Double, count: usize) -> bool {
+    for _ in 0..count {
+        let Some(effect) = driver.effect() else {
+            return false;
+        };
+        let output = double.execute(effect, None);
+        driver.give(output).unwrap();
+    }
+    driver.effect().is_some()
+}
+
+/// Runs one effect of each driver in turn, until no driver has one.
+fn alternate(drivers: &mut [&mut Driver], double: &mut Double) {
+    while drivers
+        .iter_mut()
+        .fold(false, |any, driver| step(driver, double, 1) | any)
+    {}
+}
+
+/// Runs `check` with each number of effects of a first operation and of a second one, from none to all of each. `check`
+/// gives whether the first one, and the second one, have another effect.
+fn each_effect(mut check: impl FnMut(usize, usize) -> (bool, bool)) {
+    for first in 0.. {
+        let mut more = false;
+        for second in 0.. {
+            let next = check(first, second);
+            more = next.0;
+            if !next.1 {
+                break;
+            }
+        }
+        if !more {
+            break;
+        }
+    }
+}
+
+/// A store with the forms of the release before this one, as its mark record says, with the invitation `inv-1` and the
+/// CLIs `c-2` and `c-3`.
+fn earlier_store() -> Double {
+    let mut double = Double::new();
+    let mut first = peer(5);
+    first.start(now());
+    drive(&mut first, &mut double);
+    double.records.insert(key(Kind::Invitation, "inv-1"), record(1));
+    let [_, data] = cli_forms();
+    for id in ["c-2", "c-3"] {
+        let cli = Record {
+            data: data.clone(),
+            ..record(1)
+        };
+        double.records.insert(key(Kind::Credential, id), cli);
+    }
+    let mark = double.records.get_mut(&key(Kind::Mark, "")).unwrap();
+    let Value::Array(mut items) = cbor::decode(&mark.data, Limits::default()).unwrap() else {
+        panic!("the mark record is an array");
+    };
+    items[0] = Value::Text("rsauthnz.store.mark.8");
+    items.pop();
+    mark.data = cbor::form(items);
+    double
+}
+
+/// The records of `store` with a form of the release before this one.
+fn earlier_records(store: &Double) -> usize {
+    let [_, earlier] = cli_forms();
+    store.records.values().filter(|record| record.data == earlier).count()
+}
+
+/// Contract: an upgrade stops no operation of a peer and leaves none in doubt. The upgrade of a second server stops the
+/// first one at each effect of its operation, and the operation then runs at each effect of the upgrade. A commit is
+/// accepted, the store holds it in the form of this release, and a restore of the snapshot before it keeps it. A start
+/// serves, and a recovery decides its operation.
 #[test]
-fn a_driver_refusal_waits_only_when_the_driver_can_serve_the_operation_later() {
+fn each_operation_in_progress_goes_on_across_an_upgrade() {
+    let base = earlier_store();
+    let [a1p, c2] = ["a1p", "c-2"].map(|id| key(Kind::Credential, id));
+    let inv = key(Kind::Invitation, "inv-1");
+    // (the operation, the record that it creates, the record that it ends)
+    type Begins<'a> = &'a dyn Fn(&Double) -> Option<(Proposal, Plan)>;
+    let rows: [(Begins<'_>, Option<Key>, Option<Key>); 9] = [
+        (
+            &|_| Some((proposal("s-1", &[], &[&key(Kind::Session, "s-1")]), Plan::default())),
+            Some(key(Kind::Session, "s-1")),
+            None,
+        ),
+        (
+            &|_| Some((proposal("u-1", &[&a1p], &[]), plan(&passkeys(), &[]))),
+            None,
+            Some(a1p.clone()),
+        ),
+        (
+            &|_| Some((proposal("r-1", &[&inv], &[]), Plan::default())),
+            None,
+            Some(inv.clone()),
+        ),
+        (
+            &|_| Some(enrollment()),
+            Some(key(Kind::Credential, "a1s")),
+            Some(key(Kind::Registration, "reg-1")),
+        ),
+        (&|_| Some(issue()), Some(key(Kind::Recovery, "a1d")), None),
+        (&|store| Some(cli(store)), Some(key(Kind::Credential, "c-1")), None),
+        (
+            &|_| Some((proposal("d-1", &[&c2], &[]), Plan::default())),
+            None,
+            Some(c2.clone()),
+        ),
+        // A start, and a recovery.
+        (&|_| None, None, None),
+        (&|_| None, None, None),
+    ];
+    for (row, (begins, created, ended)) in rows.iter().enumerate() {
+        each_effect(|done, begun| {
+            let at = format!("row {row}, effect {done} of the operation, effect {begun} of the upgrade");
+            let mut store = base.clone();
+            let [mut first, mut second] = [2, 3].map(peer);
+            first.start(now());
+            step(&mut first, &mut store, usize::MAX);
+            let snapshot = store.records.clone();
+            let ticket = match begins(&store) {
+                Some((proposal, plan)) => Some(first.submit(proposal, plan).unwrap()),
+                None if row == 7 => {
+                    first.start(now());
+                    None
+                }
+                None => {
+                    let handle = first.handle(&proposal("s-2", &[], &[])).unwrap();
+                    Some(first.recover(handle, now()).unwrap())
+                }
+            };
+            let runs = step(&mut first, &mut store, done);
+            second.upgrade(now());
+            let upgrades = step(&mut second, &mut store, begun);
+            step(&mut first, &mut store, usize::MAX);
+            step(&mut second, &mut store, usize::MAX);
+            assert_matches!(
+                ticket.map(|ticket| first.take(ticket)),
+                None | Some(Some(
+                    Answer::Outcome(Outcome::Accepted(_)) | Answer::Recovered(super::Recovered::Fresh)
+                )),
+                "{at}"
+            );
+            assert_eq!([first.status(), second.status()], [Status::Serving; 2], "{at}");
+            let changed = |store: &Double| {
+                created.as_ref().is_none_or(|key| store.records.contains_key(key))
+                    && ended.as_ref().is_none_or(|key| !store.records.contains_key(key))
+            };
+            assert!(changed(&store), "{at}");
+            assert_eq!(earlier_records(&store), 0, "{at}");
+
+            // The journal keeps no entry for a browser session, which a restore ends.
+            store.records = snapshot;
+            second.restore(after(60)).unwrap();
+            step(&mut second, &mut store, usize::MAX);
+            assert_eq!(second.status(), Status::Serving, "{at}");
+            assert!(row == 0 || changed(&store), "{at}");
+            (runs, upgrades)
+        });
+    }
+}
+
+/// Contract: two upgrades at one time, such as the one of the operator and its completion by a server that starts, refuse
+/// no commit of a third server, and the store then has the forms of this release.
+#[test]
+fn two_upgrades_at_one_time_refuse_no_commit() {
+    let base = earlier_store();
+    each_effect(|done, begun| {
+        let at = format!("effect {done} of the first upgrade, effect {begun} of the second one");
+        let mut store = base.clone();
+        let [mut server, mut first, mut second] = [2, 3, 4].map(peer);
+        server.start(now());
+        step(&mut server, &mut store, usize::MAX);
+        let (proposal, plan) = cli(&store);
+        let ticket = server.submit(proposal, plan).unwrap();
+        first.upgrade(now());
+        let firsts = step(&mut first, &mut store, done);
+        second.upgrade(now());
+        let seconds = step(&mut second, &mut store, begun);
+        alternate(&mut [&mut server, &mut first, &mut second], &mut store);
+        assert_matches!(server.take(ticket), Some(Answer::Outcome(Outcome::Accepted(_))), "{at}");
+        assert_eq!([first.status(), second.status()], [Status::Serving; 2], "{at}");
+        assert_eq!(earlier_records(&store), 0, "{at}");
+        (firsts, seconds)
+    });
+}
+
+/// Contract: an upgrade that still runs during a restore converts the records that the restore brought back.
+#[test]
+fn an_upgrade_converts_the_records_of_a_restore() {
+    let base = earlier_store();
+    for done in 0.. {
+        let mut store = base.clone();
+        let [mut operator, mut restorer] = [2, 3].map(peer);
+        operator.upgrade(now());
+        if !step(&mut operator, &mut store, done) {
+            break;
+        }
+        // The binding installs the snapshot under a fresh instance.
+        store.records = base.records.clone();
+        store.instance += 1;
+        restorer.restore(after(60)).unwrap();
+        step(&mut restorer, &mut store, usize::MAX);
+        step(&mut operator, &mut store, usize::MAX);
+        assert_eq!(operator.status(), Status::Serving, "effect {done} of the upgrade");
+        assert_eq!(earlier_records(&store), 0, "effect {done} of the upgrade");
+    }
+}
+
+/// Contract: a server that still runs during a restore does not take the store from it. The commit of the server waits
+/// for the restore. It then conflicts when it wrote nothing, and it is in doubt when the journal holds its end entry,
+/// which the restore applied.
+#[test]
+fn a_commit_of_a_running_server_waits_for_a_restore() {
+    let base = Harness::serving(true).double;
+    let a1p = key(Kind::Credential, "a1p");
+    each_effect(|done, begun| {
+        let at = format!("effect {done} of the commit, effect {begun} of the restore");
+        let mut store = base.clone();
+        let [mut server, mut restorer] = [2, 3].map(peer);
+        server.start(now());
+        step(&mut server, &mut store, usize::MAX);
+        let snapshot = store.records.clone();
+        let ticket = server
+            .submit(proposal("u-1", &[&a1p], &[]), plan(&passkeys(), &[]))
+            .unwrap();
+        let commits = step(&mut server, &mut store, done);
+        // The binding installs the snapshot under a fresh instance.
+        store.records = snapshot;
+        store.instance += 1;
+        restorer.restore(after(60)).unwrap();
+        let restores = step(&mut restorer, &mut store, begun);
+        alternate(&mut [&mut server, &mut restorer], &mut store);
+        assert_eq!([server.status(), restorer.status()], [Status::Serving; 2], "{at}");
+        assert_eq!(store.instance, 3, "{at}: a start took the store from the restore");
+        let held = store.records.contains_key(&a1p);
+        match server.take(ticket) {
+            Some(Answer::Outcome(Outcome::Conflict | Outcome::Refused(transition::Error::Closed))) => {
+                assert!(held, "{at}");
+            }
+            Some(Answer::Outcome(Outcome::Accepted(_))) => assert!(!held, "{at}"),
+            answer => assert_matches!(answer, Some(Answer::Outcome(Outcome::Unknown(_))) if done > 0, "{at}"),
+        }
+        (commits, restores)
+    });
+}
+
+/// Contract: a server that stopped after its end entry does not hold the mark. The commits of a peer close its change after
+/// the patience, with no new start, and move the mark past its entry.
+#[test]
+fn the_commits_of_a_peer_move_the_mark_past_the_entry_of_a_stopped_server() {
+    let mut harness = Harness::serving(true);
+    let mut second = peer(2);
+    second.start(now());
+    drive(&mut second, &mut harness.double);
+    let inv = key(Kind::Invitation, "inv-1");
+    harness.double.records.insert(inv.clone(), record(1));
+    let stopped = harness.submit(proposal("r-1", &[&inv], &[]), Plan::default());
+    harness.run_until(committed("r-1"), |_| None);
+
+    // The entries of a third server make the second one move the mark after its commit.
+    let patience = super::TURN_PATIENCE.as_secs();
+    for (round, seconds) in [1, 2, patience + 5].into_iter().enumerate() {
+        let mut head = harness
+            .double
+            .journal
+            .last()
+            .map_or(Mark::EMPTY, |entry| Mark::of(entry.sequence, &entry.data));
+        for _ in 0..super::ADVANCE_AT {
+            let append = head
+                .next(&op("other"), &Body::Void(Sequence(0)), Limits::default())
+                .unwrap();
+            head = append.head();
+            harness.double.journal.push(append.entry().clone());
+        }
+        harness.double.synced = harness.double.journal.len();
+        let ended = key(Kind::Invitation, &format!("inv-2{round}"));
+        harness.double.records.insert(ended.clone(), record(1));
+        let name = format!("r-2{round}");
+        second
+            .submit(
+                request_at(after(seconds), &name, &name, &[&ended], &[]),
+                Plan::default(),
+            )
+            .unwrap();
+        drive(&mut second, &mut harness.double);
+    }
+    assert!(second.core.record.mark.sequence > Sequence(super::ADVANCE_AT as u64));
+    harness.run(|_| None);
+    assert_matches!(
+        harness.answers.remove(&stopped),
+        Some(Answer::Outcome(Outcome::Refused(transition::Error::Closed)))
+    );
+    assert!(harness.holds(&inv));
+}
+
+/// A client waits and sends a request again only when the site can serve it later: after a full queue, before a start,
+/// and at a server of an earlier release than the store. The refusal of a proposal gives its own recovery. Each other
+/// refusal of the driver stays until the operator acts, so the client refuses, and does not send the request again in a
+/// loop.
+#[test]
+fn a_driver_refusal_waits_only_when_the_site_can_serve_the_operation_later() {
     for (error, recovery) in [
         (Error::Full, Recovery::Wait),
         (Error::Down, Recovery::Wait),
+        (Error::Release, Recovery::Wait),
         (Error::Transition(transition::Error::Changed), Recovery::Restart),
         (Error::Transition(transition::Error::Reuse), Recovery::Refuse),
         (Error::RecordBytes, Recovery::Refuse),

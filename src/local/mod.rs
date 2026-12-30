@@ -168,8 +168,8 @@ use crate::clear::cleared;
 
 use crate::cbor::{self, Value};
 use crate::cli::{self, Call, Challenge};
-use crate::cose::{self, PublicKey, Sign1, TrustedKey};
-use crate::credential::{self, Claims, Draft, Serial, Subject, Unsigned};
+use crate::cose::{self, PublicKey, TrustedKey};
+use crate::credential::{self, Claims, Draft, Serial, Subject, Unsigned, Verified};
 use crate::crypto;
 use crate::custody::Handle;
 use crate::evidence::Evidence;
@@ -177,8 +177,8 @@ use crate::id::{Audience, Authority as AuthorityKind, AuthorityVersion, Human, I
 use crate::limits::{Limits, SignatureBudget};
 use crate::store::driver::{Plan, Stamp};
 use crate::store::journal::{Anchor, Role};
-use crate::store::{self, Kind, Record, Store};
-use crate::time::{Reading, TimeError};
+use crate::store::{self, Kind, Record, Store, earlier};
+use crate::time::{Reading, ReadingSource, TimeError};
 use crate::transition::{self, Audit, Dependency, Key, OperationId, Outcome, Prepared, Proposal, Recover, Recovery};
 
 pub mod enroll;
@@ -204,7 +204,7 @@ const PREFIX: &str = "rsauthnz-bootstrap-1-";
 const IDENTITY_FORM: &str = "rsauthnz.local.bootstrap.1";
 const RECORD_FORM: &str = "rsauthnz.local.1";
 const VALUE_FORM: &str = "rsauthnz.local.value.2";
-const BINDING_FORM: &str = "rsauthnz.local.administrator.5";
+pub(crate) const BINDING_FORM: &str = "rsauthnz.local.administrator.6";
 const UNLINK_FORM: &str = "rsauthnz.local.unlink.1";
 /// The actions of the audit records.
 const ISSUE: &str = "bootstrap.issue";
@@ -281,7 +281,7 @@ impl fmt::Debug for Bootstrap {
 }
 
 /// The purpose of a CLI credential: `rsauthnz:cli`.
-fn cli() -> Id<Purpose> {
+fn purpose() -> Id<Purpose> {
     Id::new("rsauthnz", "cli").expect("the purpose of a CLI credential is a valid identifier")
 }
 
@@ -334,7 +334,7 @@ impl Authority {
             self.key.clone(),
             self.id.clone(),
             self.grant.origin.clone(),
-            cli(),
+            purpose(),
             self.limits,
         )?;
         self.issuer = issuer;
@@ -361,7 +361,7 @@ impl Authority {
         limits: Limits,
     ) -> Result<Self, Failure<S::Error>> {
         let key = issuer.trusted().ok_or(Error::Credential(credential::Error::Profile))?;
-        let profile = credential::Profile::new(key.clone(), id.clone(), grant.origin.clone(), cli(), limits)?;
+        let profile = credential::Profile::new(key.clone(), id.clone(), grant.origin.clone(), purpose(), limits)?;
         let authority = Self {
             retired: crate::retire::key(&id),
             id,
@@ -532,19 +532,10 @@ impl Authority {
         if self.bound(store, &administrator, now).await?.is_some() {
             return Err(Error::Bound.into());
         }
-        let expires = now.estimate().checked_add(CLI_LIFETIME).ok_or(TimeError::Overflow)?;
-        let claims = Claims::new(
-            self.id.clone(),
-            self.grant.origin.clone(),
-            Subject::Human(administrator.clone()),
-            cli(),
-            serial,
-            expires,
-        );
-        let draft = Draft::credential(&self.key, &claims, Some(PublicKey::MlDsa65EcdsaP256(holder)), now)?;
+        let cli = self.issued(holder, now)?;
         Ok(Pending {
             authority: self,
-            draft,
+            draft: self.draft(&administrator, serial, holder, &cli)?,
             value: (key, record.version),
             issue: Entry {
                 identity,
@@ -554,15 +545,14 @@ impl Authority {
                 state: State::Consumed,
             },
             serial,
-            holder: cose::fingerprint(holder),
-            expires: expires.as_secs(),
+            cli,
             now,
         })
     }
 
     /// The CLI credential of the binding of `administrator` whose `cnf` key is `holder`: the recovery of a client
-    /// whose response was lost, or whose bootstrap a restore completed. The binding keeps the credential without its
-    /// signature, so the store and the restore journal hold no signed credential. Custody signs the bytes of
+    /// whose response was lost, or whose bootstrap a restore completed. The binding names each value of the credential,
+    /// so the store and the restore journal hold no signed credential. Custody signs the bytes of
     /// [`Reissue::to_be_signed`] with the issuer key again, and [`Reissue::finish`] gives the credential: the same
     /// claims, the same serial, and the same `cnf` key. The client keeps no secret for it: it gives the administrator
     /// that the local owner named, and the public key of its key in custody. The credential is no secret: a call needs
@@ -586,12 +576,10 @@ impl Authority {
         now: Reading,
     ) -> Result<Reissue, Failure<S::Error>> {
         now.latest()?;
-        let (.., held) = self.bound(store, administrator, now).await?.ok_or(Error::Unknown)?;
-        (held.holder == cose::fingerprint(holder)).ok_or(Error::Unknown)?;
-        Ok(Reissue {
-            unsigned: Unsigned::from_parts(self.key.clone(), &held.protected, &held.payload),
-            limits: self.limits,
-        })
+        let (_, record, held) = self.bound(store, administrator, now).await?.ok_or(Error::Unknown)?;
+        (held.cli.holder == cose::fingerprint(holder)).ok_or(Error::Unknown)?;
+        self.reissue(administrator, serial_of(&record)?, holder, &held.cli)
+            .map_err(Failure::Refused)
     }
 
     /// The challenge for the next call of the CLI of `administrator`: its first call, or a call after a refusal, a
@@ -814,21 +802,17 @@ impl Authority {
             }
         };
         (record.version == self.version(&claims.serial.0.to_bytes())).ok_or(Error::NotEnrolled)?;
-        // The binding keeps the credential without its signature: another credential with the same serial refuses.
-        let (protected, payload, epoch) = match holder {
-            Holder::Administrator => {
-                let held = self.decode(&record)?;
-                (held.protected, held.payload, None)
-            }
+        // The key of the binding and its form name each value of the credential: another credential with the same serial
+        // refuses.
+        let (cli, epoch) = match holder {
+            Holder::Administrator => (self.decode(&record)?.cli, None),
             Holder::Account => {
                 let held = self.decode_account(&record)?;
                 Self::check_epoch(store, &held.epoch).await?;
-                (held.protected, held.payload, Some(held.epoch.dependency()))
+                (held.cli, Some(held.epoch.dependency()))
             }
         };
-        let sign1 = Sign1::decode(credential, self.limits).map_err(|error| Error::Credential(error.into()))?;
-        (sign1.protected_bytes() == protected.as_slice() && sign1.payload() == payload.as_slice())
-            .ok_or(Error::NotEnrolled)?;
+        (Cli::of(&verified) == Some(cli)).ok_or(Error::NotEnrolled)?;
         let key = match holder {
             Holder::Administrator => cli::key(&self.id, subject),
             Holder::Account => cli::binding_key(&self.id, &binding),
@@ -842,7 +826,7 @@ impl Authority {
         // A retired algorithm of the CLI key or of the issuer key admits no call.
         let retired = crate::retire::read(retired.as_ref(), self.limits).map_err(|_| Error::Record)?;
         evidence.retirement(&retired, None).map_err(Error::Retired)?;
-        // The binding holds the exact credential, so its issue time counts against a time of compromise.
+        // The binding names the exact credential, so its issue time counts against a time of compromise.
         let issuer = evidence.artifact().map(|artifact| *artifact.issuer_key());
         (issuer.is_none_or(|kid| retired.issuer_accepts(&kid, Some(verified.issued())))).ok_or(Error::IssuerRetired)?;
         let request = Value::Bytes(call.binding());
@@ -991,28 +975,101 @@ impl Authority {
     /// serial.
     fn held(&self, key: &Key, record: &Record) -> Result<Binding, Error> {
         let held = self.decode(record)?;
-        let serial = Serial(Stamp::from_bytes(record.version.coordinate()).ok_or(Error::Record)?);
-        (*key == self.binding(&held.issue.administrator, serial)).ok_or(Error::Record)?;
+        (*key == self.binding(&held.issue.administrator, serial_of(record)?)).ok_or(Error::Record)?;
         Ok(held)
     }
 
     /// The binding of the record `record`, after a check that the grant and the issuer key of the authority bound it.
     fn decode(&self, record: &Record) -> Result<Binding, Error> {
-        let value = cbor::decode(&record.data, self.limits).map_err(|_| Error::Record)?;
+        let (issue, cli) = self.bound_cli(record, Entry::from_cbor)?;
+        (cli.kid == *self.key.kid()).ok_or(Error::Issuer)?;
+        Ok(Binding { issue, cli })
+    }
+
+    /// The CLI credential for the `cnf` key `holder` that the current issuer key issues at `now`.
+    fn issued(&self, holder: &[u8; 2017], now: Reading) -> Result<Cli, Error> {
+        let expires = now.estimate().checked_add(CLI_LIFETIME).ok_or(TimeError::Overflow)?;
+        Ok(Cli {
+            kid: *self.key.kid(),
+            issued: now.estimate().as_secs(),
+            expires: expires.as_secs(),
+            holder: cose::fingerprint(holder),
+        })
+    }
+
+    /// The draft of the credential `cli` of `subject` with the serial `serial`, whose `cnf` key is `holder`. The same
+    /// values give the same bytes.
+    fn draft(&self, subject: &Id<Human>, serial: Serial, holder: &[u8; 2017], cli: &Cli) -> Result<Draft, Error> {
+        let claims = Claims::new(
+            self.id.clone(),
+            self.grant.origin.clone(),
+            Subject::Human(subject.clone()),
+            purpose(),
+            serial,
+            Duration::from_secs(cli.expires),
+        );
+        let issued = Reading::new(Duration::from_secs(cli.issued), None, ReadingSource::Caller);
+        let holder = Some(PublicKey::MlDsa65EcdsaP256(holder));
+        Ok(Draft::credential(&self.key, &claims, holder, issued)?)
+    }
+
+    /// The credential of [`Self::draft`] again, for custody to sign.
+    fn reissue(&self, subject: &Id<Human>, serial: Serial, holder: &[u8; 2017], cli: &Cli) -> Result<Reissue, Error> {
+        Ok(Reissue {
+            unsigned: self.draft(subject, serial, holder, cli)?.unsigned().clone(),
+            limits: self.limits,
+        })
+    }
+
+    /// Adds to `proposal` the write of the binding `key` of the credential `cli` with the draft `draft`, which ends with
+    /// the credential. Its version is the serial `serial`. Its record form is `[form, first, owner, origin, kid, issued,
+    /// expires, holder]`: `first` is the issue of the value for an administrator, and the account revision for a CLI of an
+    /// account.
+    fn bind(
+        &self,
+        proposal: &mut Proposal,
+        (key, serial): (Key, Serial),
+        (form, first): (&str, Value<'_>),
+        cli: &Cli,
+        draft: &Draft,
+    ) -> Result<(), Error> {
+        let fields = [
+            first,
+            self.grant.owner.to_cbor(),
+            self.grant.origin.to_cbor(),
+            Value::Bytes(&cli.kid),
+            Value::Unsigned(cli.issued),
+            Value::Unsigned(cli.expires),
+            Value::Bytes(&cli.holder),
+        ];
+        let issuer = self.issuer.id().to_bytes();
+        let earlier = earlier::binding(form, fields.clone(), &issuer, draft.unsigned());
+        let items: Vec<Value<'_>> = [Value::Text(form)].into_iter().chain(fields).collect();
+        let end = Some(Duration::from_secs(cli.expires));
+        let version = self.version(&serial.0.to_bytes());
+        proposal.write(key, None, version, end, cbor::form(items))?;
+        proposal.earlier(earlier);
+        Ok(())
+    }
+
+    /// The first value and the CLI credential of the binding `record` ([`Self::bind`]), after a check that the grant of the
+    /// authority bound it.
+    fn bound_cli<T>(&self, record: &Record, first: impl FnOnce(&Value<'_>) -> Option<T>) -> Result<(T, Cli), Error> {
+        let current = earlier::current(&record.data, self.limits);
+        let data = current.as_ref().unwrap_or(&record.data);
+        let value = cbor::decode(data, self.limits).map_err(|_| Error::Record)?;
         let Value::Array(items) = &value else {
             return Err(Error::Record);
         };
         let [
-            Value::Text(BINDING_FORM),
-            issue,
+            Value::Text(enroll::ACCOUNT_FORM | BINDING_FORM),
+            value,
             owner,
             origin,
-            Value::Bytes(issuer),
             Value::Bytes(kid),
+            Value::Unsigned(issued),
             Value::Unsigned(expires),
             Value::Bytes(holder),
-            Value::Bytes(protected),
-            Value::Bytes(payload),
         ] = items.as_slice()
         else {
             return Err(Error::Record);
@@ -1020,33 +1077,13 @@ impl Authority {
         let owner = Id::<Human>::from_cbor(owner).map_err(|_| Error::Record)?;
         let origin = Id::<Audience>::from_cbor(origin).map_err(|_| Error::Record)?;
         (owner == self.grant.owner && origin == self.grant.origin).ok_or(Error::Grant)?;
-        (*issuer == self.issuer.id().to_bytes() && *kid == self.key.kid().as_slice()).ok_or(Error::Issuer)?;
-        Ok(Binding {
-            issue: Entry::from_cbor(issue).ok_or(Error::Record)?,
+        let cli = Cli {
+            kid: (*kid).try_into().map_err(|_| Error::Record)?,
+            issued: *issued,
             expires: *expires,
             holder: (*holder).try_into().map_err(|_| Error::Record)?,
-            protected: protected.to_vec(),
-            payload: payload.to_vec(),
-        })
-    }
-
-    /// The record form of a binding: `[BINDING_FORM, issue, owner, origin, issuer, kid, expires, holder, protected,
-    /// payload]`. `issuer` is the custody ID of the issuer key and `kid` its COSE Key Thumbprint, `expires` the end of
-    /// the CLI credential in whole seconds, `holder` the COSE Key Thumbprint of its `cnf` key, and `protected` and
-    /// `payload` the credential without its signature.
-    fn binding_form(&self, issue: &Entry, expires: u64, holder: &[u8; 32], unsigned: &Unsigned) -> Box<[u8]> {
-        cbor::form([
-            Value::Text(BINDING_FORM),
-            issue.to_cbor(),
-            self.grant.owner.to_cbor(),
-            self.grant.origin.to_cbor(),
-            Value::Bytes(&self.issuer.id().to_bytes()),
-            Value::Bytes(self.key.kid()),
-            Value::Unsigned(expires),
-            Value::Bytes(holder),
-            Value::Bytes(unsigned.protected()),
-            Value::Bytes(unsigned.payload()),
-        ])
+        };
+        Ok((first(value).ok_or(Error::Record)?, cli))
     }
 
     /// The identity of `value`: the SHA-256 digest of the canonical CBOR form `["rsauthnz.local.bootstrap.1",
@@ -1201,9 +1238,7 @@ pub struct Pending<'a> {
     value: (Key, AuthorityVersion),
     issue: Entry,
     serial: Serial,
-    holder: [u8; 32],
-    /// The end of the CLI credential, in whole seconds.
-    expires: u64,
+    cli: Cli,
     now: Reading,
 }
 
@@ -1218,10 +1253,9 @@ impl Pending<'_> {
 
     /// Verifies `signature` with the issuer key, and gives the proposal of the bootstrap and its plan. The commit
     /// consumes the value, writes the issuance record of the credential ([`Draft::record`]), and binds the
-    /// administrator. The binding keeps the credential without its signature, so the proposal holds no signed
-    /// credential outside its prepared artifact, and it ends with the credential. Its deadline is the end of the value. Its consumption entry in the restore journal records the
-    /// transition, so a restore completes it when it is in doubt. Only the receipt of the accepted commit gives the
-    /// credential. The client chooses `operation` and keeps it for a lookup.
+    /// administrator. The binding ends with the credential. Its deadline is the end of the value. Its consumption entry in
+    /// the restore journal records the transition, so a restore completes it when it is in doubt. Only the receipt of the
+    /// accepted commit gives the credential. The client chooses `operation` and keeps it for a lookup.
     ///
     /// Cost class: [`Verify`](crate::limits::Class::Verify).
     ///
@@ -1231,7 +1265,7 @@ impl Pending<'_> {
     /// proposal.
     pub fn finish(self, signature: &[u8], operation: OperationId) -> Result<(Proposal, Plan), Error> {
         let authority = self.authority;
-        let request = Value::Array(vec![Value::Bytes(&self.issue.identity), Value::Bytes(&self.holder)]);
+        let request = Value::Array(vec![Value::Bytes(&self.issue.identity), Value::Bytes(&self.cli.holder)]);
         let mut proposal = authority.proposal(operation, &self.issue.administrator, CONSUME, request, self.now)?;
         let (value, version) = self.value;
         proposal.end(value, version)?;
@@ -1241,14 +1275,8 @@ impl Pending<'_> {
         // The version is the serial, so a binding of the same administrator after an unlink has a later version than
         // the end entry of the unlink. The binding keeps the issue of the value, so a restore that keeps the binding
         // keeps the issue in the report. It ends with its credential, so expiry removes it.
-        let data = authority.binding_form(&self.issue, self.expires, &self.holder, self.draft.unsigned());
-        proposal.write(
-            key.clone(),
-            None,
-            authority.version(&self.serial.0.to_bytes()),
-            Some(Duration::from_secs(self.expires)),
-            data,
-        )?;
+        let form = (BINDING_FORM, self.issue.to_cbor());
+        authority.bind(&mut proposal, (key.clone(), self.serial), form, &self.cli, &self.draft)?;
         let credential = self
             .draft
             .finish(signature, &mut SignatureBudget::new(&authority.limits))?;
@@ -1590,22 +1618,43 @@ enum State {
     Ended,
 }
 
-/// An administrator binding: the issue of the value that its consumption spent, the end of its CLI credential, the
-/// thumbprint of its `cnf` key, and the credential without its signature.
+/// The CLI credential of a binding. With the subject and the serial, which the key of the binding names, it gives each byte
+/// of the credential but the signature.
+#[derive(Debug, PartialEq, Eq)]
+struct Cli {
+    /// The COSE Key Thumbprint of the issuer key: the current key, or a key that a rotation replaced.
+    kid: [u8; 32],
+    /// The issue time and the end, in whole seconds.
+    issued: u64,
+    expires: u64,
+    /// The COSE Key Thumbprint of the `cnf` key.
+    holder: [u8; 32],
+}
+
+impl Cli {
+    /// The credential of `verified`, or `None` for one with no `cnf` key.
+    fn of(verified: &Verified<'_, '_>) -> Option<Self> {
+        Some(Self {
+            kid: *verified.kid(),
+            issued: verified.issued().as_secs(),
+            expires: verified.claims().expires.as_secs(),
+            holder: *verified.confirmation()?.kid(),
+        })
+    }
+}
+
+/// An administrator binding: the issue of the value that its consumption spent, and its CLI credential.
 #[derive(Debug)]
 struct Binding {
     issue: Entry,
-    expires: u64,
-    holder: [u8; 32],
-    protected: Vec<u8>,
-    payload: Vec<u8>,
+    cli: Cli,
 }
 
 impl Binding {
     /// Whether its CLI credential is valid at each time that `now` permits: a binding whose credential can be past its
     /// end is no administrator.
     fn usable(&self, now: Reading) -> Result<bool, Error> {
-        Ok(now.latest()? < Duration::from_secs(self.expires))
+        Ok(now.latest()? < Duration::from_secs(self.cli.expires))
     }
 }
 
@@ -1673,6 +1722,12 @@ impl Entry {
             },
         })
     }
+}
+
+/// The serial of the credential of the binding `record`, which is its version.
+fn serial_of(record: &Record) -> Result<Serial, Error> {
+    let serial = Stamp::from_bytes(record.version.coordinate());
+    serial.map(Serial).ok_or(Error::Record)
 }
 
 /// The key of the value record of the value with `identity`.

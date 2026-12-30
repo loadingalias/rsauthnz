@@ -20,8 +20,9 @@
 //!
 //! Several application servers can each run a driver on one store. Each driver runs one operation at a time, in the
 //! order of its requests. An operation is a commit ([`Driver::submit`]), a lookup ([`Driver::lookup`]), a recovery
-//! ([`Driver::recover`]), a start ([`Driver::start`]), a restore ([`Driver::restore`]), or a move of the mark
-//! ([`Driver::advance`]). The drivers coordinate only at the store and at the journal:
+//! ([`Driver::recover`]), a start ([`Driver::start`]), a restore ([`Driver::restore`]), a move of the mark
+//! ([`Driver::advance`]), or an upgrade ([`Driver::upgrade`]). The drivers coordinate only at the store and at the
+//! journal:
 //!
 //! - A start joins the open store instance with no write, so a server that starts leaves its peers serving. It
 //!   activates a fresh instance only when no instance is open ([`Driver::start`]).
@@ -33,6 +34,9 @@
 //!   and appends again.
 //! - Each driver gives values as [`Stamp`]s: its own clock and the identity that the journal reserved at its start
 //!   ([`Driver::allocate`]). No two starts share an identity, so no two values are equal, and a value needs no I/O.
+//! - The store refuses each write of an earlier instance. The driver then joins the later instance, and its operation goes
+//!   on there. A restore is the exception, because it loses what a commit decided on: the commit conflicts when it wrote
+//!   nothing, and its outcome is unknown otherwise.
 //!
 //! An error of a primitive ([`Output::Failed`]) is a crash: the driver stops, gives an unknown outcome to the
 //! operation in progress, and serves again only after a start. That start settles the work of the operation that the
@@ -40,14 +44,18 @@
 //! that still need completion. The replay floor names the instance only after recovery finishes. Until then, the next
 //! start resumes cleanup and completion.
 //!
+//! An upgrade ([`Driver::upgrade`]) activates an instance with no recovery. Its commit names this instance in the replay
+//! floor before a start takes it, so each driver that the start supersedes joins at once.
+//!
 //! After a restore of a snapshot, call [`Driver::restore`], never [`Driver::start`]: a start voids the entries that a
 //! restore applies. After a restore, a missing outcome record is unknown, so no void follows from it: a restore ends each
-//! turn of its snapshot, and a driver settles the work that a crash cut only in the instance of that work. The journal
+//! turn of its snapshot, and a driver settles the work that a crash cut only when no restore came after it. The journal
 //! does not record the end of a browser session, so a restore ends each session ([`Kind::lapses`]).
 //!
 //! A start refuses with [`Error::Restored`] when the journal shows a commit that the store lost: a
 //! later write of the mark record, whose number a floor entry of [`Kind::Mark`] records after each write, or the
-//! creation entry of an anchor with no end that the store lacks. A crash loses no commit, so it gives no refusal.
+//! creation entry of an anchor with no end that the store lacks. A crash loses no commit, so it gives no refusal. A start
+//! that joins reads a missing record and the journal again, so the work of a peer gives none.
 //!
 //! Limit: a start cannot detect a restore of a snapshot that is newer than the last write of the mark record, when
 //! only commits with no creation entry, such as an unlink or a sign-in, followed the snapshot. The journal holds no
@@ -60,6 +68,7 @@ pub(crate) mod record;
 mod run;
 mod start;
 mod turn;
+mod upgrade;
 
 use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
 use alloc::vec::Vec;
@@ -85,6 +94,7 @@ use advance::Advance;
 use commit::Submitted;
 use help::{Looking, Recovering};
 use start::{Begin, Start};
+use upgrade::Upgrade;
 
 pub use run::execute;
 
@@ -115,6 +125,10 @@ const WRITE_ATTEMPTS: u32 = 64;
 
 /// The most reservations of the owner turns of one anchor change, each after a peer released or retired a turn.
 const TURN_ROUNDS: u32 = 4;
+
+/// The most starts of one operation that a later instance refused. Until the peer that activates the instance opens it,
+/// each start refuses.
+const JOINS_MAX: u32 = 64;
 
 /// The kind that the floor entries of the identities of the driver name. An earlier journal can have a floor for each
 /// kind, and an identity is above the highest of them.
@@ -317,8 +331,8 @@ pub enum Recovered {
     Fresh,
     /// The store has the outcome record of another request with the identity.
     Refused(transition::Error),
-    /// The evidence cannot establish a decision: a restore or a start changed the instance, or the retention of the
-    /// outcome record can have ended. Keep the original operation in doubt.
+    /// The evidence cannot establish a decision: a restore came after the operation, or the retention of the outcome record
+    /// can have ended. Keep the original operation in doubt.
     Unknown,
 }
 
@@ -379,12 +393,16 @@ pub enum Error {
     Down,
     /// A counter is past its largest value.
     Overflow,
-    /// A destination refused the instance or journal predecessor. Reconcile before serving more work.
+    /// A later activation took the store from this restore, or it did not end within the starts of this driver that waited
+    /// for it. Call [`Driver::start`].
     Superseded,
     /// The binding returned an unexpected output or refused an internal commit.
     Binding,
     /// A storage record has an invalid form or version.
     Record,
+    /// The store has the record forms of a release that this one cannot read. Upgrade one release at a time
+    /// ([`Driver::upgrade`]), and never start an earlier release after its upgrade.
+    Release,
     /// The store state is older than its journal: a restore made it. Call [`Driver::restore`], not
     /// [`Driver::start`]. A site with an [`Auth`](crate::auth::Auth) calls
     /// [`Builder::restore`](crate::auth::Builder::restore).
@@ -405,14 +423,14 @@ crate::store::converts!(Error: Journal(journal::Error), Transition(transition::E
 impl Recover for Error {
     /// The recovery of a call that commits nothing when it refuses, such as [`Driver::submit`]. A refused lookup of an
     /// operation in doubt is an [`InDoubt`], with its own recovery. The recovery of the proposal after
-    /// [`Error::Transition`]. [`Recovery::Wait`] after [`Error::Full`], [`Error::Down`], [`Error::Clock`], and
-    /// [`Error::Closed`]: nothing committed, and the driver or the destination of an export serves the operation later.
-    /// [`Recovery::Refuse`] after each other error: the record bound, a counter, the binding, or the state of the store
-    /// refuses the request until the operator acts.
+    /// [`Error::Transition`]. [`Recovery::Wait`] after [`Error::Full`], [`Error::Down`], [`Error::Clock`],
+    /// [`Error::Closed`], and [`Error::Release`]: nothing committed, and the driver, the destination of an export, or a
+    /// server of the later release serves the operation later. [`Recovery::Refuse`] after each other error: the record
+    /// bound, a counter, the binding, or the state of the store refuses the request until the operator acts.
     fn recovery(&self) -> Recovery {
         match self {
             Self::Transition(error) => error.recovery(),
-            Self::Full | Self::Down | Self::Clock | Self::Closed => Recovery::Wait,
+            Self::Full | Self::Down | Self::Clock | Self::Closed | Self::Release => Recovery::Wait,
             Self::Unsupported
             | Self::Journal(_)
             | Self::Long
@@ -467,6 +485,7 @@ impl fmt::Display for Error {
             Self::Superseded => f.write_str("the storage instance or journal head changed"),
             Self::Binding => f.write_str("the binding gave an output that the driver did not ask for"),
             Self::Record => f.write_str("a storage record has an invalid form or version"),
+            Self::Release => f.write_str("the store has the record forms of another release"),
             Self::Restored => f.write_str("the store state is older than its journal: call restore, not start"),
             Self::Closed => f.write_str("the cut-over of an export closed the store"),
             Self::Clock => f.write_str("the clock record of the binding is not ahead of the proposal: raise it again"),
@@ -550,8 +569,8 @@ struct Abandoned {
     operation: OperationId,
     /// The turn of the anchor change, when its reservation can have landed.
     turn: Option<turn::Turn>,
-    /// The instance of its end entry, when that entry can be in the journal. The activation of a later instance decides
-    /// the entry, and after a restore the outcome record can be missing although the operation committed.
+    /// The instance of its decision, when its end entry can be in the journal. A later restore decides the entry, and the
+    /// outcome record can then be missing although the operation committed.
     end: Option<Instance>,
 }
 
@@ -574,6 +593,8 @@ struct Core {
     stamp: Stamp,
     /// The latest time reading, which the driver's own commits record.
     now: Reading,
+    /// The instance since which no restore came ([`record::Floor::since`]).
+    since: Instance,
     /// The random identity of the driver, which its own operation identities hold.
     nonce: [u8; 16],
     /// The commits of the driver. It never restarts, so each identity of the driver is new.
@@ -617,7 +638,10 @@ impl Core {
             .checked_add(1)
             .ok_or(Error::Overflow)?;
         let id = self.operation();
-        let record = self.record.write(id, self.now, self.limits).ok_or(Error::Record)?;
+        let record = self
+            .record
+            .write(record::MARK, id, self.now, self.limits)
+            .ok_or(Error::Record)?;
         let mut committing = Committing::new([record]);
         if self.journal {
             let floor = journal::Floor {
@@ -693,6 +717,55 @@ struct Job {
     ticket: Option<Ticket>,
     cancelled: bool,
     work: Work,
+    /// The start that joins the later instance which refused the work. Then the work goes on.
+    join: Option<Box<Start>>,
+    /// The starts of the work in later instances.
+    joins: u32,
+}
+
+impl Job {
+    const fn new(ticket: Option<Ticket>, work: Work) -> Self {
+        Self {
+            ticket,
+            cancelled: false,
+            work,
+            join: None,
+            joins: 0,
+        }
+    }
+
+    fn effect<'a>(&'a self, core: &'a Core) -> Option<Effect<'a>> {
+        match &self.join {
+            Some(start) => start.effect(core),
+            None => self.work.effect(core),
+        }
+    }
+
+    fn give(&mut self, core: &mut Core, output: Output) -> Result<(), Error> {
+        match &mut self.join {
+            Some(start) => start.give(core, output),
+            None => self.work.give(core, output),
+        }
+    }
+
+    fn settle(&mut self, core: &mut Core) -> Settled {
+        if let Some(start) = &mut self.join {
+            if start.settle(core)?.is_none() {
+                return Ok(None);
+            }
+            self.join = None;
+        }
+        self.work.settle(core)
+    }
+
+    /// Joins the later instance that refused the work. Gives `false` for a restore, which never repeats, and after
+    /// [`JOINS_MAX`] starts.
+    fn rejoin(&mut self) -> bool {
+        self.joins = self.joins.saturating_add(1);
+        let joins = self.joins <= JOINS_MAX && self.work.resume();
+        self.join = joins.then(|| Box::new(Start::new(Begin::Join)));
+        joins
+    }
 }
 
 #[derive(Debug)]
@@ -702,6 +775,7 @@ enum Work {
     Lookup(Box<Looking>),
     Recover(Box<Recovering>),
     Advance(Box<Advance>),
+    Upgrade(Box<Upgrade>),
     /// A raise of the clock record to the time, or `None` after the binding confirmed it.
     Raise(Option<Duration>),
 }
@@ -757,6 +831,7 @@ impl Driver {
                 history: History::new(Mark::EMPTY),
                 stamp: Stamp { clock: 0, identity: 0 },
                 now: Reading::new(Duration::ZERO, None, crate::time::ReadingSource::Caller),
+                since: Instance(0),
                 nonce,
                 commits: 0,
                 mark_key: record::mark_key(),
@@ -798,11 +873,11 @@ impl Driver {
     }
 
     /// Starts the driver at `now`. The driver reads the installed instance and the replay floor. When the floor names
-    /// that instance, the driver joins it with no write, and its peers keep serving. Otherwise the store is new, it
-    /// lost its state, or an activation stopped before it finished: the driver activates a new instance, reconciles,
-    /// and resumes the recorded recovery. Then it settles the work that a crash of this driver cut, reserves its
-    /// counter, and serves. Call it at first, and after each crash. Never call it after a restore of the store: call
-    /// [`Driver::restore`].
+    /// that instance, or an upgrade named the next one, the driver joins it with no write, and its peers keep serving.
+    /// Otherwise the store is new, it lost its state, or an activation stopped before it finished: the driver activates a
+    /// new instance, reconciles, and resumes the recorded recovery. Then it settles the work that a crash of this driver
+    /// cut, reserves its counter, and serves. Call it at first, and after each crash. Never call it after a restore of the
+    /// store: call [`Driver::restore`].
     ///
     /// Cost class: [`Mutate`](crate::limits::Class::Mutate).
     pub fn start(&mut self, now: Reading) {
@@ -811,8 +886,8 @@ impl Driver {
 
     /// Restores the store at `now`, after the binding restored a snapshot: the driver activates a new instance, applies
     /// the journal after the mark of the snapshot, ends each record that lapses ([`Kind::lapses`]), such as each browser
-    /// session, completes each in-doubt consumption, and then serves. The new instance fences the commits of each peer,
-    /// which then join the restored store with a start.
+    /// session, completes each in-doubt consumption, and then serves. The new instance fences each peer. A peer joins the
+    /// restored store at its next write, and that commit conflicts, or its outcome is unknown.
     ///
     /// Cost class: [`Mutate`](crate::limits::Class::Mutate).
     ///
@@ -868,6 +943,29 @@ impl Driver {
         Ok(())
     }
 
+    /// Starts the driver at `now`, and gives the store the record forms of this release. Call it one time, when each
+    /// server of the store runs this release. Until then, the servers write the forms of the release before it, so its
+    /// servers serve beside them, and the operator can go back to it.
+    ///
+    /// The driver commits the change in the mark record and activates a new instance. Each server joins it at its next
+    /// write, writes the new forms, and refuses no request. A server of the release before then refuses each one. Then the
+    /// driver gives each stored record its new form, a page at a time, while the servers serve. Each record keeps its
+    /// version, so no session, credential, or grant ends. After a crash, call it again: it continues. A store with the
+    /// forms of this release gets a start alone.
+    ///
+    /// Cost class: [`Mutate`](crate::limits::Class::Mutate). Two starts, and one read of each record of the kinds with a
+    /// changed form.
+    pub fn upgrade(&mut self, now: Reading) {
+        self.start(now);
+        self.convert(true);
+    }
+
+    /// Completes an upgrade that stopped, or begins one when `begins` holds.
+    pub(crate) fn convert(&mut self, begins: bool) {
+        self.queue
+            .push_back(Job::new(None, Work::Upgrade(Box::new(Upgrade::new(begins)))));
+    }
+
     /// Refuses a request after a cut-over closed the store.
     fn open(&self) -> Result<(), Error> {
         (self.core.status != Status::Refused(Error::Closed)).ok_or(Error::Closed)
@@ -877,11 +975,8 @@ impl Driver {
         self.core.now = now;
         self.raise_clock(now);
         self.retire_queue();
-        self.queue.push_front(Job {
-            ticket: None,
-            cancelled: false,
-            work: Work::Start(Box::new(Start::new(begin))),
-        });
+        self.queue
+            .push_front(Job::new(None, Work::Start(Box::new(Start::new(begin)))));
     }
 
     /// A new activation admits new submissions. Only status reads carry over from the old queue.
@@ -905,7 +1000,7 @@ impl Driver {
                 }
                 false
             }
-            Work::Start(_) | Work::Advance(_) | Work::Raise(_) => false,
+            Work::Start(_) | Work::Advance(_) | Work::Upgrade(_) | Work::Raise(_) => false,
         });
     }
 
@@ -917,11 +1012,8 @@ impl Driver {
     /// Cost class: [`Mutate`](crate::limits::Class::Mutate).
     pub fn advance(&mut self, now: Reading) {
         self.core.now = now;
-        self.queue.push_back(Job {
-            ticket: None,
-            cancelled: false,
-            work: Work::Advance(Box::new(Advance::Begin)),
-        });
+        self.queue
+            .push_back(Job::new(None, Work::Advance(Box::new(Advance::Begin))));
     }
 
     /// Raises the clock record of a binding with a clock record ([`Clock::Record`](super::Clock::Record)) to the latest
@@ -998,8 +1090,8 @@ impl Driver {
 
     /// Submits the commit of `proposal`, with the anchors and the roles of `plan`. For an anchor change, the driver
     /// reserves the turn of each owner, checks the last anchor of each owner, writes the journal entries, commits,
-    /// writes the creation entry, releases the turns, and then answers with an [`Outcome`]. A queued proposal that
-    /// crosses a new start or restore returns [`Outcome::Unknown`] under its original identity.
+    /// writes the creation entry, releases the turns, and then answers with an [`Outcome`]. A proposal that waits when this
+    /// driver gets a new start or restore returns [`Outcome::Unknown`] under its original identity.
     ///
     /// Cost class: [`Mutate`](crate::limits::Class::Mutate).
     ///
@@ -1036,11 +1128,8 @@ impl Driver {
             .admit(submitted.proposal.as_ref().ok_or(Error::Binding)?)
             .map_err(|_| Error::RecordBytes)?;
         let ticket = self.ticket();
-        self.queue.push_back(Job {
-            ticket: Some(ticket),
-            cancelled: false,
-            work: Work::Commit(Box::new(submitted)),
-        });
+        self.queue
+            .push_back(Job::new(Some(ticket), Work::Commit(Box::new(submitted))));
         Ok(ticket)
     }
 
@@ -1057,17 +1146,14 @@ impl Driver {
         self.open().map_err(InDoubt)?;
         (self.queue.len() < QUEUE_MAX).ok_or(InDoubt(Error::Full))?;
         let ticket = self.ticket();
-        self.queue.push_back(Job {
-            ticket: Some(ticket),
-            cancelled: false,
-            work: Work::Lookup(Box::new(Looking::new(operation))),
-        });
+        self.queue
+            .push_back(Job::new(Some(ticket), Work::Lookup(Box::new(Looking::new(operation)))));
         Ok(ticket)
     }
 
     /// Recovers the operation of `handle` after a lost reply, at `now`. A retained receipt gives
-    /// [`Recovered::Committed`] after the creation entry of the operation is durable. With no receipt, in the instance
-    /// of the handle and within the outcome retention after its time, the driver closes the identity in one commit
+    /// [`Recovered::Committed`] after the creation entry of the operation is durable. With no receipt, no restore after the
+    /// instance of the handle, and a time within the outcome retention, the driver closes the identity in one commit
     /// that competes with the commit of the original operation, voids its entries, and gives [`Recovered::Fresh`]: the
     /// original never commits. A closed identity also gives [`Recovered::Fresh`]. Other evidence gives
     /// [`Recovered::Unknown`]. The driver never starts the fresh attempt.
@@ -1082,11 +1168,10 @@ impl Driver {
         self.open().map_err(InDoubt)?;
         (self.queue.len() < QUEUE_MAX).ok_or(InDoubt(Error::Full))?;
         let ticket = self.ticket();
-        self.queue.push_back(Job {
-            ticket: Some(ticket),
-            cancelled: false,
-            work: Work::Recover(Box::new(Recovering::new(handle, now))),
-        });
+        self.queue.push_back(Job::new(
+            Some(ticket),
+            Work::Recover(Box::new(Recovering::new(handle, now))),
+        ));
         Ok(ticket)
     }
 
@@ -1115,7 +1200,7 @@ impl Driver {
     /// Cost class: [`Parse`](crate::limits::Class::Parse).
     pub fn effect(&mut self) -> Option<Effect<'_>> {
         self.settle();
-        self.job.as_ref()?.work.effect(&self.core)
+        self.job.as_ref()?.effect(&self.core)
     }
 
     /// Gives the output of the last effect. [`Output::Failed`] is a crash: the driver stops until the next start.
@@ -1131,7 +1216,7 @@ impl Driver {
         let job = self.job.as_mut().ok_or(Error::Binding)?;
         if matches!(output, Output::Failed) {
             self.crash(Status::Down);
-        } else if let Err(error) = job.work.give(&mut self.core, output) {
+        } else if let Err(error) = job.give(&mut self.core, output) {
             self.crash(Status::Refused(error));
         }
         // The answer of an operation that ends with this output is ready at once.
@@ -1145,22 +1230,24 @@ impl Driver {
     }
 
     /// Ends the operation in progress with the crash `status`: a commit gets an unknown outcome, unless its outcome
-    /// was known before the crash. The next start settles the work of a commit that the crash cut.
+    /// was known before the crash. The next start settles the work of a commit that the crash cut. An operation that a
+    /// later instance refused goes on in that instance.
     fn crash(&mut self, status: Status) {
+        if status == Status::Refused(Error::Superseded) && self.job.as_mut().is_some_and(Job::rejoin) {
+            return;
+        }
         self.core.status = status;
         if let Some(job) = self.job.take() {
             let answer = match job.work {
                 Work::Commit(commit) => {
-                    if let Some(abandoned) = commit.abandoned(self.core.instance) {
-                        self.core.abandoned.push(abandoned);
-                    }
+                    self.core.abandoned.extend(commit.abandoned());
                     Some(Answer::Outcome(
                         commit.answer.unwrap_or(Outcome::Unknown(commit.operation)),
                     ))
                 }
                 Work::Lookup(_) => Some(Answer::Lookup(Lookup::Unknown)),
                 Work::Recover(_) => Some(Answer::Recovered(Recovered::Unknown)),
-                Work::Start(_) | Work::Advance(_) | Work::Raise(_) => None,
+                Work::Start(_) | Work::Advance(_) | Work::Upgrade(_) | Work::Raise(_) => None,
             };
             if let (Some(ticket), false, Some(answer)) = (job.ticket, job.cancelled, answer) {
                 self.answers.insert(ticket, answer);
@@ -1179,11 +1266,7 @@ impl Driver {
                 if self.core.status == Status::Serving
                     && let Some(latest) = self.core.raise.take()
                 {
-                    self.job = Some(Job {
-                        ticket: None,
-                        cancelled: false,
-                        work: Work::Raise(Some(latest)),
-                    });
+                    self.job = Some(Job::new(None, Work::Raise(Some(latest))));
                 }
                 let ready = match self.core.status {
                     Status::Serving => self.job.is_some() || !self.queue.is_empty(),
@@ -1205,7 +1288,7 @@ impl Driver {
             let Some(job) = self.job.as_mut() else {
                 return;
             };
-            match job.work.settle(&mut self.core) {
+            match job.settle(&mut self.core) {
                 Ok(None) => return,
                 Ok(Some(answer)) => {
                     let ended = self.job.take().map(|job| {
@@ -1218,22 +1301,16 @@ impl Driver {
                         self.answers.insert(ticket, answer);
                     }
                     if ended.is_some_and(|(_, _, start)| start) && self.core.journal {
-                        self.queue.push_front(Job {
-                            ticket: None,
-                            cancelled: false,
-                            work: Work::Advance(Box::new(Advance::Begin)),
-                        });
+                        self.queue
+                            .push_front(Job::new(None, Work::Advance(Box::new(Advance::Begin))));
                     }
                     if self.core.status == Status::Serving
                         && self.core.journal
                         && self.core.history.entries().len() >= self.core.advanced.saturating_add(ADVANCE_AT)
                         && !self.queue.iter().any(|job| matches!(job.work, Work::Advance(_)))
                     {
-                        self.queue.push_front(Job {
-                            ticket: None,
-                            cancelled: false,
-                            work: Work::Advance(Box::new(Advance::Begin)),
-                        });
+                        self.queue
+                            .push_front(Job::new(None, Work::Advance(Box::new(Advance::Begin))));
                     }
                 }
                 Err(error) => self.crash(Status::Refused(error)),
@@ -1253,6 +1330,7 @@ impl Work {
             Self::Lookup(lookup) => lookup.effect(core),
             Self::Recover(recover) => recover.effect(core),
             Self::Advance(advance) => advance.effect(core),
+            Self::Upgrade(upgrade) => upgrade.effect(core),
             Self::Raise(latest) => latest.map(Effect::RaiseClock),
         }
     }
@@ -1264,6 +1342,7 @@ impl Work {
             Self::Lookup(lookup) => lookup.give(core, output),
             Self::Recover(recover) => recover.give(core, output),
             Self::Advance(advance) => advance.give(core, output),
+            Self::Upgrade(upgrade) => upgrade.give(core, output),
             Self::Raise(latest) => {
                 let (Output::Raised(raise), Some(raised)) = (output, latest.take()) else {
                     return Err(Error::Binding);
@@ -1284,8 +1363,23 @@ impl Work {
             Self::Lookup(lookup) => lookup.settle(core),
             Self::Recover(recover) => recover.settle(core),
             Self::Advance(advance) => advance.settle(core),
+            Self::Upgrade(upgrade) => upgrade.settle(core),
             Self::Raise(latest) => Ok(latest.is_none().then_some(None)),
         }
+    }
+
+    /// Goes back to the step from which the work goes on in a later instance. Gives `false` for work that never does.
+    fn resume(&mut self) -> bool {
+        match self {
+            Self::Start(start) => return start.resume(),
+            Self::Commit(commit) => commit.resume(),
+            Self::Recover(recover) => recover.resume(),
+            Self::Advance(advance) => **advance = Advance::Begin,
+            Self::Upgrade(upgrade) => upgrade.resume(),
+            // No instance refuses a read or a raise.
+            Self::Lookup(_) | Self::Raise(_) => return false,
+        }
+        true
     }
 }
 

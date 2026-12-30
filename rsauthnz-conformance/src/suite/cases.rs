@@ -106,6 +106,26 @@ pub(super) async fn commit<S: Subject>(mut binding: S) -> Checked {
     ensure(
         committed(&mut binding, &second, instance).await? == Commit::Recorded(second.operation().clone()),
         "a second submission of a commit did not get its outcome record",
+    )?;
+
+    // A store that loses its state never upgrades, and each activation sets its floor again.
+    if binding.declaration().crash_loss == CrashLoss::Everything {
+        return Ok(());
+    }
+    // The reopen of a closed store writes the number of its instance in the replay floor, which keeps its version.
+    let mut run = Run::started(binding).await?;
+    let floor = replay_floor();
+    let before = Store::read(&mut run.binding, &floor).await.map_err(failed("read"))?;
+    run.driver.cut_over(now());
+    run.settle().await?;
+    run.driver.reopen(now());
+    run.settle().await?;
+    run.serving()?;
+    let after = Store::read(&mut run.binding, &floor).await.map_err(failed("read"))?;
+    let same = before.as_ref().map(|record| &record.version) == after.as_ref().map(|record| &record.version);
+    ensure(
+        same && before != after,
+        "a commit did not write a record at the version that the record has",
     )
 }
 
@@ -879,7 +899,8 @@ async fn ranged<S: Subject>(
     Ok(records.into_iter().map(|(key, _)| key).collect())
 }
 
-pub(super) async fn range<S: Subject>(mut binding: S) -> Checked {
+pub(super) async fn range<S: Subject>(make: &mut impl FnMut() -> S) -> Checked {
+    let mut binding = make();
     let instance = start(&mut binding).await?;
     // The administrator bindings of one authority, and the keys around its prefix: a shorter key before it, the binding
     // of the next authority, and a record of the next kind.
@@ -912,13 +933,14 @@ pub(super) async fn range<S: Subject>(mut binding: S) -> Checked {
         ranged(&mut binding, &prefix, Some(&before), NonZeroUsize::MAX).await? == inside,
         "a range read gave a record of another prefix",
     )?;
-    published(&mut binding, instance).await
+    published(make()).await
 }
 
 /// Each prefix that the core reads ([`Kind::prefix_bytes`]) holds two records. The next prefix of the same length holds
-/// one, unless the prefix is the whole kind. A range read of each prefix gives its two records and no other one. Only a
-/// commit writes the audit log, which has its own case.
-async fn published<S: Subject>(binding: &mut S, instance: Instance) -> Checked {
+/// one, unless the prefix is the whole kind. A range read of each prefix gives its two records and no other one, and a
+/// range read of the kind gives the records of both prefixes. Only a commit writes the audit log, which has its own case.
+async fn published<S: Subject>(mut binding: S) -> Checked {
+    let instance = start(&mut binding).await?;
     let mut build = Build::new("r-1");
     let mut expected = Vec::new();
     for kind in Kind::ALL {
@@ -930,21 +952,22 @@ async fn published<S: Subject>(binding: &mut S, instance: Instance) -> Checked {
             kind.key(&[&vec![fill; bytes.saturating_sub(1)][..], tail].concat())
                 .map_err(|_| "a published prefix is longer than a key")
         };
-        let inside = [named(b'p', b"a")?, named(b'p', b"b")?];
-        build = build.writes(&inside[0], 1).writes(&inside[1], 1);
+        let mut records = vec![named(b'p', b"a")?, named(b'p', b"b")?];
+        expected.push((named(b'p', b"")?, records.clone()));
         if bytes > 1 {
-            build = build.writes(&named(b'q', b"a")?, 1);
+            records.push(named(b'q', b"a")?);
+            expected.push((key(kind, ""), records.clone()));
         }
-        expected.push((named(b'p', b"")?, inside));
+        build = records.iter().fold(build, |build, key| build.writes(key, 1));
     }
     ensure(
-        committed(binding, &build.done(), instance).await? == Commit::Accepted,
+        committed(&mut binding, &build.done(), instance).await? == Commit::Accepted,
         "a commit whose dependencies hold refused",
     )?;
-    for (prefix, inside) in &expected {
+    for (prefix, records) in &expected {
         ensure(
-            ranged(binding, prefix, None, NonZeroUsize::MAX).await? == *inside,
-            "a range read of a published prefix did not give the records of that prefix alone",
+            ranged(&mut binding, prefix, None, NonZeroUsize::MAX).await? == *records,
+            "a range read of a published prefix, or of a whole kind, did not give its records alone in key order",
         )?;
     }
     Ok(())
@@ -1102,28 +1125,25 @@ pub(super) async fn fencing<S: Subject>(mut binding: S) -> Checked {
     peer.commit(proposal("f-peer"), Plan::default(), "the peer").await?;
 
     if journal {
-        // An activation fences each driver of the earlier instance at the primary store and at the journal.
-        let stale = proposal("f-stale");
-        let original = stale.operation().clone();
-        let in_flight = old.submit(stale, Plan::default())?;
+        // A restore fences each driver of the earlier instance at the primary store and at the journal. The driver joins
+        // the new instance, and it takes no decision of the earlier one there.
+        let in_flight = old.submit(proposal("f-stale"), Plan::default())?;
         old.until_commit("f-stale").await?;
         let end = Build::new("f-end").ends(&key(Kind::Credential, "f-first"), 1).done();
-        let ending = old.submit(end, Plan::default())?;
+        let queued = old.submit(end, Plan::default())?;
         peer.activate().await?;
         peer.serving()?;
         old.settle().await?;
         ensure(
-            old.driver.status() == Status::Refused(driver::Error::Superseded),
-            "a stale primary write kept its driver in service",
+            old.driver.instance() == peer.driver.instance(),
+            "a driver that a restore fenced did not join the new instance",
         )?;
-        ensure(
-            matches!(old.outcome(in_flight).await?, Outcome::Unknown(op) if op == original),
-            "a superseded driver lost the original operation identity",
-        )?;
-        ensure(
-            matches!(old.outcome(ending).await?, Outcome::Unknown(_)),
-            "a queued operation crossed an activation",
-        )?;
+        for ticket in [in_flight, queued] {
+            ensure(
+                matches!(old.outcome(ticket).await?, Outcome::Conflict),
+                "a commit crossed a restore",
+            )?;
+        }
 
         // The end entry of a driver of the earlier instance, delayed across a later activation, refuses.
         let mut late = Run::started(peer.binding.clone()).await?;

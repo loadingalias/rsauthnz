@@ -51,6 +51,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::cmp::Ordering;
 use core::fmt;
+use core::mem;
 use core::time::Duration;
 
 use rscrypto::{ChaCha20Rng, SecretVec};
@@ -242,7 +243,8 @@ impl Dependency {
 #[derive(Clone, PartialEq, Eq)]
 pub enum Change {
     /// Writes the record at `version`, with the record form `data`. The record is new when the proposal reads it as
-    /// absent. Otherwise `version` is later than the version that the proposal read.
+    /// absent. Otherwise `version` is later than the version that the proposal read, or the same version when an upgrade
+    /// gives the record a new form ([`Driver::upgrade`](crate::store::driver::Driver::upgrade)).
     Write {
         /// The record.
         key: Key,
@@ -502,6 +504,8 @@ pub struct Proposal {
     cost: Option<(Id<Unit>, u64)>,
     dependencies: Vec<Dependency>,
     changes: Vec<Change>,
+    /// The writes of `changes` with another record form in the release before this one, in that form.
+    earlier: Vec<Change>,
     /// The security events of the transition, which the audit record keeps ([`crate::event`]).
     pub(crate) events: Vec<Event>,
     /// The browser of the session of the person who acts, for the activity of the account
@@ -555,6 +559,7 @@ impl Proposal {
             cost: None,
             dependencies: Vec::new(),
             changes: Vec::new(),
+            earlier: Vec::new(),
             events: Vec::new(),
             client: None,
             decided: None,
@@ -781,6 +786,7 @@ impl Proposal {
             cost: None,
             dependencies: Vec::new(),
             changes: Vec::new(),
+            earlier: Vec::new(),
             events: Vec::new(),
             client: None,
             decided: None,
@@ -807,9 +813,10 @@ impl Proposal {
         });
     }
 
-    /// Adds a read of the decision past the limits of the proposal: the commit driver reads the dead-version record of
-    /// a new record of a key that can name a record again ([`Kind::Ended`]).
+    /// Adds a read of the decision past the limits of the proposal, in place of an earlier read of the record: the commit
+    /// driver reads the dead-version record of a new record of a key that can name a record again ([`Kind::Ended`]).
     pub(crate) fn depend(&mut self, dependency: Dependency) {
+        self.dependencies.retain(|earlier| !earlier.reads_same(&dependency));
         self.dependencies.push(dependency);
     }
 
@@ -822,6 +829,52 @@ impl Proposal {
             version,
             end: None,
             data: Box::default(),
+        });
+    }
+
+    /// Gives the last write the form `form` of its record in the release before this one ([`store::earlier`]).
+    pub(crate) fn earlier(&mut self, form: Box<[u8]>) {
+        let mut write = self.changes.last().cloned();
+        if let Some(Change::Write { data, .. }) = &mut write {
+            *data = form;
+        }
+        self.earlier.extend(write);
+    }
+
+    /// Writes each record in the form of the release before this one when `earlier` holds, for a store that has no upgrade
+    /// yet. Gives `earlier`, or `None` when no form of the writes changed.
+    pub(crate) fn lower(&mut self, earlier: bool) -> Option<bool> {
+        let writes = mem::take(&mut self.earlier);
+        let changed = !writes.is_empty();
+        for lower in writes.into_iter().filter(|_| earlier) {
+            if let Some(write) = self.changes.iter_mut().find(|change| change.key() == lower.key()) {
+                *write = lower;
+            }
+        }
+        changed.then_some(earlier)
+    }
+
+    /// Gives each write with a form of the release before this one its form of this release, after an upgrade began.
+    pub(crate) fn raise(&mut self) {
+        for change in &mut self.changes {
+            if let Change::Write { data, .. } = change
+                && let Some(form) = store::earlier::current(data, self.limits)
+            {
+                *data = form;
+            }
+        }
+    }
+
+    /// Adds the write of `data` in place of the record of `key` with the version `version` and the end `end`, which stay: the
+    /// record keeps its meaning, so each read of that version stays valid. The commit still reads the version.
+    pub(crate) fn rewrite(&mut self, key: Key, version: AuthorityVersion, end: Option<Duration>, data: Box<[u8]>) {
+        self.dependencies
+            .push(Dependency::Version(key.clone(), version.clone()));
+        self.changes.push(Change::Write {
+            key,
+            version,
+            end,
+            data,
         });
     }
 

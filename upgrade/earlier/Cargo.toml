@@ -1,0 +1,26 @@
+[package]
+name = "earlier"
+description = "The servers of the release before this one, for the evidence of an upgrade."
+edition.workspace = true
+license.workspace = true
+
+[lib]
+path = "../src/lib.rs"
+test = false
+doctest = false
+
+[features]
+default = ["tokio"]
+tokio = []
+
+[dependencies]
+http = "1.5"
+rsauthnz = { version = "=0.1.0", features = ["native-custody"] }
+rsauthnz-conformance = "=0.1.0"
+rsauthnz-http = "=0.1.0"
+rscrypto = { workspace = true, features = ["crc32", "siphash"] }
+rsnetwork.workspace = true
+rspostgres = { workspace = true, features = ["tokio"] }
+
+[lints]
+workspace = true

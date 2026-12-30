@@ -7,6 +7,7 @@ use alloc::vec::Vec;
 use core::mem;
 use core::time::Duration;
 
+use super::record::Forms;
 use super::turn::{self, Phase as TurnPhase, Turn};
 use super::{
     Abandoned, Answer, COUNTER, Committing, Core, Deciding, Effect, Error, Gathering, Handle, Lookup, Output, Owed,
@@ -15,7 +16,7 @@ use super::{
 };
 use crate::id::AuthorityVersion;
 use crate::store::journal::{self, Body, Mark};
-use crate::store::{Commit, outcome_of};
+use crate::store::{Commit, Instance, Record, outcome_of};
 use crate::time::Reading;
 use crate::transition::{CLOSED, Key, Operation, Receipt};
 
@@ -291,7 +292,7 @@ impl Settling {
                     Some(abandoned) => {
                         let phase = match &abandoned.turn {
                             Some(turn) => SettlePhase::Turn(Gathering::new(turn.keys.first().cloned())),
-                            None if abandoned.end == Some(core.instance) => {
+                            None if abandoned.end.is_some_and(|end| end >= core.since) => {
                                 SettlePhase::Outcome(Gathering::new([outcome_key(&abandoned.operation)]))
                             }
                             None => SettlePhase::Next,
@@ -438,8 +439,8 @@ impl Looking {
 // ---------------------------------------------------------------------------------------------------------------
 // The recovery after a lost reply.
 
-/// A recovery: the receipt after its creation entry, the closure of a missing operation in its instance and retention,
-/// or an unknown result.
+/// A recovery: the receipt after its creation entry, the closure of a missing operation that no restore can have lost and
+/// that is within its retention, or an unknown result.
 #[derive(Debug)]
 pub(super) struct Recovering {
     handle: Handle,
@@ -475,6 +476,10 @@ impl Recovering {
             again: false,
             phase: RecoverPhase::Outcome(Gathering::new([key])),
         }
+    }
+
+    pub(super) fn resume(&mut self) {
+        *self = Self::new(self.handle.clone(), self.now);
     }
 
     pub(super) fn effect<'a>(&'a self, core: &'a Core) -> Option<Effect<'a>> {
@@ -525,7 +530,7 @@ impl Recovering {
                             .now
                             .latest()
                             .is_ok_and(|latest| latest < self.handle.time.saturating_add(core.retention));
-                        if self.handle.instance == core.instance && covered && !self.again {
+                        if self.handle.instance >= core.since && covered && !self.again {
                             RecoverPhase::Close(Deciding::new(core.closure(&id)))
                         } else {
                             RecoverPhase::Done(Some(Recovered::Unknown))
@@ -669,12 +674,17 @@ impl Reserving {
 // The write of the shared mark record.
 
 /// A change of the mark record that several drivers write.
-#[derive(Clone, Copy, Debug)]
+#[derive(Debug)]
 pub(super) enum MarkChange {
     /// Move the mark forward to this mark.
     Advance(Mark),
     /// Reserve the identity of a start, for a binding with no journal.
     Reserve,
+    /// Begin the upgrade of the store, and name the next instance in this replay floor, which keeps its version: a decision
+    /// that read it stays valid.
+    Upgrade(Record),
+    /// End the upgrade: each record has a form of this release.
+    Upgraded,
 }
 
 /// Writes a change of the mark record at its version. A conflict reads the record that a peer wrote and applies the
@@ -753,8 +763,12 @@ impl MarkWrite {
                 MarkPhase::Read(gathering) => {
                     core.record = match gathering.get(&core.mark_key) {
                         None => record::State::default(),
-                        Some(record) => record::State::read(record, core.limits).ok_or(Error::Record)?,
+                        Some(record) => record::State::read(record, core.limits)?,
                     };
+                    if core.record.restore == Some(core.instance) {
+                        // This instance serves, so its recovery finished.
+                        core.record.restore = None;
+                    }
                     MarkPhase::Begin
                 }
                 MarkPhase::Floor(_) => MarkPhase::Done,
@@ -766,17 +780,36 @@ impl MarkWrite {
     /// Applies the change to the record of the driver, and gives its write, or the end when the record already holds
     /// the change.
     fn write(&mut self, core: &mut Core) -> Result<MarkPhase, Error> {
-        match self.change {
+        let mut action = record::MARK;
+        let mut floor = None;
+        match &self.change {
             MarkChange::Advance(mark) => {
                 if mark.sequence <= core.record.mark.sequence {
                     return Ok(MarkPhase::Done);
                 }
-                core.record.mark = mark;
+                core.record.mark = *mark;
             }
             MarkChange::Reserve => {
                 let floor = core.floor()?.checked_add(1).ok_or(Error::Overflow)?;
                 core.record.floors.insert(COUNTER, floor);
                 self.reserved = Some(floor);
+            }
+            MarkChange::Upgrade(record) => {
+                if core.record.forms != Forms::Earlier {
+                    return Ok(MarkPhase::Done);
+                }
+                core.record.forms = Forms::Mixed;
+                action = record::UPGRADE;
+                let mut next = record::Floor::read(&record.data).ok_or(Error::Record)?;
+                next.instance = Instance(core.instance.0.checked_add(1).ok_or(Error::Overflow)?);
+                floor = Some((record.clone(), next.form()));
+            }
+            MarkChange::Upgraded => {
+                if core.record.forms != Forms::Mixed {
+                    return Ok(MarkPhase::Done);
+                }
+                core.record.forms = Forms::Current;
+                action = record::UPGRADE;
             }
         }
         let journaled = written(core.history.state()?);
@@ -787,7 +820,11 @@ impl MarkWrite {
             .checked_add(1)
             .ok_or(Error::Overflow)?;
         let id = core.operation();
-        let proposal = core.record.write(id, core.now, core.limits).ok_or(Error::Record)?;
+        let written = core.record.write(action, id, core.now, core.limits);
+        let mut proposal = written.ok_or(Error::Record)?;
+        if let Some((record, form)) = floor {
+            proposal.rewrite(core.floor_key.clone(), record.version, record.end, form);
+        }
         Ok(MarkPhase::Write(Deciding::new(proposal)))
     }
 }

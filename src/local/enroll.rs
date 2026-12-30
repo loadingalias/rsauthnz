@@ -29,7 +29,7 @@ use core::time::Duration;
 
 use rscrypto::ChaCha20Rng;
 
-use super::{Authority, CLI_LIFETIME, Error, Failure, Offer, Reissue, cli, read};
+use super::{Authority, Cli, Error, Failure, Offer, Reissue, read};
 use crate::account::{
     Fresh,
     generation::{Epoch, Revision},
@@ -38,8 +38,8 @@ use crate::agent::{ATTEMPTS_MAX, Checked, DeviceCode, Loopback, RedirectCode, Us
 use crate::cbor::{self, Value};
 use crate::clear::cleared;
 use crate::cli as calls;
-use crate::cose::{self, PublicKey};
-use crate::credential::{Claims, Draft, Serial, Subject, Unsigned};
+use crate::cose;
+use crate::credential::{Draft, Serial};
 use crate::crypto;
 use crate::id::{Authority as AuthorityKind, AuthorityVersion, Human, Id};
 use crate::limits::SignatureBudget;
@@ -63,7 +63,9 @@ pub const ACCOUNT_CLIS_MAX: usize = 16;
 
 /// The first item of each CBOR form of this module. The number changes with the form.
 const REQUEST_FORM: &str = "rsauthnz.local.enrollment.5";
-const ACCOUNT_FORM: &str = "rsauthnz.local.cli.4";
+pub(crate) const ACCOUNT_FORM: &str = "rsauthnz.local.cli.5";
+/// The first item of the key of a CLI binding. It keeps its number, so each binding keeps its key.
+const ACCOUNT_KEY: &str = "rsauthnz.local.cli.4";
 /// The actions of the audit records.
 const ENROLL: &str = "cli.enroll";
 const CHECK: &str = "cli.code";
@@ -119,12 +121,10 @@ pub struct Finish<'a> {
     request: (Key, Record),
     account: Id<Human>,
     serial: Serial,
-    holder: [u8; 32],
+    cli: Cli,
     name: String,
     capacity: Capacity,
     epoch: Epoch,
-    /// The end of the CLI credential, in whole seconds.
-    expires: u64,
     now: Reading,
 }
 
@@ -139,10 +139,10 @@ impl Finish<'_> {
 
     /// Verifies `signature` with the issuer key, and gives the proposal of the finish and its plan. The commit
     /// consumes the request, writes the issuance record of the credential, and binds the key of the CLI to the
-    /// account. The binding keeps the credential without its signature, and it ends with the credential. The plan names
-    /// the binding as a CLI anchor of the account ([`Role::Cli`]), so the consumption entry of the restore journal
-    /// records the transition, and a restore completes it when it is in doubt. Its deadline is the end of the request.
-    /// Only the receipt of the accepted commit gives the credential. Choose `operation`, and keep it for a lookup.
+    /// account. The binding ends with the credential. The plan names the binding as a CLI anchor of the account
+    /// ([`Role::Cli`]), so the consumption entry of the restore journal records the transition, and a restore completes
+    /// it when it is in doubt. Its deadline is the end of the request. Only the receipt of the accepted commit gives
+    /// the credential. Choose `operation`, and keep it for a lookup.
     ///
     /// Cost class: [`Verify`](crate::limits::Class::Verify).
     ///
@@ -154,21 +154,15 @@ impl Finish<'_> {
         let authority = self.authority;
         let (request, record) = self.request;
         let end = record.end.ok_or(Error::Record)?;
-        let form = Value::Array(vec![Value::Bytes(request.as_bytes()), Value::Bytes(&self.holder)]);
+        let form = Value::Array(vec![Value::Bytes(request.as_bytes()), Value::Bytes(&self.cli.holder)]);
         let mut proposal = authority.proposal(operation, &self.account, BIND, form, self.now)?;
         proposal.read(self.epoch.dependency())?;
         proposal.end(request, record.version)?;
         proposal.until(end);
         self.draft.record(&mut proposal)?;
         let key = authority.account_binding(&self.account, self.serial);
-        let data = authority.account_form(&self.epoch, self.expires, &self.holder, self.draft.unsigned());
-        proposal.write(
-            key.clone(),
-            None,
-            authority.version(&self.serial.0.to_bytes()),
-            Some(Duration::from_secs(self.expires)),
-            data,
-        )?;
+        let form = (ACCOUNT_FORM, self.epoch.form());
+        authority.bind(&mut proposal, (key.clone(), self.serial), form, &self.cli, &self.draft)?;
         let credential = self
             .draft
             .finish(signature, &mut SignatureBudget::new(&authority.limits))?;
@@ -181,9 +175,9 @@ impl Finish<'_> {
         let prefix = devices_prefix(&authority.id, &self.account, &self.epoch);
         let device = Device {
             serial: self.serial,
-            fingerprint: self.holder,
+            fingerprint: self.cli.holder,
             name: self.name,
-            expires: Duration::from_secs(self.expires),
+            expires: Duration::from_secs(self.cli.expires),
         };
         let key = device_key(&prefix, device.serial);
         proposal.write(
@@ -295,9 +289,9 @@ struct Capacity {
 }
 
 /// The key of the CLI binding of `account` under `authority`: [`Kind::Credential`] with the SHA-256 digest of the
-/// canonical CBOR form `[ACCOUNT_FORM, authority, account]`, then the bytes `serial` of the serial of its credential.
+/// canonical CBOR form `[ACCOUNT_KEY, authority, account]`, then the bytes `serial` of the serial of its credential.
 pub(crate) fn binding_key(authority: &Id<AuthorityKind>, account: &Id<Human>, serial: &[u8]) -> Key {
-    let prefix = Kind::Credential.form_key([Value::Text(ACCOUNT_FORM), authority.to_cbor(), account.to_cbor()]);
+    let prefix = Kind::Credential.form_key([Value::Text(ACCOUNT_KEY), authority.to_cbor(), account.to_cbor()]);
     Key::new(&[prefix.as_bytes(), serial].concat()).expect("a key of at most 49 bytes is valid")
 }
 
@@ -317,17 +311,10 @@ fn device_key(prefix: &Key, serial: Serial) -> Key {
     Key::new(&[prefix.as_bytes(), &serial.0.to_bytes()].concat()).expect("a device key has at most 49 bytes")
 }
 
-/// A CLI binding holds its account revision, expiry, holder digest, and credential
-/// without its signature.
+/// A CLI binding: its account revision and its CLI credential.
 pub(super) struct Account {
     pub(super) epoch: Epoch,
-    /// The key ID of the issuer key that signed the credential of the binding: the current key, or a key that a
-    /// rotation replaced.
-    kid: [u8; 32],
-    expires: u64,
-    holder: [u8; 32],
-    pub(super) protected: Vec<u8>,
-    pub(super) payload: Vec<u8>,
+    pub(super) cli: Cli,
 }
 
 impl Authority {
@@ -582,27 +569,17 @@ impl Authority {
         } = pending.approved.ok_or(Error::Waiting)?;
         (&approved == account).ok_or(Error::Account)?;
         let capacity = self.capacity(store, account, &epoch, now).await?;
-        let expires = now.estimate().checked_add(CLI_LIFETIME).ok_or(TimeError::Overflow)?;
-        let claims = Claims::new(
-            self.id.clone(),
-            self.grant.origin.clone(),
-            Subject::Human(account.clone()),
-            cli(),
-            serial,
-            expires,
-        );
-        let draft = Draft::credential(&self.key, &claims, Some(PublicKey::MlDsa65EcdsaP256(holder)), now)?;
+        let cli = self.issued(holder, now)?;
         Ok(Finish {
             authority: self,
-            draft,
+            draft: self.draft(account, serial, holder, &cli)?,
             request: (key, record),
             account: account.clone(),
             serial,
-            holder: cose::fingerprint(holder),
+            cli,
             epoch,
             name: pending.name,
             capacity,
-            expires: expires.as_secs(),
             now,
         })
     }
@@ -628,11 +605,9 @@ impl Authority {
         now: Reading,
     ) -> Result<Reissue, Failure<S::Error>> {
         let (_, _, held) = self.account_bound(store, &id.account, id.serial, holder, now).await?;
-        (held.kid == *self.key.kid()).ok_or(Error::Issuer)?;
-        Ok(Reissue {
-            unsigned: Unsigned::from_parts(self.key.clone(), &held.protected, &held.payload),
-            limits: self.limits,
-        })
+        (held.cli.kid == *self.key.kid()).ok_or(Error::Issuer)?;
+        self.reissue(&id.account, id.serial, holder, &held.cli)
+            .map_err(Failure::Refused)
     }
 
     /// The challenge for the next call of the binding `id` with the `cnf` key `holder`, as
@@ -951,7 +926,7 @@ impl Authority {
         let key = self.account_binding(account, serial);
         let record = read(store, &key).await?.ok_or(Error::NotEnrolled)?;
         let held = self.decode_account(&record)?;
-        (held.holder == cose::fingerprint(holder) && now.latest()? < Duration::from_secs(held.expires))
+        (held.cli.holder == cose::fingerprint(holder) && now.latest()? < Duration::from_secs(held.cli.expires))
             .ok_or(Error::NotEnrolled)?;
         Self::check_epoch(store, &held.epoch).await?;
         Ok((key, record, held))
@@ -964,62 +939,11 @@ impl Authority {
         Ok(())
     }
 
-    /// The record form of a CLI binding of an account: `[ACCOUNT_FORM, owner, origin, issuer, kid, expires, holder,
-    /// epoch, protected, payload]`, as the form of an administrator binding names them.
-    pub(super) fn account_form(
-        &self,
-        epoch: &Epoch,
-        expires: u64,
-        holder: &[u8; 32],
-        unsigned: &Unsigned,
-    ) -> Box<[u8]> {
-        cbor::form([
-            Value::Text(ACCOUNT_FORM),
-            self.grant.owner.to_cbor(),
-            self.grant.origin.to_cbor(),
-            Value::Bytes(&self.issuer.id().to_bytes()),
-            Value::Bytes(self.key.kid()),
-            Value::Unsigned(expires),
-            Value::Bytes(holder),
-            epoch.form(),
-            Value::Bytes(unsigned.protected()),
-            Value::Bytes(unsigned.payload()),
-        ])
-    }
-
     /// The CLI binding of the record `record`, after a check that the grant of the authority bound it. A rotation of the
     /// issuer key keeps each binding of an earlier key: its credential verifies while the profile of the authority
     /// holds that key ([`Authority::with_key`]), and then the CLI enrolls again.
     pub(super) fn decode_account(&self, record: &Record) -> Result<Account, Error> {
-        let value = cbor::decode(&record.data, self.limits).map_err(|_| Error::Record)?;
-        let Value::Array(items) = &value else {
-            return Err(Error::Record);
-        };
-        let [
-            Value::Text(ACCOUNT_FORM),
-            owner,
-            origin,
-            Value::Bytes(_),
-            Value::Bytes(kid),
-            Value::Unsigned(expires),
-            Value::Bytes(holder),
-            epoch,
-            Value::Bytes(protected),
-            Value::Bytes(payload),
-        ] = items.as_slice()
-        else {
-            return Err(Error::Record);
-        };
-        let owner = Id::<Human>::from_cbor(owner).map_err(|_| Error::Record)?;
-        let origin = Id::from_cbor(origin).map_err(|_| Error::Record)?;
-        (owner == self.grant.owner && origin == self.grant.origin).ok_or(Error::Grant)?;
-        Ok(Account {
-            epoch: Epoch::parse(epoch).ok_or(Error::Record)?,
-            kid: (*kid).try_into().map_err(|_| Error::Record)?,
-            expires: *expires,
-            holder: (*holder).try_into().map_err(|_| Error::Record)?,
-            protected: protected.to_vec(),
-            payload: payload.to_vec(),
-        })
+        let (epoch, cli) = self.bound_cli(record, Epoch::parse)?;
+        Ok(Account { epoch, cli })
     }
 }

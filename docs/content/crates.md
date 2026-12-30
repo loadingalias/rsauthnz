@@ -1,7 +1,7 @@
 # Choose the crates
 
-**Do not use them in production.** No independent audit covers them, and each minor version before 1.0 can change the API. A
-release with another form of the stored records refuses your store, and leaves it as it is.
+**Do not use them in production.** No independent audit covers them, and each minor version before 1.0 can change the API. Each
+release reads the store of the release before it, and you [upgrade a site](upgrade.md) while it serves.
 
 | Crate | What it gives |
 | --- | --- |

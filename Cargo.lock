@@ -58,8 +58,8 @@ dependencies = [
 name = "bench"
 version = "0.0.0"
 dependencies = [
- "rsauthnz",
- "rsauthnz-conformance",
+ "rsauthnz 0.1.0",
+ "rsauthnz-conformance 0.1.0",
  "rsauthnz-policy",
  "rscodec",
  "rscrypto",
@@ -71,6 +71,19 @@ name = "bytes"
 version = "1.12.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "fc652a48c352aef3ea3aed32080501cf3ef6ed5da78602a020c991775b0aff04"
+
+[[package]]
+name = "earlier"
+version = "0.0.0"
+dependencies = [
+ "http",
+ "rsauthnz 0.1.0 (registry+https://github.com/rust-lang/crates.io-index)",
+ "rsauthnz-conformance 0.1.0 (registry+https://github.com/rust-lang/crates.io-index)",
+ "rsauthnz-http 0.1.0 (registry+https://github.com/rust-lang/crates.io-index)",
+ "rscrypto",
+ "rsnetwork",
+ "rspostgres",
+]
 
 [[package]]
 name = "equivalent"
@@ -299,9 +312,9 @@ dependencies = [
  "h2",
  "http",
  "rsasync",
- "rsauthnz",
- "rsauthnz-conformance",
- "rsauthnz-http",
+ "rsauthnz 0.1.0",
+ "rsauthnz-conformance 0.1.0",
+ "rsauthnz-http 0.1.0",
  "rsauthnz-rsnetwork",
  "rscodec",
  "rscrypto",
@@ -318,9 +331,9 @@ dependencies = [
  "bytes",
  "h2",
  "http",
- "rsauthnz",
- "rsauthnz-conformance",
- "rsauthnz-http",
+ "rsauthnz 0.1.0",
+ "rsauthnz-conformance 0.1.0",
+ "rsauthnz-http 0.1.0",
  "rscodec",
  "rscrypto",
  "tokio",
@@ -343,9 +356,9 @@ dependencies = [
  "h2",
  "http",
  "rsasync",
- "rsauthnz",
- "rsauthnz-conformance",
- "rsauthnz-http",
+ "rsauthnz 0.1.0",
+ "rsauthnz-conformance 0.1.0",
+ "rsauthnz-http 0.1.0",
  "rscodec",
  "rscrypto",
  "tokio",
@@ -379,9 +392,9 @@ version = "0.0.0"
 dependencies = [
  "axum",
  "rsasync",
- "rsauthnz",
- "rsauthnz-conformance",
- "rsauthnz-http",
+ "rsauthnz 0.1.0",
+ "rsauthnz-conformance 0.1.0",
+ "rsauthnz-http 0.1.0",
  "tokio",
 ]
 
@@ -401,26 +414,47 @@ source = "git+https://github.com/loadingalias/rsasync?branch=main#a7f545b76b25ec
 dependencies = [
  "rscrypto",
  "rssocket",
- "rstypes",
+ "rstypes 0.1.1 (git+https://github.com/loadingalias/rsasync?branch=main)",
 ]
 
 [[package]]
 name = "rsauthnz"
 version = "0.1.0"
 dependencies = [
- "rsauthnz-conformance",
+ "rsauthnz-conformance 0.1.0",
  "rscodec",
  "rscrypto",
  "rscrypto-rustls",
- "rstypes",
+ "rstypes 0.1.1 (git+https://github.com/loadingalias/rsasync?branch=main)",
  "rustls",
+]
+
+[[package]]
+name = "rsauthnz"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3452c62701a25d83b69756f4085dc37c486401c293f80c016333a60de6a02176"
+dependencies = [
+ "rscodec",
+ "rscrypto",
+ "rstypes 0.1.1 (registry+https://github.com/rust-lang/crates.io-index)",
 ]
 
 [[package]]
 name = "rsauthnz-conformance"
 version = "0.1.0"
 dependencies = [
- "rsauthnz",
+ "rsauthnz 0.1.0",
+ "rscrypto",
+]
+
+[[package]]
+name = "rsauthnz-conformance"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e4929164e67caf5491697427274259bce3923644874ef3e0ece42f87e81cd35e"
+dependencies = [
+ "rsauthnz 0.1.0 (registry+https://github.com/rust-lang/crates.io-index)",
  "rscrypto",
 ]
 
@@ -429,9 +463,9 @@ name = "rsauthnz-guides"
 version = "0.0.0"
 dependencies = [
  "http",
- "rsauthnz",
- "rsauthnz-conformance",
- "rsauthnz-http",
+ "rsauthnz 0.1.0",
+ "rsauthnz-conformance 0.1.0",
+ "rsauthnz-http 0.1.0",
  "rsauthnz-policy",
  "rsauthnz-postgres",
  "rsauthnz-rsnetwork",
@@ -444,9 +478,21 @@ name = "rsauthnz-http"
 version = "0.1.0"
 dependencies = [
  "http",
- "rsauthnz",
- "rsauthnz-conformance",
+ "rsauthnz 0.1.0",
+ "rsauthnz-conformance 0.1.0",
  "rsauthnz-policy",
+ "rscodec",
+ "rscrypto",
+]
+
+[[package]]
+name = "rsauthnz-http"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "291802a1e1510c6c1263a8c5309ae356c52121410af5f26a191ac77c00f025cc"
+dependencies = [
+ "http",
+ "rsauthnz 0.1.0 (registry+https://github.com/rust-lang/crates.io-index)",
  "rscodec",
  "rscrypto",
 ]
@@ -455,16 +501,16 @@ dependencies = [
 name = "rsauthnz-policy"
 version = "0.1.0"
 dependencies = [
- "rsauthnz",
- "rsauthnz-conformance",
+ "rsauthnz 0.1.0",
+ "rsauthnz-conformance 0.1.0",
 ]
 
 [[package]]
 name = "rsauthnz-portable"
 version = "0.0.0"
 dependencies = [
- "rsauthnz",
- "rsauthnz-conformance",
+ "rsauthnz 0.1.0",
+ "rsauthnz-conformance 0.1.0",
  "rscodec",
  "rscrypto",
 ]
@@ -473,8 +519,8 @@ dependencies = [
 name = "rsauthnz-postgres"
 version = "0.1.0"
 dependencies = [
- "rsauthnz",
- "rsauthnz-conformance",
+ "rsauthnz 0.1.0",
+ "rsauthnz-conformance 0.1.0",
  "rscodec",
  "rscrypto",
  "rsnetwork",
@@ -487,8 +533,8 @@ name = "rsauthnz-rsnetwork"
 version = "0.1.0"
 dependencies = [
  "rsasync",
- "rsauthnz",
- "rsauthnz-conformance",
+ "rsauthnz 0.1.0",
+ "rsauthnz-conformance 0.1.0",
  "rscrypto",
  "rsnetwork",
  "rsnetwork-rsasync",
@@ -533,7 +579,7 @@ dependencies = [
  "rscrypto",
  "rscrypto-rustls",
  "rssocket",
- "rstypes",
+ "rstypes 0.1.1 (git+https://github.com/loadingalias/rsasync?branch=main)",
  "rustls",
 ]
 
@@ -573,6 +619,12 @@ dependencies = [
 name = "rssocket"
 version = "0.1.0"
 source = "git+https://github.com/loadingalias/rsasync?branch=main#a7f545b76b25ec27fb9fb94e0e5d8b8c7c2fbabf"
+
+[[package]]
+name = "rstypes"
+version = "0.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "38c6066d06f6aa2bc345bdae934907d4d7f29c92ca2364056fbdce0ebf833584"
 
 [[package]]
 name = "rstypes"
@@ -666,8 +718,8 @@ dependencies = [
 name = "storage-binding"
 version = "0.0.0"
 dependencies = [
- "rsauthnz",
- "rsauthnz-conformance",
+ "rsauthnz 0.1.0",
+ "rsauthnz-conformance 0.1.0",
  "rscodec",
  "rscrypto",
 ]
@@ -795,6 +847,22 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8ecb6da28b8a351d773b68d5825ac39017e680750f980f3a1a85cd8dd28a47c1"
 
 [[package]]
+name = "upgrade"
+version = "0.0.0"
+dependencies = [
+ "earlier",
+ "http",
+ "rsauthnz 0.1.0",
+ "rsauthnz-conformance 0.1.0",
+ "rsauthnz-http 0.1.0",
+ "rscodec",
+ "rscrypto",
+ "rsnetwork",
+ "rspostgres",
+ "tokio",
+]
+
+[[package]]
 name = "wasi"
 version = "0.11.1+wasi-snapshot-preview1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -808,9 +876,9 @@ dependencies = [
  "h2",
  "http",
  "rsasync",
- "rsauthnz",
- "rsauthnz-conformance",
- "rsauthnz-http",
+ "rsauthnz 0.1.0",
+ "rsauthnz-conformance 0.1.0",
+ "rsauthnz-http 0.1.0",
  "rscodec",
  "rscrypto",
  "tokio",

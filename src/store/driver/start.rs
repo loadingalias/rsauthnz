@@ -7,6 +7,7 @@ use core::mem;
 use core::time::Duration;
 
 use super::help::{Reserving, Settling};
+use super::record::Forms;
 use super::{
     Committing, Core, Effect, Error, Fetching, Gathering, Listing, Output, Owed, Pending, Refreshing, Scanning,
     Settled, Status, Writing, record, release, written,
@@ -14,7 +15,7 @@ use super::{
 use crate::event::Type;
 use crate::id::AuthorityVersion;
 use crate::store::journal::{self, Body, History, Mark, Reads};
-use crate::store::{Commit, Expiry, Instance, Kind, Record, Sequence, ended_key, prefix};
+use crate::store::{Commit, Expiry, Instance, Kind, Record, Sequence, earlier, ended_key, prefix};
 use crate::transition::{Change, Dependency, Key, Operation, OperationId, Proposal};
 
 /// The most pages of candidates in a row whose removal removes no record, while a restore ends the records of a kind.
@@ -24,7 +25,13 @@ const STALE_PAGES: u32 = 64;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Begin {
+    /// A join of the instance that serves, or the activation of a new one.
     Start,
+    /// A join only, for work that a later instance refused. The reading of the work can be older than a signature that a
+    /// peer accepted, so this start sets no replay floor.
+    Join,
+    /// A start that takes the instance which an upgrade named.
+    Upgrade,
     Restore,
     /// The cut-over of an export: an activation that ends with the store closed.
     CutOver,
@@ -44,6 +51,8 @@ pub(super) struct Start {
     begin: Begin,
     /// The replay floor names the installed instance, so the start joins it.
     joining: bool,
+    /// The anchors of the journal that the last reads of a join did not find.
+    missing: Vec<Key>,
     phase: StartPhase,
     /// The journal intents that the store holds.
     owed: Vec<Owed>,
@@ -53,6 +62,8 @@ pub(super) struct Start {
     activation: Option<journal::Activation>,
     /// The replay floor that the store holds.
     floor: Option<record::Floor>,
+    /// The number that the next instance is above.
+    after: Instance,
 }
 
 #[derive(Debug)]
@@ -67,6 +78,8 @@ enum StartPhase {
     Mark,
     /// The journal after the mark.
     Journal(Refreshing),
+    /// The anchors that the journal created, which a store state of a restore can lack, for a join.
+    Anchors(Gathering),
     /// The journal intents.
     Intents(Scanning),
     /// The reads of the store state.
@@ -134,15 +147,26 @@ impl Start {
         Self {
             begin,
             joining: false,
+            missing: Vec::new(),
             phase: match begin {
-                Begin::Start => StartPhase::Installed,
+                Begin::Start | Begin::Join | Begin::Upgrade => StartPhase::Installed,
                 Begin::Restore | Begin::CutOver | Begin::Reopen | Begin::Import { .. } => StartPhase::Instance,
             },
             owed: Vec::new(),
             reads: Reads::default(),
             activation: None,
             floor: None,
+            after: match begin {
+                Begin::Import { source, .. } => source,
+                _ => Instance(0),
+            },
         }
+    }
+
+    /// Leaves the work to the start in the instance that superseded this one. Gives `false` for each other activation.
+    pub(super) fn resume(&mut self) -> bool {
+        self.phase = StartPhase::Done;
+        self.begin == Begin::Start
     }
 
     /// Whether the start activates an import.
@@ -153,11 +177,8 @@ impl Start {
     pub(super) fn effect<'a>(&'a self, core: &'a Core) -> Option<Effect<'a>> {
         match &self.phase {
             StartPhase::Installed => Some(Effect::Instance),
-            StartPhase::Admission(gathering) => gathering.effect(),
-            StartPhase::Instance => Some(Effect::Start(match self.begin {
-                Begin::Import { source, .. } => source,
-                _ => Instance(0),
-            })),
+            StartPhase::Admission(gathering) | StartPhase::Anchors(gathering) => gathering.effect(),
+            StartPhase::Instance => Some(Effect::Start(self.after)),
             StartPhase::Mark => Some(Effect::Read(&core.mark_key)),
             StartPhase::Journal(refreshing) => refreshing.effect(core),
             StartPhase::Intents(scanning) => scanning.effect(),
@@ -200,7 +221,7 @@ impl Start {
                 };
                 Ok(())
             }
-            StartPhase::Admission(gathering) => gathering.give(output),
+            StartPhase::Admission(gathering) | StartPhase::Anchors(gathering) => gathering.give(output),
             StartPhase::Instance => {
                 let Output::Started(instance) = output else {
                     return Err(Error::Binding);
@@ -216,16 +237,16 @@ impl Start {
                 };
                 core.record = match record {
                     None => record::State::default(),
-                    Some(record) => record::State::read(&record, core.limits).ok_or(Error::Record)?,
+                    Some(record) => record::State::read(&record, core.limits)?,
                 };
                 // A start of a closed store refuses before it writes, so the export reads a store that no write
                 // changes. The final mark of a reopen or an import opens the store ([`Start::close`]).
                 match (self.begin, core.record.closed) {
-                    (Begin::Start, Some(_)) => return Err(Error::Closed),
+                    (Begin::Start | Begin::Join | Begin::Upgrade, Some(_)) => return Err(Error::Closed),
                     (Begin::Import { mark, .. }, closed) => {
                         (closed.is_some() && core.record.mark == mark).ok_or(Error::Record)?;
                     }
-                    (Begin::Start | Begin::Restore | Begin::CutOver | Begin::Reopen, _) => {}
+                    _ => {}
                 }
                 if self.joining && core.record.restore == Some(core.instance) {
                     // The replay floor names the restore instance, so its recovery finished.
@@ -289,22 +310,47 @@ impl Start {
                         .get(&core.floor_key)
                         .map(|record| record::Floor::read(&record.data).ok_or(Error::Record))
                         .transpose()?;
-                    if floor.is_some_and(|floor| floor.instance == core.instance) {
-                        self.joining = true;
-                        StartPhase::Mark
-                    } else {
-                        StartPhase::Instance
+                    match floor.filter(|floor| floor.serves(core.instance)) {
+                        Some(floor) if floor.instance == core.instance || self.begin != Begin::Upgrade => {
+                            core.since = floor.since;
+                            self.joining = true;
+                            StartPhase::Mark
+                        }
+                        // A peer activates the installed instance, or it stopped before the end.
+                        _ if self.begin == Begin::Join => return Err(Error::Superseded),
+                        _ => StartPhase::Instance,
                     }
                 }
                 StartPhase::Journal(_) if self.joining => {
-                    // The anchors with no end that the journal created, which a store state of a restore can lack.
+                    // A crash loses no commit, so a journal that shows a commit that the store lacks shows a restore. A
+                    // peer can commit between two reads: it writes the mark record before its floor entry, and the end
+                    // entry of an anchor before the commit that ends it. So a later read of the record shows each write,
+                    // and a later read of the journal shows the end of each anchor that the store lacked.
                     let state = core.history.state()?;
-                    let keys: Vec<Key> = state
-                        .anchors()
-                        .filter(|anchor| anchor.end.is_none())
-                        .map(|anchor| anchor.key.clone())
-                        .collect();
-                    StartPhase::Reads(Fetching::new(keys, []))
+                    let mut keys = Vec::new();
+                    if written(state) > core.record.written {
+                        keys.push(core.mark_key.clone());
+                    }
+                    for anchor in state.anchors().filter(|anchor| anchor.end.is_none()) {
+                        if !state.ends(&anchor.key, &anchor.version)? {
+                            (!self.missing.contains(&anchor.key)).ok_or(Error::Restored)?;
+                            keys.push(anchor.key.clone());
+                        }
+                    }
+                    StartPhase::Anchors(Gathering::new(keys))
+                }
+                StartPhase::Anchors(gathering) => {
+                    if let Some(record) = gathering.get(&core.mark_key) {
+                        core.record.written = record::State::read(record, core.limits)?.written;
+                    }
+                    (written(core.history.state()?) <= core.record.written).ok_or(Error::Restored)?;
+                    let missing = gathering.records.into_iter().filter(|(_, record)| record.is_none());
+                    self.missing = missing.map(|(key, _)| key).collect();
+                    if self.missing.is_empty() {
+                        StartPhase::Settle(Box::new(Settling::new(mem::take(&mut core.abandoned))))
+                    } else {
+                        StartPhase::Journal(Refreshing::default())
+                    }
                 }
                 StartPhase::Journal(_) => {
                     if let Begin::Import { head, .. } = self.begin {
@@ -321,12 +367,6 @@ impl Start {
                 StartPhase::Intents(scanning) => {
                     self.owed = scanning.owed;
                     StartPhase::Reads(self.reading(core))
-                }
-                StartPhase::Reads(reading) if self.joining => {
-                    // A crash loses no commit, so a journal that shows a commit that the store lacks shows a restore.
-                    self.reads = reading.reads;
-                    self.check(core)?;
-                    StartPhase::Settle(Box::new(Settling::new(mem::take(&mut core.abandoned))))
                 }
                 StartPhase::Reads(reading) => {
                     self.reads = reading.reads;
@@ -397,6 +437,17 @@ impl Start {
 
     /// Reconcile, start a restore, or resume the recorded one.
     fn prepare(&mut self, core: &mut Core) -> Result<StartPhase, Error> {
+        // An upgrade names the next instance before its start, so peers can serve in this one: a start joins them. Each
+        // other activation works alone, so it takes the number after the floor.
+        if let Some(floor) = self.floor.filter(|floor| floor.instance >= core.instance) {
+            self.after = floor.instance;
+            let joins = matches!(self.begin, Begin::Start | Begin::Upgrade) && floor.instance == core.instance;
+            return Ok(if joins {
+                StartPhase::Installed
+            } else {
+                StartPhase::Instance
+            });
+        }
         if core.record.restore == self.floor.map(|floor| floor.instance) {
             core.record.restore = None;
         }
@@ -412,6 +463,15 @@ impl Start {
             }
         }
         let activation = journal::restore(&core.history, &self.reads)?;
+        // A snapshot from the other side of an upgrade than its journal gets anchors in both forms.
+        let completed = activation
+            .completions
+            .iter()
+            .flat_map(|completion| &completion.consumption.anchors);
+        let mut created = activation.anchors.iter().chain(completed);
+        if created.any(|anchor| earlier::forms(&anchor.data).is_some_and(|forms| forms != core.record.forms)) {
+            core.record.forms = Forms::Mixed;
+        }
         let owed = activation.completions.iter().map(|completion| completion.sequence);
         let owed = owed.collect();
         self.activation = Some(activation);
@@ -603,7 +663,7 @@ impl Start {
         match self.begin {
             Begin::CutOver => core.record.closed = Some(core.instance),
             Begin::Reopen | Begin::Import { .. } => core.record.closed = None,
-            Begin::Start | Begin::Restore => {}
+            _ => {}
         }
         core.record.owed.clear();
         Ok(StartPhase::Close(core.marking()?))
@@ -612,19 +672,41 @@ impl Start {
     /// Publish the replay floor after the journal and the final mark are durable. An import publishes it before its final
     /// mark. A durable store keeps its floor on an ordinary start.
     fn open(&self, core: &mut Core) -> Result<StartPhase, Error> {
-        let (estimate, bound) = match self.floor {
-            _ if self.activation.is_some() || core.loses => (core.now.estimate(), core.now.bound()),
-            Some(kept) => (kept.estimate, kept.bound),
-            None => (Duration::ZERO, Some(Duration::ZERO)),
+        let instance = core.instance;
+        let version = self.reads.records.get(&core.floor_key).cloned().flatten();
+        let mut proposal = record::proposal(core.operation(), record::REPLAY_FLOOR, core.now, core.limits);
+        let sets = self.activation.is_some() || core.loses;
+        core.since = match (self.floor, version) {
+            (Some(kept), Some(version)) if !sets => {
+                // The release before this one reads no `since`.
+                let earlier = core.record.forms == Forms::Earlier;
+                let since = if earlier { instance } else { kept.since };
+                let floor = record::Floor {
+                    instance,
+                    since,
+                    ..kept
+                };
+                // The reading stays, so each decision that read the floor stays valid.
+                proposal.rewrite(core.floor_key.clone(), version, None, floor.form());
+                since
+            }
+            (_, version) => {
+                let unset = (Duration::ZERO, Some(Duration::ZERO));
+                let (estimate, bound) = if sets {
+                    (core.now.estimate(), core.now.bound())
+                } else {
+                    unset
+                };
+                let floor = record::Floor {
+                    estimate,
+                    bound,
+                    instance,
+                    since: instance,
+                };
+                floor.write(&mut proposal, version.as_ref()).ok_or(Error::Record)?;
+                instance
+            }
         };
-        let version = self.reads.records.get(&core.floor_key).and_then(Option::as_ref);
-        let floor = record::Floor {
-            estimate,
-            bound,
-            instance: core.instance,
-        };
-        let id = core.operation();
-        let mut proposal = record::replay_floor(id, core.now, floor, core.limits, version).ok_or(Error::Record)?;
         // A restore loses each commit after its snapshot. An import has each commit of its source.
         if self.activation.is_some() && !self.imports() {
             proposal.event(Type::Lost, &[]);
