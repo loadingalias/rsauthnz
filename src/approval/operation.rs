@@ -90,7 +90,7 @@ pub enum FieldKind {
     /// A time as seconds since the Unix epoch. The card shows the local time with its zone.
     Time,
     /// A text of at most `max` bytes that passes the [text check](crate::text::check). The card shows it as quoted data,
-    /// labeled as from the request.
+    /// with a note that the agent wrote it.
     Text {
         /// The most bytes of the text, 1 to [`TEXT_BYTES_MAX`].
         max: u16,

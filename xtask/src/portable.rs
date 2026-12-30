@@ -1,58 +1,39 @@
-//! `cargo xtask portable`: the portable core in a dedicated browser Worker in Chrome, Firefox, and Safari, and its
-//! builds for iOS and Android (docs/content/portable-core.md).
+//! `cargo xtask portable`: the portable core in a dedicated browser Worker and the browser components in Chrome,
+//! Firefox, and Safari, and the builds of the core for iOS and Android (docs/content/portable-core.md).
 //!
 //! The command builds the consumer `xtask/portable` for `wasm32-unknown-unknown` and checks the module: no import,
 //! no shared memory, and its two exports. It checks the crates and the features of the closure, runs the native test,
-//! and builds the consumer for each mobile target. Then it serves the page, the Worker, and the module on a loopback
-//! port, runs each browser with a temporary profile, and compares the report of each browser with
-//! `xtask/portable/report.txt`. Chrome and Firefox run headless with no driver. Safari has no headless mode, so the
-//! command opens one session of the system `safaridriver`, which needs `safaridriver --enable` once.
-//!
-//! The page runs in English under `Content-Security-Policy: default-src 'self'`. Beside the
-//! Worker, it shows the approval component of `rsauthnz-http/browser/` for each review of `xtask/portable/www/reviews/`,
-//! which the server gives at `POST /approvals/review`, and reports the text of each card.
+//! and builds the consumer for each mobile target. Then each browser opens the page of its own server, the example
+//! `journeys` of the package `web`, with a temporary profile. The page starts the Worker, does each journey of the
+//! components, and checks them with axe-core. The command compares the report of the page with the expected one. Chrome
+//! and Firefox run headless with no driver. Safari has no headless mode, so the command opens one session of the system
+//! `safaridriver`, which needs `safaridriver --enable` once.
 
 use core::net::Ipv4Addr;
 use core::time::Duration;
-use std::collections::HashMap;
 use std::fs;
-use std::io::{self, Read as _, Write as _};
-use std::net::{Shutdown, TcpListener, TcpStream};
+use std::io::{self, BufRead as _, BufReader, Read as _, Write as _};
+use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread;
 use std::time::Instant;
 
-use super::{Failure, Repo, step};
+use rscrypto::Sha512;
 
-/// The expected report of each browser: the cases of the Worker, which the native test runs too, then the cases of the
-/// page.
+use super::{Failure, Repo, hex, step};
+
+/// The expected report of each browser: the cases of the Worker, which the native test runs too, then the journeys.
 const EXPECTED: &str = concat!(
     include_str!("../portable/report.txt"),
-    include_str!("../portable/page.txt")
+    include_str!("../../examples/web/examples/journeys/report.txt")
 );
-/// The page, its script, and the dedicated Worker.
-const PAGE: &str = include_str!("../portable/www/index.html");
-const PAGE_SCRIPT: &str = include_str!("../portable/www/page.js");
-const WORKER: &str = include_str!("../portable/www/worker.js");
 
-/// The browser adapter and the approval component, as the route set of `rsauthnz-http` serves them.
-const ADAPTER: &str = include_str!("../../rsauthnz-http/browser/rsauthnz.js");
-const COMPONENT: &str = include_str!("../../rsauthnz-http/browser/approval.js");
-
-/// The answer of `POST /approvals/review` for each instance of the page: a card of each kind, and a card with a value
-/// that its kind cannot render for each other instance.
-const REVIEWS: [(&str, &str); 5] = [
-    ("kinds", include_str!("../portable/www/reviews/kinds.json")),
-    ("number", include_str!("../portable/www/reviews/number.json")),
-    ("choice", include_str!("../portable/www/reviews/choice.json")),
-    ("time", include_str!("../portable/www/reviews/time.json")),
-    ("kind", include_str!("../portable/www/reviews/kind.json")),
-];
-
-/// The policy header of the page: no inline script, no `eval`, and no resource of another origin.
-const POLICY: &str = "Content-Security-Policy: default-src 'self'\r\n";
+/// The npm release of axe-core, which checks WCAG 2.2 AA, and its SHA-512. Only this command uses it.
+const AXE: (&str, &str) = (
+    "https://registry.npmjs.org/axe-core/-/axe-core-4.14.1.tgz",
+    "1477dafa598d8d065f273d6af302aa203c02e83131707b7fa648cd41bd3d6b734f8c22a0dab86ee6a6f64b8afbe804b214d36db85a2826965edfb3a0b9d546b5",
+);
 
 /// The crates of the closure of the consumer on `wasm32-unknown-unknown`. A new crate fails the check until it is
 /// reviewed and added here.
@@ -65,14 +46,8 @@ const CLOSURE: [&str; 6] = [
     "rstypes",
 ];
 
-/// The mobile targets, which build and run nothing.
-const MOBILE: [&str; 2] = ["aarch64-apple-ios", "aarch64-linux-android"];
-
 /// The exports of the module: its memory and the two functions of the Worker.
 const EXPORTS: [&str; 3] = ["memory", "rsauthnz_portable_report", "rsauthnz_portable_run"];
-
-/// The time from the start of a browser to its report.
-const REPORT_TIMEOUT: Duration = Duration::from_secs(180);
 
 /// The time from the start of `safaridriver` to its port.
 const DRIVER_TIMEOUT: Duration = Duration::from_secs(20);
@@ -80,12 +55,6 @@ const DRIVER_TIMEOUT: Duration = Duration::from_secs(20);
 /// The time for the browser to stop its helpers and close its temporary profile.
 #[cfg(unix)]
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
-
-/// The most bytes of a request to the server: the report of a browser has some hundred.
-const REQUEST_BYTES_MAX: usize = 64 * 1024;
-
-/// The reports that the server received, by the name of the browser.
-type Reports = Arc<(Mutex<HashMap<String, String>>, Condvar)>;
 
 impl Repo {
     /// Runs each check of the portable core. It takes no arguments.
@@ -127,22 +96,26 @@ impl Repo {
             "native",
             &mut self.cargo(&["nextest", "run", "--locked", "-p", "rsauthnz-portable"]),
         )?;
-        for target in MOBILE {
-            step(
-                target,
-                &mut self.cargo(&[
-                    "build",
-                    "--locked",
-                    "--quiet",
-                    "-p",
-                    "rsauthnz-portable",
-                    "--lib",
-                    "--target",
-                    target,
-                ]),
-            )?;
-        }
-        self.browsers(wasm)
+        step(
+            "iOS and Android",
+            &mut self.cargo(&[
+                "build",
+                "--locked",
+                "--quiet",
+                "-p",
+                "rsauthnz-portable",
+                "--lib",
+                "--target",
+                "aarch64-apple-ios",
+                "--target",
+                "aarch64-linux-android",
+            ]),
+        )?;
+        step(
+            "journeys",
+            &mut self.cargo(&["build", "--locked", "--quiet", "-p", "web", "--example", "journeys"]),
+        )?;
+        self.browsers(&module, &self.axe()?)
     }
 
     /// Checks that the closure of the consumer on `wasm32-unknown-unknown` has exactly the crates of [`CLOSURE`], and
@@ -180,54 +153,80 @@ impl Repo {
         Ok(())
     }
 
-    /// Serves the page, the Worker, and `wasm`, and runs each browser.
-    fn browsers(&self, wasm: Vec<u8>) -> Result<(), Failure> {
-        let listener =
-            TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).map_err(|error| Failure::new(format!("serve: {error}")))?;
-        let port = listener
-            .local_addr()
-            .map_err(|error| Failure::new(format!("serve: {error}")))?
-            .port();
-        let reports: Reports = Arc::default();
-        let served = Arc::clone(&reports);
-        thread::spawn(move || serve(&listener, &wasm, &served));
-        let profiles = self
+    /// The script of axe-core, from its release in `target`.
+    fn axe(&self) -> Result<PathBuf, Failure> {
+        let (url, digest) = AXE;
+        let directory = self.root.join("target/axe-core");
+        let archive = directory.join("axe-core.tgz");
+        let valid = || fs::read(&archive).is_ok_and(|bytes| hex(&Sha512::digest(&bytes)) == digest);
+        if !valid() {
+            fs::create_dir_all(&directory).map_err(|error| Failure::new(format!("axe-core: {error}")))?;
+            let mut curl = Command::new("/usr/bin/curl");
+            step("axe-core", curl.args(["-fsSL", url, "-o"]).arg(&archive))?;
+            valid().ok_or_else(|| Failure::new(format!("axe-core: {url} has another SHA-512")))?;
+        }
+        let script = "package/axe.min.js";
+        let mut tar = Command::new("/usr/bin/tar");
+        tar.arg("-xzf").arg(&archive).arg("-C").arg(&directory).arg(script);
+        step("axe-core script", &mut tar)?;
+        Ok(directory.join(script))
+    }
+
+    /// Runs the journeys in all browsers at one time.
+    fn browsers(&self, module: &Path, axe: &Path) -> Result<(), Failure> {
+        let scratch = self
             .root
             .join("target")
             .join(format!("portable-{}", std::process::id()));
-        fs::create_dir(&profiles).map_err(|error| Failure::new(format!("{}: {error}", profiles.display())))?;
-        let mut failed = Vec::new();
-        for browser in [Browser::Chrome, Browser::Firefox, Browser::Safari] {
-            let name = browser.name();
-            eprintln!("── {name}");
-            let started = Instant::now();
-            let url = format!("http://127.0.0.1:{port}/?browser={name}");
-            let profile = profiles.join(name);
-            let result = browser
-                .run(&url, &profile, &reports)
-                .and_then(|(report, version)| compare(name, &report).map(|agent| format!("{version}; {agent}")));
-            match result {
-                Ok(agent) => eprintln!("   ok in {:.2}s: {agent}", started.elapsed().as_secs_f64()),
-                Err(failure) => {
-                    eprintln!("   FAIL: {}", failure.message);
-                    failed.push(name);
+        fs::create_dir(&scratch).map_err(|error| Failure::new(format!("{}: {error}", scratch.display())))?;
+        let failed = thread::scope(|scope| {
+            let runs = [Browser::Chrome, Browser::Firefox, Browser::Safari].map(|browser| {
+                let (started, scratch) = (Instant::now(), &scratch);
+                let run = move || (self.journeys(browser, scratch, module, axe), started.elapsed());
+                (browser.name(), scope.spawn(run))
+            });
+            let mut failed = Vec::new();
+            for (name, run) in runs {
+                match run.join().expect("no run panics") {
+                    (Ok(versions), time) => eprintln!("── {name}\n   ok in {:.2}s: {versions}", time.as_secs_f64()),
+                    (Err(failure), _) => {
+                        eprintln!("── {name}\n   FAIL: {}", failure.message);
+                        failed.push(name);
+                    }
                 }
             }
-            if let Err(error) = fs::remove_dir_all(&profile)
-                && error.kind() != io::ErrorKind::NotFound
-            {
-                eprintln!("   FAIL: cleanup of {}: {error}", profile.display());
-                failed.push("profile cleanup");
-            }
-        }
-        // The parent of the profiles is empty after the last browser.
-        if let Err(error) = fs::remove_dir(&profiles)
-            && error.kind() != io::ErrorKind::NotFound
-        {
-            return Err(Failure::new(format!("{}: {error}", profiles.display())));
-        }
+            failed
+        });
+        fs::remove_dir_all(&scratch).map_err(|error| Failure::new(format!("{}: {error}", scratch.display())))?;
         let failure = || Failure::new(format!("portable failed: {}", failed.join(", ")));
         failed.is_empty().ok_or_else(failure)
+    }
+
+    /// Runs the journeys in `browser` with a new server, and so with a new store. It gives the version and the user agent
+    /// of the browser after the expected report.
+    fn journeys(&self, browser: Browser, scratch: &Path, module: &Path, axe: &Path) -> Result<String, Failure> {
+        let fail = |error: io::Error| Failure::new(format!("the server of the journeys: {error}"));
+        let mut server = Command::new(self.root.join("target/debug/examples/journeys"))
+            .args([module, axe])
+            // The site keeps its keys there.
+            .env("TMPDIR", scratch)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .spawn()
+            .map_err(fail)?;
+        let mut output = BufReader::new(server.stdout.take().expect("the output is a pipe"));
+        let mut url = String::new();
+        let result = output.read_line(&mut url).map_err(fail).and_then(|_| {
+            browser.run(url.trim_end(), &scratch.join(browser.name()), || {
+                // The server ends after the report, or at its time limit with none.
+                let mut report = String::new();
+                output.read_to_string(&mut report).map_err(fail)?;
+                Ok(report)
+            })
+        });
+        server.kill().and_then(|()| server.wait()).map_err(fail)?;
+        let (report, version) = result?;
+        compare(browser.name(), &report).map(|agent| format!("{version}; {agent}"))
     }
 }
 
@@ -328,14 +327,13 @@ fn compare(name: &str, report: &str) -> Result<String, Failure> {
         return Ok(agent.to_owned());
     }
     let mut diff = format!("{name} ({agent}) gave another report:");
-    for (expected, line) in EXPECTED.lines().zip(body.lines().chain(core::iter::repeat(""))) {
+    for (expected, line) in EXPECTED.lines().zip(body.lines()) {
         if expected != line {
             diff.push_str(&format!("\n     expected: {expected}\n     got:      {line}"));
         }
     }
-    for extra in body.lines().skip(EXPECTED.lines().count()) {
-        diff.push_str(&format!("\n     extra:    {extra}"));
-    }
+    let (expected, got) = (EXPECTED.lines().count(), body.lines().count());
+    diff.push_str(&format!("\n     it has {got} of {expected} lines"));
     Err(Failure::new(diff))
 }
 
@@ -356,9 +354,14 @@ impl Browser {
         }
     }
 
-    /// Opens `url` with the temporary profile `profile`, and gives the report that the server receives and the version
-    /// of the browser. It stops the browser after the report or the timeout.
-    fn run(self, url: &str, profile: &Path, reports: &Reports) -> Result<(String, String), Failure> {
+    /// Opens `url` with the temporary profile `profile`, and gives the `report` of the page and the version of the
+    /// browser. It stops the browser after the report.
+    fn run(
+        self,
+        url: &str,
+        profile: &Path,
+        report: impl FnOnce() -> Result<String, Failure>,
+    ) -> Result<(String, String), Failure> {
         fs::create_dir_all(profile).map_err(|error| Failure::new(format!("{}: {error}", profile.display())))?;
         match self {
             Self::Chrome => {
@@ -369,7 +372,7 @@ impl Browser {
                     .arg("--headless=new")
                     .arg(dir_arg("--user-data-dir=", profile))
                     .args(["--no-first-run", "--no-default-browser-check", url]);
-                with_child(command, |_| wait_report(reports, self.name())).map(|report| (report, version))
+                with_child(command, |_| report()).map(|report| (report, version))
             }
             Self::Firefox => {
                 let program = "/Applications/Firefox.app/Contents/MacOS/firefox";
@@ -379,7 +382,7 @@ impl Browser {
                     .args(["--headless", "--no-remote", "--profile"])
                     .arg(profile)
                     .arg(url);
-                with_child(command, |_| wait_report(reports, self.name())).map(|report| (report, version))
+                with_child(command, |_| report()).map(|report| (report, version))
             }
             Self::Safari => {
                 // The driver starts Safari outside its process group, and Safari outlives the session.
@@ -407,7 +410,7 @@ impl Browser {
                     );
                     let path = format!("/session/{session}");
                     let report = webdriver(port, "POST", &format!("{path}/url"), &format!(r#"{{"url":"{url}"}}"#))
-                        .and_then(|_| wait_report(reports, self.name()));
+                        .and_then(|_| report());
                     let closed = webdriver(port, "DELETE", &path, "");
                     let report = report?;
                     closed?;
@@ -487,29 +490,6 @@ fn stop_child(child: &mut Child) -> io::Result<()> {
     child.wait().map(|_| ())
 }
 
-/// Waits until the server has the report of `browser`, or the timeout.
-fn wait_report(reports: &Reports, browser: &str) -> Result<String, Failure> {
-    let (map, arrived) = &**reports;
-    let deadline = Instant::now() + REPORT_TIMEOUT;
-    let mut map = map.lock().unwrap_or_else(PoisonError::into_inner);
-    loop {
-        if let Some(report) = map.remove(browser) {
-            return Ok(report);
-        }
-        let left = deadline.saturating_duration_since(Instant::now());
-        if left.is_zero() {
-            return Err(Failure::new(format!(
-                "{browser} gave no report in {}s",
-                REPORT_TIMEOUT.as_secs()
-            )));
-        }
-        map = arrived
-            .wait_timeout(map, left)
-            .unwrap_or_else(PoisonError::into_inner)
-            .0;
-    }
-}
-
 /// Sends `signal` to Safari, and tells if a Safari runs.
 fn safari(signal: &str) -> Result<bool, Failure> {
     Command::new("/usr/bin/pkill")
@@ -565,88 +545,6 @@ fn webdriver(port: u16, method: &str, path: &str, body: &str) -> Result<String, 
 fn json_string<'j>(json: &'j str, name: &str) -> Option<&'j str> {
     let (_, after) = json.split_once(&format!("\"{name}\":\""))?;
     after.split_once('"').map(|(value, _)| value)
-}
-
-/// Serves the page, the Worker, and `wasm` on `listener`, and keeps each report that a browser posts.
-fn serve(listener: &TcpListener, wasm: &[u8], reports: &Reports) {
-    for stream in listener.incoming().flatten() {
-        // A request that fails ends its connection; the browser that sent it gives no report, and its run fails.
-        let _ignored = respond(stream, wasm, reports);
-    }
-}
-
-/// Reads one request from `stream`, and answers it.
-fn respond(mut stream: TcpStream, wasm: &[u8], reports: &Reports) -> io::Result<()> {
-    stream.set_read_timeout(Some(Duration::from_secs(10)))?;
-    let mut request = Vec::new();
-    let mut buffer = [0; 4096];
-    let (head, body_start) = loop {
-        let read = stream.read(&mut buffer)?;
-        if read == 0 || request.len() + read > REQUEST_BYTES_MAX {
-            return Err(io::Error::other("an incomplete or long request"));
-        }
-        request.extend_from_slice(&buffer[..read]);
-        if let Some(end) = request.windows(4).position(|window| window == b"\r\n\r\n") {
-            break (String::from_utf8_lossy(&request[..end]).into_owned(), end + 4);
-        }
-    };
-    let mut lines = head.lines();
-    let target = lines.next().unwrap_or_default();
-    let mut words = target.split(' ');
-    let (method, path) = (words.next().unwrap_or_default(), words.next().unwrap_or_default());
-    let length = lines
-        .filter_map(|line| line.split_once(':'))
-        .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
-        .and_then(|(_, value)| value.trim().parse::<usize>().ok())
-        .unwrap_or(0);
-    if body_start + length > REQUEST_BYTES_MAX {
-        return Err(io::Error::other("a long request"));
-    }
-    while request.len() < body_start + length {
-        let read = stream.read(&mut buffer)?;
-        if read == 0 {
-            return Err(io::Error::other("an incomplete body"));
-        }
-        request.extend_from_slice(&buffer[..read]);
-    }
-    let (route, query) = path.split_once('?').unwrap_or((path, ""));
-    let body = &request[body_start..body_start + length];
-    let (status, kind, content): (&str, &str, &[u8]) = match (method, route) {
-        ("GET", "/") => ("200 OK", "text/html; charset=utf-8", PAGE.as_bytes()),
-        ("GET", "/page.js") => ("200 OK", "text/javascript", PAGE_SCRIPT.as_bytes()),
-        ("GET", "/worker.js") => ("200 OK", "text/javascript", WORKER.as_bytes()),
-        ("GET", "/rsauthnz.js") => ("200 OK", "text/javascript", ADAPTER.as_bytes()),
-        ("GET", "/rsauthnz-approval.js") => ("200 OK", "text/javascript", COMPONENT.as_bytes()),
-        ("GET", "/portable.wasm") => ("200 OK", "application/wasm", wasm),
-        ("POST", "/sessions/assertion") => ("200 OK", "application/json", b"{}"),
-        ("POST", "/approvals/review") => {
-            let query = json_string(&String::from_utf8_lossy(body), "query").map(str::to_owned);
-            let instance = query.as_deref().and_then(|query| query.strip_prefix("?instance="));
-            match REVIEWS.iter().find(|(name, _)| Some(*name) == instance) {
-                Some((_, review)) => ("200 OK", "application/json", review.as_bytes()),
-                None => ("404 Not Found", "text/plain", b"no review"),
-            }
-        }
-        ("POST", "/report") => {
-            let browser = query.strip_prefix("browser=").unwrap_or(query).to_owned();
-            let report = String::from_utf8_lossy(body).into_owned();
-            let (map, arrived) = &**reports;
-            map.lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .insert(browser, report);
-            arrived.notify_all();
-            ("204 No Content", "text/plain", b"")
-        }
-        _ => ("404 Not Found", "text/plain", b"not found"),
-    };
-    let policy = if route == "/" { POLICY } else { "" };
-    write!(
-        stream,
-        "HTTP/1.1 {status}\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nCache-Control: no-store\r\n{policy}Connection: close\r\n\r\n",
-        content.len()
-    )?;
-    stream.write_all(content)?;
-    stream.shutdown(Shutdown::Write)
 }
 
 #[cfg(test)]

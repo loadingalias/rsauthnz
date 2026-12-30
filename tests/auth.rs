@@ -33,6 +33,7 @@ use core::time::Duration;
 use std::sync::Arc;
 
 use rsauthnz::account::Name;
+use rsauthnz::agent::{Enrollment, Loopback};
 use rsauthnz::auth::{Admission, Auth, Error};
 use rsauthnz::crypto::Algorithm;
 use rsauthnz::custody::Custody;
@@ -204,6 +205,50 @@ fn each_request_with_a_new_cookie_serves_at_one_time_and_after_a_failed_commit()
     store.inner.inject_application(Fault::CrashBeforeCommit);
     for ended in [&second, &third] {
         assert_eq!(ready(auth.session(ended.identifier())).err(), Some(Error::SignedOut));
+    }
+}
+
+/// Contract: two pages of a person that open the link of a program at one time, as after a double click, each show its
+/// request.
+#[test]
+fn two_pages_with_one_user_code_at_one_time_each_show_the_request() {
+    let clock = Clock::new();
+    let store = Held::new(memory(&clock));
+    let auth = build(
+        store.clone(),
+        &Vault::default(),
+        &clock,
+        2,
+        rsauthnz::auth::ADMISSION,
+        1,
+    )
+    .expect("an auth");
+    clock.advance(10);
+    let passkey = Passkey::new(Algorithm::Ed25519, -8, 0xa1);
+    ready(erasure::sign_up(&auth, &Name::new("alice").expect("a name"), &passkey));
+    let session = sign_in(&auth, &passkey, "alice").session;
+    let (access, _) = ready(auth.session(session.identifier())).expect("the session");
+    let enrollment = Enrollment {
+        key: Box::new(credential::keypair(1).0),
+        name: "ward".into(),
+        loopback: Some(Loopback::parse("http://127.0.0.1:4000/").expect("an address")),
+        bootstrap: None,
+    };
+    let (started, _) = ready(auth.agent_enroll(&enrollment, None)).expect("a request");
+
+    store.pass(0);
+    let mut pages: [Pin<Box<dyn Future<Output = _>>>; 2] = [
+        Box::pin(auth.agent_request(&access, &started.code)),
+        Box::pin(auth.agent_request(&access, &started.code)),
+    ];
+    assert!(pages.iter_mut().all(|page| poll(page).is_none()));
+    assert_eq!(store.arrived(), 2, "each page commits its check");
+    store.open();
+    for page in &mut pages {
+        assert_eq!(
+            poll(page).map(|shown| shown.map(|request| request.name)),
+            Some(Ok("ward".into()))
+        );
     }
 }
 

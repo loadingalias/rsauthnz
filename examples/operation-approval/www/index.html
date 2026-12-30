@@ -1,71 +1,22 @@
 <!doctype html>
+<html lang="en">
 <meta charset="utf-8">
+<meta name="viewport" content="width=device-width">
 <title>Bank</title>
 <h1>Bank</h1>
-<p id="status"></p>
-<form id="sign-up"><input name="name" required> <button>Sign up</button></form>
-<button id="sign-in">Sign in with a passkey</button>
-<section id="agents" hidden>
-  <h2>Agents</h2>
-  <p>An agent pays within this budget for 4 weeks.</p>
-  <form id="budget">
-    <label>Budget for each week, in EUR <input name="limit" value="500.00" required></label>
-    <label>Approve each payment over, in EUR <input name="threshold" value="100.00" required></label>
-  </form>
-  <button id="pair">Make a pairing code</button> <code id="code"></code>
-  <ul id="list"></ul>
-</section>
+<rsauthnz-sign-in></rsauthnz-sign-in>
+<rsauthnz-agents></rsauthnz-agents>
+<rsauthnz-pairing></rsauthnz-pairing>
 <script type="module">
-  import { signUp, signIn, session, pairingCode, agents, grant } from "/rsauthnz.js";
-  const status = document.getElementById("status");
-  const WEEK = 7 * 24 * 60 * 60;
-  // The cents of an amount in euros with two decimals, such as 120.00. At most 12 digits keep it exact in a Number.
-  const cents = (amount) => {
-    const parts = /^(\d{1,12})\.(\d\d)$/.exec(amount);
-    if (!parts) throw new Error(`${amount} is not an amount in euros, such as 120.00`);
-    return Number(parts[1]) * 100 + Number(parts[2]);
-  };
-  const euros = (cents) => `${Math.floor(cents / 100)}.${String(cents % 100).padStart(2, "0")} EUR`;
-  // The agent pays from the budget with no prompt, and the owner approves each payment over the threshold.
-  const payments = () => {
-    const form = new FormData(document.getElementById("budget"));
-    const budget = { unit: "iso4217:EUR", limit: cents(form.get("limit")), period: WEEK, threshold: cents(form.get("threshold")) };
-    const permissions = [{ resource: "bank:account-1", action: "bank:payments.send", budget }];
-    return { permissions, deadline: new Date(Date.now() + 4 * WEEK * 1000) };
-  };
-  const access = ({ grant }) => {
-    const budget = grant?.permissions[0]?.budget;
-    if (!budget) return "no access";
-    const spent = grant.spent[0]?.sum ?? 0;
-    return `${euros(spent)} of ${euros(budget.limit)} spent this week, approval over ${euros(budget.threshold)}`;
-  };
-  const show = async () => {
-    const account = await session();
-    status.textContent = account ? `Signed in as ${account.name}` : "Signed out";
-    document.getElementById("agents").hidden = !account;
-    if (!account) return;
-    const list = document.getElementById("list");
-    list.replaceChildren();
-    for (const agent of await agents()) {
-      const item = document.createElement("li");
-      item.textContent = `${agent.name} (${agent.agent}): ${access(agent)} `;
-      const change = document.createElement("button");
-      change.textContent = "Give this budget";
-      change.onclick = () => run(async () => grant(agent.agent, payments()));
-      item.append(change);
-      list.append(item);
-    }
-  };
-  const run = (action) => action().then(show, (error) => { status.textContent = error.message; });
-  document.getElementById("sign-up").onsubmit = (event) => {
-    event.preventDefault();
-    run(async () => {
-      await signUp(new FormData(event.target).get("name"));
-      event.target.replaceWith("Account made. Now sign in.");
-    });
-  };
-  document.getElementById("sign-in").onclick = () => run(signIn);
-  document.getElementById("pair").onclick = () =>
-    run(async () => { document.getElementById("code").textContent = await pairingCode(payments()); });
-  show();
+  import { configure } from "/rsauthnz-components.js";
+  configure({
+    permissions: [{
+      resource: "bank:account-1",
+      action: "bank:payments.send",
+      // 500 euros for each week, and an approval of each payment over 100 euros. The owner can change the two amounts.
+      budget: { unit: "iso4217:EUR", limit: 50000, period: 7 * 24 * 60 * 60, threshold: 10000 },
+    }],
+    words: { "bank:payments.send": "Send payments", "bank:account-1": "Account 1" },
+  });
 </script>
+</html>

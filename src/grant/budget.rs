@@ -36,7 +36,7 @@ pub enum Window {
     /// the window.
     Grant,
     /// Windows of this period, one after the other from the issue of the budget: whole seconds, at least
-    /// [`PERIOD_MIN`], and at most the time from the issue of the budget to the grant deadline.
+    /// [`PERIOD_MIN`]. The grant can end before the first window does.
     Period(Duration),
 }
 

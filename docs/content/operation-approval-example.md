@@ -23,10 +23,10 @@ Run each command from the root of the repository.
    cargo run --locked -p operation-approval --bin bank
    ```
 
-2. Open `http://localhost:8090`. Sign up with a name and a passkey, then sign in.
-3. Keep the budget of `500.00` EUR for each week and the threshold of `100.00` EUR, or type other amounts with two
-   decimals. Select **Make a pairing code**, and copy the code. It needs a sign-in in the last 5 minutes. The agent
-   that uses the code gets this budget for 4 weeks.
+2. Open `http://localhost:8090`, and make an account with a name and a passkey.
+3. Under **Pair an agent**, keep the limit of `500.00` EUR for 7 days and the threshold of `100.00` EUR, or type other
+   amounts. Select **Make a pairing code**, and copy the code. The agent that uses the code gets this access for 30
+   days.
 4. In a second terminal, pair the agent. Paste the code when the agent asks for it. The agent refuses a code in its
    arguments, because other processes of the computer can read them:
 
@@ -40,7 +40,7 @@ Run each command from the root of the repository.
    cargo run --locked -p operation-approval --bin payment-agent -- pay 40.00 DE89370400440532013000
    ```
 
-   Reload the page of the bank. It shows `40.00 EUR of 500.00 EUR spent this week`.
+   Reload the page of the bank. It shows `40.00 EUR of 500.00 EUR spent`.
 6. In a third terminal, start the notifier. It gets the [security event](events.md#approval-requested-1) of each
    payment that waits. It has no session and no passkey, so it can approve nothing:
 
@@ -55,15 +55,15 @@ Run each command from the root of the repository.
    cargo run --locked -p operation-approval --bin payment-agent -- pay 120.00 DE89370400440532013000
    ```
 
-8. Open the address. The [approval component](browser-adapter.md#show-an-approval-with-the-component) shows the amount
-   and the payee. Select **Approve with a passkey** in the 5 minutes after the request.
+8. Open the address. The [page](components.md) shows the amount and the payee. Select **Approve with a passkey** in the
+   5 minutes after the request.
 9. The agent sends the payment again, and prints `The bank paid:`. The page of the bank shows
-   `160.00 EUR of 500.00 EUR spent this week`.
+   `160.00 EUR of 500.00 EUR spent`.
 
 To deny the payment, select **Deny** in step 8. The bank charges nothing. For 5 minutes, the agent cannot ask you again.
 
-To change the budget, type the amounts and select **Give this budget** beside the agent. The sum of the current week
-stays. A week starts at the first budget, not on a calendar day.
+To change the budget, select **Change** beside the agent, type the amounts, and select **Give this access**. The sum of
+the current week stays. A week starts at the first budget, not on a calendar day.
 
 The bank keeps its accounts, grants, and payments in memory, so a restart loses them. It also loses its
 [replay records](http-signatures.md#the-replay-store), so the bank refuses each request of an agent in the first 32

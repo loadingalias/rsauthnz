@@ -6,11 +6,12 @@
 ## The route set
 
 `Routes::serve` answers each request to the paths below, and it gives `404` for each other path. The
-[browser adapter](browser-adapter.md) calls these paths for your pages. The rustdoc of
+[components](components.md) and the [browser adapter](browser-adapter.md) call these paths for your pages. The rustdoc of
 [`rsauthnz_http::routes`](../../rsauthnz-http/src/routes.rs) gives the body and the answer of each route.
 
 | Paths | Job |
 | --- | --- |
+| `/rsauthnz-components.js`, `/rsauthnz.js` | The [components](components.md), and the [browser adapter](browser-adapter.md) |
 | `/sign-up/…`, `/sign-in/…`, `/sign-out` | [Passkeys](passkeys.md) |
 | `/session`, `/sessions…` | [Browser sessions](sessions.md) |
 | `/account…`, `/passkeys/…`, `/activity`, `/invitation…` | [Accounts](accounts.md) |
@@ -32,8 +33,9 @@
   builder, never from a request.
 - **Cookies.** Each cookie is a `__Host-` cookie with `Secure`, `HttpOnly`, and `SameSite=Lax`. So a link in an email opens a
   signed-in page. For `SameSite=Strict`, give `routes.with_site(…)` a [`Site`](../../rsauthnz-http/src/lib.rs) with it.
-- **Caches.** Each response has `Cache-Control: no-store`, except the
-  [public key of an agent](agent-enrollment.md#sign-requests-to-other-sites), which a cache can keep for 60 seconds.
+- **Caches.** Each response has `Cache-Control: no-store`, with two exceptions. A cache can keep the
+  [public key of an agent](agent-enrollment.md#sign-requests-to-other-sites) for 60 seconds. A browser keeps each script, and
+  asks at each load whether it changed (`ETag`).
 
 ## Write your own route
 

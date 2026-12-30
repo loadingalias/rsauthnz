@@ -23,10 +23,10 @@
 //! - [`bridge`] serves the endpoints of the bearer bridge ([`rsauthnz::bridge`]) and reads the bearer token of a
 //!   resource server.
 //!
-//! Each response of the binding has `Cache-Control: no-store`: [`json`], [`waiting`], [`redirect`] to a path of the site, the
-//! problem responses of [`Refusal::response`] and [`problem`], the document of [`related_origins`], and the
-//! [`browser_module`] of passkey ceremonies, and the [`approval_component`]. A problem body holds only its recovery, never a byte of
-//! the request. The HTTP version of a message changes no result.
+//! Each response of the binding has `Cache-Control: no-store`: [`json`], [`waiting`], [`redirect`] to a path of the site,
+//! the problem responses of [`Refusal::response`] and [`problem`], and the document of [`related_origins`]. A browser keeps
+//! only the scripts, [`browser_module`] and [`browser_components`], and it asks for a new version at each load. A problem
+//! body holds only its recovery, never a byte of the request. The HTTP version of a message changes no result.
 //!
 //! A handler returns `Result<Response<Vec<u8>>, Problem>`: `?` gives a [`Problem`] from each refusal of the binding and
 //! from each error of rsauthnz with a recovery, and [`Problem::response`] gives its response.
@@ -91,7 +91,7 @@ use http::header::{AsHeaderName, CONTENT_TYPE, COOKIE, HeaderMap, HeaderValue, O
 pub use backend::{Backend, Caller};
 pub use cookie::CookieName;
 pub use response::{
-    Problem, ProblemKind, RELATED_ORIGINS, TYPES, approval_component, browser_module, json, problem, redirect,
+    Problem, ProblemKind, RELATED_ORIGINS, TYPES, browser_components, browser_module, json, problem, redirect,
     related_origins, waiting,
 };
 pub use routes::Routes;

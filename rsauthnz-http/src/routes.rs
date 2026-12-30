@@ -4,7 +4,7 @@
 //! | --- | --- | --- |
 //! | `GET /rsauthnz.js` | | The browser adapter ([`browser_module`]) |
 //! | `GET /rsauthnz-provider.js` | | The script of the provider callback page |
-//! | `GET /rsauthnz-approval.js` | | The approval component ([`approval_component`]) |
+//! | `GET /rsauthnz-components.js` | | The components ([`browser_components`]) |
 //! | `POST /sign-up/options` | `{"name":…}` | The creation options of a new account with the name |
 //! | `POST /sign-up/finish` | `credential.toJSON()` | `{}` after the commit of the first passkey |
 //! | `POST /sign-in/options` | `{}` | The request options, or `503` with `Retry-After` just after a start of the store |
@@ -13,7 +13,7 @@
 //! | `POST /provider/sign-in`, `/provider/link` or `/provider/connect` | `{"issuer"}` | The cookie and address. A link needs fresh verification. A connection asks for the registered scopes of the [provider API](rsauthnz::auth::Builder::provider_api) |
 //! | `POST /provider/fedcm/options` | `{"issuer":…}` | The binding cookie and the FedCM options or a redirect address for an issuer without FedCM |
 //! | `POST /provider/fedcm/finish` | The ID token as `application/jwt` | `{}` and the session cookie after a committed sign-in |
-//! | `GET` or `POST /provider/callback/{name}` | Query or form of the provider | A page that calls `fetch` once. Only the same-origin binary POST can commit. It sets the session cookie, except for a link |
+//! | `GET` or `POST /provider/callback/{name}` | Query or form of the provider | A page that calls `fetch` once. Only the same-origin binary POST can commit. It sets the session cookie, except for a link. A sign-in with an identity of no account refuses with the type of [`Cause::NoAccount`](rsauthnz::transition::Cause::NoAccount) |
 //! | `POST /provider/sign-out` | `{}` | The provider endpoint and the POST fields after local revocation. Keep the body secret |
 //! | `GET /provider/logged-out` | The returned state | The return page. Its script checks the state in this tab |
 //! | `GET /rsauthnz-logout.js` | | The script of the logout return page |
@@ -152,8 +152,8 @@ pub use self::events::TRANSMITTER_METADATA;
 pub(crate) use agents::WEB_KEYS;
 pub use agents::{AGENT_PAGE, CONSENT_PAGE, INTROSPECT, TOKEN};
 
-use crate::response::NO_STORE;
-use crate::{CookieName, Error, Problem, ProblemKind, Site, approval_component, browser_module, json as json_reply};
+use crate::response::{NO_STORE, Script};
+use crate::{CookieName, Error, Problem, ProblemKind, Site, browser_components, browser_module, json as json_reply};
 
 /// The most bytes of a request body: a registration response with an RSA key fits.
 pub const BODY_BYTES_MAX: usize = 16 * 1024;
@@ -240,9 +240,14 @@ impl<S: Store + Journal + Clone> Routes<S> {
     pub async fn serve<B: AsRef<[u8]>>(&self, request: Request<B>) -> Response<Vec<u8>> {
         let get = request.method() == Method::GET;
         let served = match request.uri().path() {
-            "/rsauthnz.js" if get => Ok(browser_module()),
-            "/rsauthnz-provider.js" if get => Ok(providers::script(include_bytes!("../browser/provider.js"))),
-            "/rsauthnz-logout.js" if get => Ok(providers::script(include_bytes!("../browser/logout.js"))),
+            "/rsauthnz.js" if get => Ok(browser_module(&request)),
+            "/rsauthnz-components.js" if get => Ok(browser_components(&request)),
+            "/rsauthnz-provider.js" if get => {
+                Ok(const { Script::new(include_str!("../browser/provider.js")) }.serve(&request))
+            }
+            "/rsauthnz-logout.js" if get => {
+                Ok(const { Script::new(include_str!("../browser/logout.js")) }.serve(&request))
+            }
             "/provider/logged-out" if get => Ok(providers::logged_out()),
             "/provider/sign-out" => boxed(|| self.provider_sign_out(&request)).await,
             "/provider/backchannel-logout" => return boxed(|| self.backchannel_logout(&request)).await,
@@ -257,7 +262,6 @@ impl<S: Store + Journal + Clone> Routes<S> {
             "/provider/unlink" => boxed(|| self.unlink_provider(&request)).await,
             path if path.starts_with(providers::CALLBACK) => boxed(|| self.provider_callback(&request)).await,
             path if path.starts_with(providers::API) => boxed(|| self.provider_api(&request)).await,
-            "/rsauthnz-approval.js" if get => Ok(approval_component()),
             "/sign-up/options" => boxed(|| self.sign_up_options(&request)).await,
             "/sign-up/finish" => boxed(|| self.sign_up(&request)).await,
             "/sign-in/options" => self.sign_in_options(&request),

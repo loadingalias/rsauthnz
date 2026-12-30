@@ -36,22 +36,23 @@ The [route set](http-binding.md) now serves the metadata, the token endpoint, an
 
 ## Show the consent page
 
-Serve a page of your own at `/oauth/authorize`. When `session()` gives `null`, let the person sign in first. Then:
+Serve this page at `/oauth/authorize`:
 
-```js
-import { approveClient, authorization, denyClient } from "/rsauthnz.js";
-const { client, resource, requested } = await authorization();
-show(client.name, client.described, resource, requested);
-approve.onclick = () => approveClient({
-  permissions: requested.map(({ resource, action }) => ({ resource: resource ?? "app:notes", action })),
-  deadline: new Date(Date.now() + 30 * 86_400_000),
-});
-deny.onclick = () => denyClient();
+```html
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Connect a client</title>
+<rsauthnz-consent></rsauthnz-consent>
+<script type="module" src="/site.js"></script>
 ```
 
-- Each client can claim any name. So always show `client.described`, the host of its document, beside the name.
-- An action from a scope names no resource. Your page or the person selects it.
+`/site.js` gives the [access that your page offers](components.md#set-the-access-and-the-words). A scope names an action and no
+resource, so the [element](components.md) offers each resource of your `permissions` that has this action.
+
 - The person can give less than the client asks for. The approval needs a sign-in in the last 5 minutes.
+- Each client can claim any name. So the element shows the host of its document, `client.described`, beside the name.
+- A page of your own calls `authorization()`, and then `approveClient(terms)` or `denyClient()`. It must show `client.described` too.
 
 ## Check the token in your endpoint
 

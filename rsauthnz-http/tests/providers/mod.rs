@@ -21,10 +21,11 @@ use rsauthnz::id::{Action, Id};
 use rsauthnz::oidc::{Config, FetchError, Security};
 use rsauthnz::store::{Kind, Store as _};
 use rsauthnz::time::{Reading, ReadingSource};
+use rsauthnz::transition::{Cause, Recovery};
 use rsauthnz::trust::Freshness;
 use rsauthnz_conformance::memory::{Memory, Schedule};
 use rsauthnz_conformance::suite::Fault;
-use rsauthnz_http::Routes;
+use rsauthnz_http::{Problem, ProblemKind, Routes};
 use rscodec::base64::Profile::Url;
 use rscrypto::ChaCha20Rng;
 
@@ -401,6 +402,21 @@ fn provider_callback_needs_the_starting_browser_and_signs_in_once_after_a_lost_r
             .unwrap()
             .contains(r#""name":"bob""#)
     );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// Contract: a person who signs in at a provider before they have an account learns that no account has the identity. With
+/// only the recovery `restart`, a page can only ask them to try the same sign-in again.
+#[test]
+fn a_sign_in_with_the_identity_of_no_account_says_so() {
+    let (site, host, dir) = site();
+    let mut browser = Browser::default();
+    let address = site.post(&mut browser, "/provider/sign-in", SIGN_IN);
+    let data = host.lock().unwrap().authorize(&address);
+    let refused = site.send(&mut browser, "POST", FORM, data.as_bytes());
+    let kind = Problem::of(&refused).map(|problem| problem.kind());
+    assert_eq!(kind, Some(ProblemKind::Caused(Recovery::Restart, Cause::NoAccount)));
+    assert!(browser.0.is_none());
     std::fs::remove_dir_all(dir).unwrap();
 }
 

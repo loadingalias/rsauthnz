@@ -787,8 +787,8 @@ impl Grants {
     ///
     /// # Errors
     ///
-    /// [`Error::Record`] for a record with no valid form, [`Error::Budget`] and [`Error::Time`] as for [`Self::start`],
-    /// [`Error::Floor`] for a new budget at or before the floor, and [`Failure::Store`] if a read fails.
+    /// [`Error::Record`] for a record with no valid form, [`Error::Time`] as for [`Self::start`], [`Error::Floor`] for a
+    /// new budget at or before the floor, and [`Failure::Store`] if a read fails.
     #[expect(
         clippy::too_many_arguments,
         reason = "the store, the owner, the agent, the permissions, the deadline, the time, and the counter are each one input of one revision"
@@ -992,7 +992,6 @@ impl Grants {
     ///
     /// # Errors
     ///
-    /// [`Error::Budget`] for a period longer than the time from the start of its budget to `deadline`, and
     /// [`Error::Time`] for a reading with no bound.
     fn start(
         &self,
@@ -1024,9 +1023,6 @@ impl Grants {
                 .filter(|earlier| earlier.unit == budget.unit && earlier.window == budget.window);
             budget.start(kept.map_or(issued, Budget::since));
             new |= kept.is_none();
-            if let Window::Period(period) = budget.window {
-                (period <= deadline.saturating_sub(budget.since())).ok_or(Error::Budget)?;
-            }
             let extended = live.is_some_and(|previous| previous.deadline != deadline);
             if kept.is_some() && extended && budget.window == Window::Grant {
                 moved.push(budget.key(grant, resource, action, budget.since()));
@@ -1524,7 +1520,7 @@ pub enum Error {
     /// The owner holds none of the requested permissions now, or does not hold the permission of a use now.
     Authority,
     /// The budget of a permission of the draft is not valid: a threshold with no budget, or a period under
-    /// [`PERIOD_MIN`], not of whole seconds, or longer than the time from the start of the budget to the deadline.
+    /// [`PERIOD_MIN`] or not of whole seconds.
     Budget,
     /// A new budget starts at the earliest time of the reading, and that time is not after the replay floor of the
     /// store: a start or a restore set it some seconds ago. Propose again in a moment.

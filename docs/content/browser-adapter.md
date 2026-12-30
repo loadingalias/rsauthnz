@@ -1,7 +1,8 @@
 # Call the site from a page
 
-The route set serves one JavaScript module at `/rsauthnz.js`. Each call runs one journey of a person: it asks the server,
-opens the passkey prompt, and sends the result. The module has no dependency and no build step, and it is about 5 KB with gzip.
+A [component](components.md) shows a complete journey. For a page of your own, the route set serves one JavaScript module at
+`/rsauthnz.js`. Each call runs one journey of a person: it asks the server, opens the passkey prompt, and sends the result. The
+module has no dependency and no build step, and it is about 5 KB with gzip.
 
 ```html
 <script type="module">
@@ -49,14 +50,15 @@ answer is in Unix seconds.
 
 ### Identity providers
 
-The first four calls send the browser to the provider, which sends it back to `/`.
+The first four calls send the browser to the provider. After that, it opens `next`, the path of a page of your site. The
+default is the page of the call. Version 0.1.0 always opens `/`.
 
 | Call | What it does |
 | --- | --- |
-| `providerSignUp(issuer, name)` | Makes an account, or signs in to the account of a known identity |
-| `providerSignIn(issuer)` | Signs in, with [FedCM](provider-sign-in.md#sign-in-with-fedcm) when the browser and the provider have it |
-| `linkProvider(issuer)` * | Links an identity to the account |
-| `connectProvider(issuer)` | Asks for the consent to the [API of the provider](provider-api.md) |
+| `providerSignUp(issuer, name, next)` | Makes an account, or signs in to the account of a known identity |
+| `providerSignIn(issuer, next)` | Signs in, with [FedCM](provider-sign-in.md#sign-in-with-fedcm) when the browser and the provider have it |
+| `linkProvider(issuer, next)` * | Links an identity to the account |
+| `connectProvider(issuer, next)` | Asks for the consent to the [API of the provider](provider-api.md) |
 | `providerLinks()` | `[{ issuer, subject }]` |
 | `unlinkProvider(link)` * | Ends a link. The last way to sign in stays |
 | `providerSignOut()` | Ends this session, and [asks the provider to sign out](provider-sign-in.md#sign-out-with-a-provider) |
@@ -77,7 +79,7 @@ The first four calls send the browser to the provider, which sends it back to `/
 | `grant(agent, terms)` * | Gives a grant, which replaces the earlier grant of the agent |
 | `revokeGrant(agent)`, `revokeAgent(agent)` | Ends the grant, or the agent. With `{ until, holds }`, an [open hold](budgets.md#wait-for-open-holds-after-a-revocation) can still commit |
 | `approvals()` | What [waits for the person](operation-approval.md#list-what-waits-for-the-owner): `{ approvals, requests }` |
-| `approvalReview()`, `approvalApprove(review)`, `approvalDeny(review)` | The steps of the [approval component](#show-an-approval-with-the-component), for a page with your own cards |
+| `approvalReview()`, `approvalApprove(review)`, `approvalDeny(review)` | The review of an [operation](operation-approval.md) and the decision of its owner |
 | `authorization()` | The OAuth request of your [consent page](bearer-bridge.md#show-the-consent-page): `{ client, resource, requested }` |
 | `approveClient(terms)` *, `denyClient()` | Sends the browser back to the client, with a code or with a refusal |
 | `cliRequest(code)` | The [CLI](cli.md#enroll-the-cli-from-a-browser) of a user code, for the review of the person |
@@ -92,7 +94,7 @@ Each refusal, and each request with no answer, throws a `Problem`. Its `recovery
 | --- | --- |
 | `restart` | Starts the action again. Nothing changed. For the `status` 503, it waits first |
 | `check` | Loads the current state. The change can be committed, so the page never sends the request again |
-| `verify` | Calls `signIn()`, and then starts the action again |
+| `verify` | Calls `signIn()`, or `providerSignIn(issuer)` for a person with no passkey, and then starts the action again |
 | `forget` | Asks the person to sign in with another passkey. The password manager already forgot this one |
 | `refuse` | Stops, and shows the refusal |
 
@@ -116,7 +118,8 @@ makes the first call throw an `AbortError`, which the page ignores.
 ## Run your own ceremony
 
 For a route of your own, `signIn({ options, finish })` and `register({ options, finish, body })` take the paths of its two steps.
-`change(path, body)` sends each other state change as JSON. Each call also takes a `signal`.
+`change(path, body)` sends each other state change as JSON, and `read(path)` gives the JSON of each other `GET`, or `null` with no
+session. Each ceremony also takes a `signal`.
 
 - `consent: (publicKey) => boolean` runs before the passkey prompt. After `false`, the call gives `null`.
 - `register` with `conditional: true` can add a passkey with no prompt, just after another sign-in. The browser or the server
@@ -124,38 +127,11 @@ For a route of your own, `signIn({ options, finish })` and `register({ options, 
 - `capabilities()` gives what WebAuthn in this browser can do.
 - `renew()` renews the session. The [adapter calls it](sessions.md#set-how-long-a-session-lives) when a renewal is due.
 
-## Show an approval with the component
-
-A second module defines the element `<rsauthnz-approval>`. It shows the card of each [operation](operation-approval.md) that
-waits, and it approves all cards with one passkey. An approval page needs no script of its own:
-
-```html
-<!doctype html>
-<html lang="en">
-<title>Approve</title>
-<rsauthnz-approval></rsauthnz-approval>
-<script type="module" src="/rsauthnz-approval.js"></script>
-```
-
-- `lang` of the page selects the form of the numbers and the times. The buttons and the status are in English.
-- The attribute `time-zone`, such as `Europe/Berlin`, sets the zone of the times. The default is the zone of the device.
-- The attribute `query` names the operations, `?instance=…&instance=…`. The default is the query of the page.
-- The element takes the color and the font of the page. It runs under `Content-Security-Policy: default-src 'self'`.
-- If the element cannot show a value exactly, it shows no card and no button.
-
-Four events bubble from the element:
-
-| Event | When |
-| --- | --- |
-| `reviewed` | The cards show. `detail` is the answer of `approvalReview`, with the `agent` that you can show beside the cards |
-| `approved`, `denied` | The decision committed |
-| `failed` | `detail` is the error. After a cancelled passkey prompt, the buttons stay for a new attempt |
-
 ## Keep the password manager in step
 
 The password manager of a person shows old passkeys and old names until a page tells it the current state. `removePasskey`,
 `renameAccount`, `eraseAccount`, and `signIn` do this for their own change. A password manager on another device learns it only
-from a page there. So after each sign-in, call:
+from a page there. A component does this after each sign-in. On a page of your own, call:
 
 ```js
 import { account, signalAccepted, signalRenamed, signIn } from "/rsauthnz.js";
@@ -170,5 +146,5 @@ Always give the full list of the passkeys: the password manager hides each other
 
 ## Tested browsers
 
-The approval component shows its cards in Chrome 159, Firefox 162, and Safari 27.2. No screen reader check of it ran. The
+The [components](components.md#tested-browsers) use these calls in Chrome, Firefox, and Safari. The
 [web example](web-example.md#support) lists the browsers and password managers that ran each ceremony.

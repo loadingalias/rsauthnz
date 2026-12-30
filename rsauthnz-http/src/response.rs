@@ -1,15 +1,18 @@
-//! The responses of the binding. Each one has `Cache-Control: no-store`. A problem body holds only its recovery, its
-//! type, and the approval that an operation waits for.
+//! The responses of the binding. Each one has `Cache-Control: no-store`, except the scripts. A problem body holds only
+//! its recovery, its type, and the approval that an operation waits for.
 
 use core::fmt;
 use std::sync::Arc;
 
-use http::header::{CACHE_CONTROL, CONTENT_TYPE, HeaderValue, LOCATION, RETRY_AFTER, WWW_AUTHENTICATE};
-use http::{Response, StatusCode};
+use http::header::{
+    CACHE_CONTROL, CONTENT_TYPE, ETAG, HeaderValue, IF_NONE_MATCH, LOCATION, RETRY_AFTER, WWW_AUTHENTICATE,
+};
+use http::{Request, Response, StatusCode};
 use rsauthnz::agent::POLL_INTERVAL;
 use rsauthnz::approval::{InstanceId, Waiting};
 use rsauthnz::passkey::RelyingParty;
 use rsauthnz::transition::{Cause, Recover, Recovery};
+use rscrypto::RapidHash64;
 
 use crate::routes::{ANSWER, SESSION, reply, timed};
 use crate::{CookieName, Error, Refusal, Site};
@@ -69,28 +72,50 @@ pub fn related_origins(rp: &RelyingParty) -> Response<Vec<u8>> {
     json(body)
 }
 
-/// The browser adapter of `browser/rsauthnz.js`: a `200 OK` response with `Content-Type: text/javascript`. Serve it at
-/// a path of the site, and load it with `<script type="module">` or `import`.
-#[must_use]
-pub fn browser_module() -> Response<Vec<u8>> {
-    let body = include_str!("../browser/rsauthnz.js").as_bytes().to_vec();
-    response(
-        StatusCode::OK,
-        HeaderValue::from_static("text/javascript; charset=utf-8"),
-        body,
-    )
+/// A script of `browser/`, and the hash of its text for its entity tag.
+#[derive(Clone, Copy)]
+pub(crate) struct Script(&'static str, u64);
+
+impl Script {
+    pub(crate) const fn new(text: &'static str) -> Self {
+        Self(text, RapidHash64::hash(text.as_bytes()))
+    }
+
+    /// The script, or `304 Not Modified` for a browser that holds this text. `no-cache` lets a browser keep the script,
+    /// and makes it ask before each use, so a new version of the server is in use at the next load.
+    pub(crate) fn serve<B>(self, request: &Request<B>) -> Response<Vec<u8>> {
+        let Self(text, hash) = self;
+        let tag = format!("\"{hash:016x}\"");
+        // A proxy that compresses the script can put `W/` before the tag.
+        let mut tags = request.headers().get_all(IF_NONE_MATCH).iter();
+        let mut response = if tags.any(|tags| tags.to_str().is_ok_and(|tags| tags.contains(&tag))) {
+            let mut held = Response::new(Vec::new());
+            *held.status_mut() = StatusCode::NOT_MODIFIED;
+            held
+        } else {
+            let content_type = HeaderValue::from_static("text/javascript; charset=utf-8");
+            response(StatusCode::OK, content_type, text.as_bytes().to_vec())
+        };
+        let fields = response.headers_mut();
+        fields.insert(CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+        fields.insert(ETAG, HeaderValue::try_from(tag).expect("hexadecimal digits"));
+        response
+    }
 }
 
-/// The approval component of `browser/approval.js`, the element `<rsauthnz-approval>`: a `200 OK` response with
-/// `Content-Type: text/javascript`. It imports `./rsauthnz.js`, so serve it next to [`browser_module`].
+/// The browser adapter of `browser/rsauthnz.js`, for a `GET`: a `200 OK` response with `Content-Type: text/javascript`,
+/// or `304 Not Modified` for a browser that holds this version. Serve it at a path of the site, and load it with
+/// `<script type="module">` or `import`.
 #[must_use]
-pub fn approval_component() -> Response<Vec<u8>> {
-    let body = include_str!("../browser/approval.js").as_bytes().to_vec();
-    response(
-        StatusCode::OK,
-        HeaderValue::from_static("text/javascript; charset=utf-8"),
-        body,
-    )
+pub fn browser_module<B>(request: &Request<B>) -> Response<Vec<u8>> {
+    const { Script::new(include_str!("../browser/rsauthnz.js")) }.serve(request)
+}
+
+/// The components of `browser/components.js`, one element for each journey of a person, such as `<rsauthnz-sign-in>`.
+/// The response is as for [`browser_module`]. The script imports `./rsauthnz.js`, so serve the two in one directory.
+#[must_use]
+pub fn browser_components<B>(request: &Request<B>) -> Response<Vec<u8>> {
+    const { Script::new(include_str!("../browser/components.js")) }.serve(request)
 }
 
 /// A `303 See Other` response to `path`, a path of the site, such as the page after a sign-in.

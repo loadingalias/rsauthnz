@@ -1,8 +1,8 @@
 # Build an account page
 
-On an account page, a person checks and changes their names, passkeys, sessions, and other access. The
-[browser adapter](browser-adapter.md#the-account-and-its-sessions) has one call for each change, and the
-[web example](web-example.md) has a complete page.
+On an account page, a person checks and changes their names, passkeys, sessions, and other access. The element
+[`<rsauthnz-account>`](components.md) is a complete page. This guide explains each value and each change, and gives the calls of the
+[browser adapter](browser-adapter.md#the-account-and-its-sessions) for a page of your own.
 
 ## Show the account
 
@@ -29,7 +29,7 @@ Put each name in `textContent`, never in `innerHTML`.
 
 A sensitive change needs a sign-in in the last 5 minutes, in which the device verified the person. So a stolen session cannot
 make it. The [calls with a star](browser-adapter.md#the-calls) need it. Without it, the call throws a `Problem` with the
-recovery `verify`, and nothing changed. Then ask the person to sign in, and make the change again:
+recovery `verify`, and nothing changed. The element then asks for the passkey, and makes the change again. On a page of your own:
 
 ```js
 async function run(change, confirm) {
@@ -83,17 +83,11 @@ An invitation lets one person make one account. To accept no other sign-up, give
 
 1. In your [policy](authorization.md#write-the-policy), permit `rsauthnz:account.invite` on `rsauthnz:site` for each person who can
    invite.
-2. On a page of this person, make the invitation, and send its link to the recipient:
+2. Show `<rsauthnz-invite>` to this person. It makes a link, and the person sends it to the recipient.
+3. Serve a page with `<rsauthnz-invitation next="/">` at `/join`. It makes the account, signs in, and opens `/`.
 
-   ```js
-   const link = `${location.origin}/join#${await invite("bob@app.example")}`;
-   ```
-
-3. On your page `/join`, make the account from a click:
-
-   ```js
-   join.onclick = async () => { await activate(location.hash.slice(1)); await signIn(); };
-   ```
+On pages of your own, `invite("bob@app.example")` gives the part of the link after `#`, and `activate(invitation)` makes the account.
+Call `activate` from a click.
 
 Each person who has the link can use it, one time, for 24 hours. The part after `#` never goes to a server or into its log. The
 activation refuses if the policy no longer permits the person who invited. After a lost answer of `invite`, make a new invitation.
@@ -109,7 +103,7 @@ println!("https://www.app.example/join#{}", invitation.as_str());
 ## Show the activity of an account
 
 `activity()` gives each change of the access of the account, the newest first, so the person finds a change that they did not
-make. A page has at most 64 changes. Give its `next` to the call for the page after it.
+make. No element shows it. A page has at most 64 changes. Give its `next` to the call for the page after it.
 
 ```json
 {"activity":[{"action":"rsauthnz:passkey.sign-in","time":1800000000,"client":"Chrome on macOS","agent":null}],"next":null}

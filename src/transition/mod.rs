@@ -1055,6 +1055,9 @@ pub enum Cause {
     GrantEnded,
     /// Another account holds the name: choose another one.
     NameTaken,
+    /// No account links the identity of a provider sign-in: make an account with the provider, or link the identity to an
+    /// account.
+    NoAccount,
     /// The site holds no usable API grant of a provider: the owner connects the provider again.
     ProviderConsent,
     /// The token of a run of a workload is not of the workload that the owner approved: compare its claims with the
@@ -1064,12 +1067,13 @@ pub enum Cause {
 
 impl Cause {
     /// Each cause.
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::ApprovalRequired,
         Self::ApprovalDenied,
         Self::BudgetSpent,
         Self::GrantEnded,
         Self::NameTaken,
+        Self::NoAccount,
         Self::ProviderConsent,
         Self::WorkloadMismatch,
     ];
@@ -1085,6 +1089,7 @@ impl Cause {
             Self::BudgetSpent => "budget-spent",
             Self::GrantEnded => "grant-ended",
             Self::NameTaken => "name-taken",
+            Self::NoAccount => "no-account",
             Self::ProviderConsent => "provider-consent",
             Self::WorkloadMismatch => "workload-mismatch",
         }

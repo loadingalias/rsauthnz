@@ -21,7 +21,7 @@ await grant(agent, {
 
 - `unit` is an identifier of your application. `limit` is in its smallest step, such as cents.
 - `period` is the length of each window in seconds, at least 60. The first window starts at the grant, not on a calendar day.
-  With no `period`, the limit is for the whole grant.
+  The grant can end in its first window. With no `period`, the limit is for the whole grant.
 - `threshold` is optional. The owner approves each operation whose cost is over it. Do not use it with `approval: true`,
   which asks for each operation.
 

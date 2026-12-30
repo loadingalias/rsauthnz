@@ -44,19 +44,16 @@ To try a sign-in with a local Keycloak, run the [web example](web-example.md#sig
 
 3. Mount the [route set](http-binding.md#the-route-set).
    Keep query strings, request bodies, cookies, and provider credentials out of each log, also of a proxy.
-4. Call the [browser adapter](browser-adapter.md) from one button for each action:
+4. Name the provider to the [components](components.md#set-the-access-and-the-words). The sign-in and the account then show a button
+   for each action:
 
    ```js
-   import { providerSignUp, providerSignIn, linkProvider, providerLinks, unlinkProvider } from "/rsauthnz.js";
-   const work = "https://accounts.example";
-   signup.onclick = () => providerSignUp(work, "alice");
-   signin.onclick = () => providerSignIn(work);
-   link.onclick = () => linkProvider(work);
-   list.onclick = async () => showLinks(await providerLinks()); // [{ issuer, subject }]
-   remove.onclick = () => unlinkProvider(selectedLink);
+   configure({ providers: { "https://accounts.example": "Work" } });
    ```
 
-The provider sends the browser to the callback. The callback finishes the sign-in and opens `/`.
+   On a page of your own, call the [browser adapter](browser-adapter.md#identity-providers) from one button for each action.
+
+The provider sends the browser to the callback. The callback finishes the sign-in, and opens the page that started it.
 If the callback page cannot confirm the result, call `session()` or `providerLinks()` before a new start. Never send a
 code again.
 
@@ -110,8 +107,12 @@ owner of the token. The [`github` constructor](../../src/oidc/profiles.rs) shows
 
 A sensitive change needs a [fresh user verification](accounts.md#fresh-user-verification).
 `Config::discovery` and `Config::native` ask the provider for one with each redirect: an authentication at most 300 seconds
-old, with a signed `auth_time`. The Google, Entra, Apple, and GitHub profiles do not, so those sign-ins permit no
-sensitive change. For an OpenID Connect provider that gives `auth_time`, set `config.verification = Verification::Recent`.
+old, with a signed `auth_time`. For another OpenID Connect provider that gives `auth_time`, set
+`config.verification = Verification::Recent`.
+
+The Google, Entra, Apple, and GitHub profiles do not ask for one, so those sign-ins permit no sensitive change. An account with
+only such a link signs in, but it can never add a passkey, approve an agent, or erase itself. For these changes, let the
+person make the account with a passkey, and then link the provider.
 
 ### Check the UserInfo subject
 
@@ -130,7 +131,8 @@ This check needs a confidential client with bearer tokens, so it excludes DPoP, 
 - The issuer and the subject name a provider identity. An email address, a name, or a group never links, finds, or
   recovers an account.
 - An identity links to one account, and an account has at most 16 links.
-- A sign-in with an identity that has no link refuses. Offer a sign-up or a link.
+- A sign-in with an identity that has no link refuses with the type [`no-account`](problems.md#no-account). The page of the
+  callback tells the person to make an account.
 - A sign-up with a linked identity signs in to its account.
 - A link and an unlink need a fresh user verification. An unlink ends no [session](sessions.md#end-a-session).
 - A link is a sign-in method, as a passkey is. An account keeps at least one of them, and a recovery code does not count.

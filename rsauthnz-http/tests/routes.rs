@@ -255,10 +255,14 @@ fn the_route_set_serves_the_journey_of_the_quickstart() {
         site.send(&mut laptop, "GET", "/unknown", b"").status(),
         StatusCode::NOT_FOUND
     );
-    assert_eq!(
-        site.send(&mut laptop, "GET", "/rsauthnz.js", b"").status(),
-        StatusCode::OK
-    );
+    for script in ["", "-components", "-provider", "-logout"] {
+        let path = format!("/rsauthnz{script}.js");
+        assert_eq!(
+            site.send(&mut laptop, "GET", &path, b"").status(),
+            StatusCode::OK,
+            "{path}"
+        );
+    }
     std::fs::remove_dir_all(&dir).expect("remove the directory");
 }
 

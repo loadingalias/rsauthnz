@@ -414,18 +414,6 @@ async fn a_new_account_name_needs_a_fresh_verification_and_the_next_options_give
     assert!(options.contains(r#""name":"ally","displayName":"Ally""#), "{options}");
 }
 
-#[test]
-fn the_page_gives_the_names_and_the_passkeys_of_the_account_to_the_signals_api_at_each_load() {
-    let page = include_str!("../www/app.js");
-    let (_, load) = page.split_once("async function load()").expect("the load");
-    let (load, _) = load.split_once("\n}\n").expect("the end of the load");
-    let (_, tail) = load.rsplit_once("}));").expect("the lists of the account");
-    assert!(
-        tail.contains("signalRenamed(account)") && tail.contains("signalAccepted("),
-        "{tail}"
-    );
-}
-
 /// A request for sign-in options over HTTP/1.1 with std I/O.
 fn http1(address: core::net::SocketAddr) -> String {
     let mut stream = std::net::TcpStream::connect(address).expect("a connection");

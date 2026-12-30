@@ -42,6 +42,11 @@ The grant of the agent, or its credential, ended: it passed its deadline, or the
 Another account holds the name. The recovery is `refuse`. The person chooses another name. A sign-up shows which names
 are taken by nature, so the type tells no more than the journey.
 
+## no-account
+
+No account links the identity of a sign-in at an identity provider. The recovery is `restart`. The person makes an account with
+the provider, or signs in another way and links the identity ([Link identities to accounts](provider-sign-in.md#link-identities-to-accounts)).
+
 ## provider-consent
 
 The owner has no connection that a call to the provider can use. No consent exists, an unlink or the provider ended it, or

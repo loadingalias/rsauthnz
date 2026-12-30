@@ -1089,14 +1089,14 @@ fn a_parent_enrolls_a_child_through_the_routes_and_ends_it() {
 
 /// Contract: an enrollment request names its first grant with a reason, and one approval of its owner binds the agent
 /// and decides the grant. The finish writes both, so the first credential works with no second approval. The grant keeps
-/// only what the owner holds, and an approval that names more than the request refuses. A pairing offer with a grant
-/// gives the agent that pairs access at once.
+/// only what the owner holds, and an approval that names more than the request refuses. The grant can end in the first
+/// window of a budget. A pairing offer with a grant gives the agent that pairs access at once.
 #[test]
 fn one_approval_binds_an_agent_and_issues_its_first_grant() {
     let site = Site::new("first-grant");
     let (mut browser, _) = site.signed_in("alice", &Passkey::new(Algorithm::Ed25519, -8, 1));
     let key = AgentKey::new(9);
-    let asked = r#"[{"resource":"test:doc-1","action":"test:doc.read","budget":{"unit":"iso4217:EUR","limit":9}},{"resource":"test:doc-1","action":"test:doc.write"}]"#;
+    let asked = r#"[{"resource":"test:doc-1","action":"test:doc.read","budget":{"unit":"iso4217:EUR","limit":9,"period":604800}},{"resource":"test:doc-1","action":"test:doc.write"}]"#;
     let enroll = format!(
         r#"{{"name":"build-agent","key":"{}","loopback":"{LOOPBACK}","deadline":{},"permissions":{asked},"reason":"Triage the docs"}}"#,
         base64url(&key.public),

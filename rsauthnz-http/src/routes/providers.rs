@@ -49,14 +49,6 @@ pub(super) fn identities(items: &mut json::Array<'_>, links: &[Link]) -> Result<
     Ok(())
 }
 
-pub(super) fn script(bytes: &[u8]) -> Response<Vec<u8>> {
-    Response::builder()
-        .header(CONTENT_TYPE, "text/javascript; charset=utf-8")
-        .header(CACHE_CONTROL, "no-store")
-        .body(bytes.to_vec())
-        .expect("fixed headers")
-}
-
 /// Only base64url text enters the page. A query or a form cannot add markup.
 fn page(data: &[u8]) -> Answer {
     (!data.is_empty() && data.len() <= BODY_BYTES_MAX).ok_or_else(refuse)?;

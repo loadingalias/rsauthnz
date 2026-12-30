@@ -1,0 +1,4 @@
+/* The components take the font and the color of the page. The guide "Show a journey with a component" gives the
+   properties for the other parts. */
+:root { color-scheme: light dark; font: 1rem/1.5 system-ui, sans-serif }
+body { max-inline-size: 42rem; margin: 2rem auto; padding-inline: 1rem }

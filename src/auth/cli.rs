@@ -7,7 +7,8 @@ use alloc::vec::Vec;
 
 use rscrypto::SecretVec;
 
-use super::{Auth, Error, issuer, manage, site_id};
+use super::agents::answer;
+use super::{Auth, CHECKS_MAX, Error, issuer, manage, site_id};
 use crate::account::{Account, FRESH_MAX, Fresh};
 use crate::agent::{DeviceCode, Loopback, RedirectCode, UserCode};
 use crate::cli::Call;
@@ -46,16 +47,17 @@ impl<S: Store + Journal + Clone> Auth<S> {
     /// [`Error::NoIssuer`] with no issuer key. [`Error::Local`] for a code that is not an open request. The errors of
     /// [`Auth::slot`] and [`Slot::commit`](super::Slot::commit).
     pub async fn cli_request(&self, access: &Access, code: &UserCode) -> Result<Request, Error<<S as Store>::Error>> {
-        let loaded = self.verifiers()?;
-        let cli = &loaded.cli;
-        let now = self.now();
-        let mut slot = self.take(None, now).await?;
-        let (store, _, random) = slot.parts();
-        let (proposal, plan, checked) = cli.request(store, access, code, now, random).await?;
-        let receipt = slot.commit(proposal, plan, now).await?;
-        checked
-            .release(&Outcome::Accepted(receipt))
-            .ok_or(Error::Outcome(Recovery::Restart))
+        let cli = &self.verifiers()?.cli;
+        let mut slot = self.slot().await?;
+        for _ in 0..CHECKS_MAX {
+            let now = self.now();
+            let (store, _, random) = slot.parts();
+            let (proposal, plan, checked) = cli.request(store, access, code, now, random).await?;
+            if let Some(answer) = answer(checked, slot.commit(proposal, plan, now).await) {
+                return answer;
+            }
+        }
+        Err(Error::Outcome(Recovery::Restart))
     }
 
     /// The approval of the CLI request `code` by the account of `access`, with a fresh user verification. For a request
@@ -101,15 +103,17 @@ impl<S: Store + Journal + Clone> Auth<S> {
     ///
     /// The errors of [`Self::cli_request`].
     pub async fn cli_decline(&self, access: &Access, code: &UserCode) -> Result<(), Error<<S as Store>::Error>> {
-        let loaded = self.verifiers()?;
-        let now = self.now();
-        let mut slot = self.take(None, now).await?;
-        let (store, _, random) = slot.parts();
-        let (proposal, plan, checked) = loaded.cli.decline(store, access, code, now, random).await?;
-        let receipt = slot.commit(proposal, plan, now).await?;
-        checked
-            .release(&Outcome::Accepted(receipt))
-            .ok_or(Error::Outcome(Recovery::Restart))
+        let cli = &self.verifiers()?.cli;
+        let mut slot = self.slot().await?;
+        for _ in 0..CHECKS_MAX {
+            let now = self.now();
+            let (store, _, random) = slot.parts();
+            let (proposal, plan, checked) = cli.decline(store, access, code, now, random).await?;
+            if let Some(answer) = answer(checked, slot.commit(proposal, plan, now).await) {
+                return answer;
+            }
+        }
+        Err(Error::Outcome(Recovery::Restart))
     }
 
     /// A new CLI request of the CLI `name` with the key `holder` (its encoded public key), and the loopback listener of

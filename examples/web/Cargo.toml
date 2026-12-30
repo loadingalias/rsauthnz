@@ -1,6 +1,6 @@
 [package]
 name = "web"
-description = "A web application on axum that mounts rsauthnz-http: passkeys, sessions, invitations, and recovery on the memory binding."
+description = "A web application on axum that mounts rsauthnz-http: each journey of a person, on the memory binding."
 edition.workspace = true
 license.workspace = true
 
@@ -13,7 +13,7 @@ http = "1.5"
 rsauthnz = { workspace = true, features = ["native-custody"] }
 # The memory binding of the storage contract, and the executor of the effects of the driver on it.
 rsauthnz-conformance.workspace = true
-# The checks and the responses of a site that serves browsers, and the browser adapter.
+# The checks and the responses of a site that serves browsers, and the components of its pages.
 rsauthnz-http.workspace = true
 # The JSON of the request bodies and the responses, and the base64url of the identifiers in them.
 rscodec = { workspace = true, features = ["base64", "json", "std"] }

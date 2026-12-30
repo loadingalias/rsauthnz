@@ -205,14 +205,8 @@ impl HealthRecord {
 
     /// The pages of the record, the routes of the agents, and the route set of its `Auth`.
     pub fn router(&self) -> Router {
-        let page = |text: &'static str| {
-            get(move || async move {
-                let mut response = Response::new(Body::from(text));
-                let html = header::HeaderValue::from_static("text/html; charset=utf-8");
-                response.headers_mut().insert(header::CONTENT_TYPE, html);
-                response
-            })
-        };
+        let file = |kind: &'static str, text: &'static str| get(async move || ([(header::CONTENT_TYPE, kind)], text));
+        let page = |text| file("text/html; charset=utf-8", text);
         let record = self.clone();
         let chart = move |request: AxumRequest| async move { record.serve(request, Self::read).await };
         let record = self.clone();
@@ -229,6 +223,10 @@ impl HealthRecord {
         };
         Router::new()
             .route("/", page(include_str!("../www/index.html")))
+            .route(
+                "/site.js",
+                file("text/javascript; charset=utf-8", include_str!("../www/site.js")),
+            )
             .route(AGENT_PAGE, page(include_str!("../www/agent.html")))
             .route(CONSENT_PAGE, page(include_str!("../www/consent.html")))
             .route(CHART, get(chart))

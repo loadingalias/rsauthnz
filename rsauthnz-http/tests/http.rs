@@ -4,15 +4,15 @@
 use core::time::Duration;
 
 use http::header::{HeaderMap, HeaderValue};
-use http::{Request, StatusCode, Version};
+use http::{Request, Response, StatusCode, Version};
 use rsauthnz::id::Id;
 use rsauthnz::limits::Limits;
 use rsauthnz::passkey::{Keys, RelyingParty};
 use rsauthnz::session::Identifier;
 use rsauthnz::transition::{Cause, Recovery};
 use rsauthnz_http::{
-    CookieName, Error, Problem, ProblemKind, RELATED_ORIGINS, Refusal, SameSite, Site, browser_module, json,
-    machine_json, problem, redirect, related_origins,
+    CookieName, Error, Problem, ProblemKind, RELATED_ORIGINS, Refusal, SameSite, Site, browser_components,
+    browser_module, json, machine_json, problem, redirect, related_origins,
 };
 
 const ORIGIN: &str = "https://app.example";
@@ -305,27 +305,78 @@ fn the_related_origins_document_is_the_webauthn_object_of_each_related_origin() 
     );
 }
 
+/// A script of the binding, for a request.
+type Script = fn(&Request<()>) -> Response<Vec<u8>>;
+
+/// The text of `script`.
+fn text(script: Script) -> String {
+    let response = script(&Request::new(()));
+    assert_eq!(response.headers()["content-type"], "text/javascript; charset=utf-8");
+    String::from_utf8(response.into_body()).expect("a script in UTF-8")
+}
+
+/// The lines of `module` that load another module.
+fn imports(module: &str) -> Vec<&str> {
+    let loads = |line: &&str| line.starts_with("import ") || line.starts_with("} from ") || line.contains("import(");
+    module.lines().filter(loads).collect()
+}
+
 #[test]
 fn the_browser_module_imports_nothing_and_stays_under_16_kib() {
-    let response = browser_module();
-    assert_eq!(response.headers()["content-type"], "text/javascript; charset=utf-8");
-    let module = str::from_utf8(response.body()).unwrap();
+    let module = text(browser_module);
     assert!(module.len() <= 16 * 1024, "{} bytes", module.len());
-    // The positive control: the search sees the statements of the module.
-    assert!(module.lines().any(|line| line.starts_with("export ")));
-    let imports = module.lines().filter(|line| {
-        let line = line.trim_start();
-        line.starts_with("import ") || line.contains("import(") || line.contains("require(")
+    assert_eq!(imports(&module), [""; 0]);
+}
+
+/// A name of a person or a program is text. The browser journeys show it in a page, and this check runs with no browser:
+/// the components have no call that makes markup from a string, and they load only the browser module.
+#[test]
+fn the_components_load_only_the_browser_module_and_make_no_markup_from_a_string() {
+    let module = text(browser_components);
+    assert_eq!(imports(&module), ["import {", r#"} from "./rsauthnz.js";"#]);
+    for call in [
+        "innerHTML",
+        "outerHTML",
+        "AdjacentHTML",
+        "setHTML",
+        "ContextualFragment",
+        "DOMParser",
+        "write(",
+    ] {
+        assert!(!module.contains(call), "{call}");
+    }
+}
+
+/// A browser gets each version of a script one time, and the next version at its next load.
+#[test]
+fn a_browser_loads_a_script_again_only_after_a_change() {
+    let held = |tags: &str| Request::get("/").header("if-none-match", tags).body(()).unwrap();
+    let scripts: [Script; 2] = [browser_module, browser_components];
+    let [module, components] = scripts.map(|script| {
+        let first = script(&Request::new(()));
+        assert_eq!(first.headers()["cache-control"], "no-cache");
+        first.headers()["etag"].to_str().unwrap().to_owned()
     });
-    assert_eq!(imports.count(), 0);
+    for (script, tag, other) in [(scripts[0], &module, &components), (scripts[1], &components, &module)] {
+        // A proxy that compresses a script makes its tag weak, and a cache can name more than one version.
+        for tags in [tag.clone(), format!("W/{tag}"), format!("{other}, {tag}")] {
+            let again = script(&held(&tags));
+            assert_eq!(
+                (again.status(), again.body().len()),
+                (StatusCode::NOT_MODIFIED, 0),
+                "{tags}"
+            );
+            assert_eq!(again.headers()["etag"], tag.as_str());
+        }
+        assert_eq!(script(&held(other)).status(), StatusCode::OK);
+    }
 }
 
 /// A provider can delete a passkey at `signalUnknownCredential`, so `signIn` calls it only after the recovery
 /// `forget`, which the server gives only for a passkey that a removal ended. The module keeps `forget` from the body.
 #[test]
 fn the_sign_in_of_the_module_tells_the_provider_to_forget_only_a_removed_passkey() {
-    let response = browser_module();
-    let module = str::from_utf8(response.body()).unwrap();
+    let module = text(browser_module);
     let (_, sign_in) = module.split_once("export async function signIn(").expect("the sign-in");
     let (sign_in, _) = sign_in.split_once("\n}\n").expect("the end of the sign-in");
     let calls: Vec<&str> = sign_in.lines().filter(|line| line.contains("signalDeleted(")).collect();
@@ -342,8 +393,7 @@ fn the_sign_in_of_the_module_tells_the_provider_to_forget_only_a_removed_passkey
 /// module give the provider the result of their commit, so a page needs no Signals call for them.
 #[test]
 fn the_changes_of_the_module_tell_the_provider_after_their_commit() {
-    let response = browser_module();
-    let module = str::from_utf8(response.body()).unwrap();
+    let module = text(browser_module);
     let steps = |function: &str| {
         let start = format!("export async function {function} {{\n");
         let (_, body) = module.split_once(&start).expect("the function");

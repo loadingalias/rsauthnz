@@ -89,25 +89,19 @@ Serve this page at `/approve`, or give another path to `Builder::approval_page`:
 <meta charset="utf-8">
 <title>Approve</title>
 <rsauthnz-approval></rsauthnz-approval>
-<script type="module" src="/rsauthnz-approval.js"></script>
+<script type="module" src="/rsauthnz-components.js"></script>
 ```
 
-The element shows each operation with **Approve with a passkey** and **Deny**. Only the signed-in owner of the agent can open
-it. [The approval component](browser-adapter.md#show-an-approval-with-the-component) has its attributes, its events, and the
-calls for a page of your own.
+The [element](components.md) shows each operation with **Approve with a passkey** and **Deny**. Only the owner of the agent can open
+it, and a signed-out owner signs in there. For a page with your own cards, call the
+[browser adapter](browser-adapter.md#agents-oauth-clients-and-clis).
 
 After **Deny**, each new request of the agent for an approval refuses for 5 minutes.
 
 ### List what waits for the owner
 
-`approvals()` gives each operation and each [grant request](grants.md#let-an-agent-ask-for-a-grant) that waits for the
-signed-in person:
-
-```js
-import { approvals } from "/rsauthnz.js";
-const { approvals: operations, requests } = await approvals();
-for (const { instance, expires } of operations) link(`/approve?instance=${instance}`, expires);
-```
+With no query, the same page lists each operation and each [grant request](grants.md#let-an-agent-ask-for-a-grant) that waits for
+the signed-in person. `approvals()` gives this list to a page of your own.
 
 ### Approve several operations with one touch
 

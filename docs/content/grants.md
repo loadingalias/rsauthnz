@@ -9,7 +9,9 @@ Start with an [enrolled agent](agent-enrollment.md). The site needs a policy and
 
 ## Give a grant
 
-On your page, after a sign-in of the owner in the last 5 minutes:
+The element [`<rsauthnz-agents>`](components.md) lists the agents of the owner. There the owner gives, changes, and ends the
+[access that your page offers](components.md#set-the-access-and-the-words). On a page of your own, after a sign-in of the owner in
+the last 5 minutes:
 
 ```js
 import { agents, grant, revokeGrant } from "/rsauthnz.js";
@@ -133,20 +135,12 @@ An enrolled agent can ask for its first grant, for more access, or for more time
    send the same body again.
 3. The agent gives `page` to its owner. A notifier can do it too, from the event
    [`grant-requested-1`](events.md#grant-requested-1).
-4. Your page `/approve` shows the request, and the owner decides:
+4. The owner decides on your [approval page](operation-approval.md#show-the-approval-page), after a sign-in in the last 5 minutes.
+   It shows the reason, and each permission that the owner holds now. An approval grants only these, and the owner can give less.
+   It keeps the allowance of the current grant, so the agent can give them to [child agents](#let-an-agent-enroll-child-agents).
 
-   ```js
-   import { change } from "/rsauthnz.js";
-   const request = new URLSearchParams(location.search).get("request");
-   const shown = await change("/grant-requests/review", { request });
-   // Show shown.name, shown.reason, shown.deadline, shown.allowance, and each permission of shown.held as text.
-   approve.onclick = () => change("/grant-requests/approve", { request });
-   deny.onclick = () => change("/grant-requests/deny", { request });
-   ```
-
-   `shown.held` has the permissions that the owner holds now. An approval grants only these. It keeps `shown.allowance`, so
-   the agent can give them to [child agents](#let-an-agent-enroll-child-agents). It needs a sign-in in the last
-   5 minutes. For less access, add `deadline` and `permissions` to the approval. A wider grant refuses.
+   A page of your own sends `{"request":"…"}` with `change` to `/grant-requests/review`, and then to `/grant-requests/approve` or
+   `/grant-requests/deny`. For less access, it adds `deadline` and `permissions` to the approval.
 5. The agent reads `{"status":"pending"}`, `"granted"`, or `"denied"` from `POST /grant-requests/status` with
    `{"request":"…"}`. After `granted`, it gets a credential.
 
@@ -181,7 +175,8 @@ owner can revoke a child as each other agent.
 
 ## Show the active access
 
-Show each session of `sessions()` and each agent of `agents()` on one page. For each agent:
+Show `<rsauthnz-account>` and `<rsauthnz-agents>` on one page, so the owner finds each session, CLI, and agent there. On a page of
+your own, show each session of `sessions()` and each agent of `agents()`. For each agent:
 
 - Show `workload` first, because the site verified it. Then show `fingerprint`, and `name` as a claim of the agent.
 - Mark an agent whose `grant` is `null`. It has no access, and the owner can find an agent that they did not add.
@@ -193,9 +188,9 @@ A [recovery](recovery.md) of the account keeps its agents. Ask the owner to revi
 
 ### Stop each agent at once
 
-`change("/agents/stop")` ends each agent of the owner and each of their grants, in one commit. Use it when a key leaked and
-the owner does not know which one. Each next request, connection, and token of these agents refuses. The owner then enrolls
-the agents again.
+**Stop all agents** in the element, or `change("/agents/stop")`, ends each agent of the owner and each of their grants, in one
+commit. Use it when a key leaked and the owner does not know which one. Each next request, connection, and token of these
+agents refuses. The owner then enrolls the agents again.
 
 ## Find who had access at a time
 

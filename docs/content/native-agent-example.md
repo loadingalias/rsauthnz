@@ -55,7 +55,7 @@ Run each `cargo` command from the root of the repository, with the paths of the 
 
    It prints `Serving https://localhost:8445 through 127.0.0.1:8095, and the bedside port 127.0.0.1:8446.` and serves
    until you stop it with Ctrl-C.
-3. Open `https://localhost:8445`. Sign up with a name and a passkey.
+3. Open `https://localhost:8445`, and make an account with a name and a passkey.
 4. In a third terminal, enroll the agent:
 
    ```sh
@@ -63,18 +63,17 @@ Run each `cargo` command from the root of the repository, with the paths of the 
    ```
 
    The agent prints its code, the address of the approval page, and `Key fingerprint …`, and it opens the page in your
-   browser. On the page, sign in, compare the fingerprint with the one in the terminal, and select
-   **Approve this agent**. The browser goes back to the agent, which prints `Enrolled as …`.
-5. Reload the page of the record, and select **Grant ward 4B for this shift** for `ward-agent`. A grant needs a recent
-   sign-in: select **Sign in with a passkey** first when the page asks for it.
-6. Stream vital signs:
+   browser. Compare the key on the page with the one in the terminal. Select **Allow** for the three actions of Ward 4B,
+   and the end of the access **in 12 hours**. Then select **Approve**. The browser goes back to the agent, which prints
+   `Enrolled as …`.
+5. Stream vital signs:
 
    ```sh
    cargo run --locked -p native-agent --bin ward-agent -- vitals ca.der north-general/ward-4b 4b-01
    ```
 
    The agent prints `Kept pulse 68, SpO2 95.` and one more reading every 2 seconds. Keep it running.
-7. In a fourth terminal, record a dose and read the chart:
+6. In a fourth terminal, record a dose and read the chart:
 
    ```sh
    cargo run --locked -p native-agent --bin ward-agent -- dose north-general/ward-4b 4b-02 paracetamol 1000
@@ -83,20 +82,21 @@ Run each `cargo` command from the root of the repository, with the paths of the 
 
    The first command prints `Recorded dose` and the 22 characters of the dose identity. The chart gives each reading
    and the dose, each with `"agent"` and `"nurse"`. A chart of `north-general/ward-5a` gets `403`.
-8. Select **Add ward 5A** on the page of the record. The agent gets a credential of the new grant at its next
-   command, and a chart of `north-general/ward-5a` gets `200`.
-9. Connect the clinical assistant:
+7. On the page of the record, select **Change** for `ward-agent`, and **Allow** for the actions of Ward 5A. Then select
+   **Give this access**. The agent gets a credential of the new grant at its next command, and a chart of
+   `north-general/ward-5a` gets `200`.
+8. Connect the clinical assistant:
 
    ```sh
    cargo run --locked -p native-agent --bin clinical-assistant -- north-general/ward-4b
    ```
 
-   It opens the consent page. Choose the ward, and select **Allow chart reads for this shift**. The browser goes back
-   to the assistant, which prints the chart.
-10. Select **Revoke access** for `ward-agent`. The stream of step 6 prints
-    `The record refused the reading: the agent has no grant` and stops.
+   It opens the consent page. Select **Allow** for the chart of Ward 4B, and then the button **Allow**. The browser goes
+   back to the assistant, which prints the chart.
+9. Select **Change** for `ward-agent`, and then **End the access**. The stream of step 5 prints
+   `The record refused the reading: the agent has no grant` and stops.
 
-The record refuses a signed request in the first 32 seconds after its start. Steps 3 to 5 take longer than that.
+The record refuses a signed request in the first 32 seconds after its start. Steps 3 and 4 take longer than that.
 
 ## A lost answer
 
@@ -118,7 +118,8 @@ agent prints `The reply was lost. Do not give the dose again.` and an `outcome` 
   [`assistant.rs`](../../examples/native-agent/src/assistant.rs) is the clinical assistant.
 
 `cargo xtask test -p native-agent` runs the journeys with a test authenticator in place of a person. It passes on macOS aarch64,
-and on Ubuntu 26.04 x86_64 and aarch64, with glibc and with musl. No run with a person and a passkey provider is recorded.
+and on Ubuntu 26.04 x86_64 and aarch64, with glibc and with musl. The steps of this guide passed in Chrome 159 on macOS aarch64,
+with the virtual authenticator of Chrome. No run with a person and a passkey provider is recorded.
 
 ## Clean up
 

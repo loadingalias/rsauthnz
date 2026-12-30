@@ -103,10 +103,7 @@ async fn observe(origin: &str, headers: HeaderMap, body: String) -> StatusCode {
 fn main() -> Result<(), Box<dyn core::error::Error>> {
     let (transport, directory) = serve::arguments()?;
     let directory = directory.ok_or("Use providers [--https] ISSUER_DIRECTORY.")?;
-    let (before, after) = include_str!("../www/index.html")
-        .split_once(r#"<script type="module" src="/app.js"></script>"#)
-        .ok_or("The account page needs its app.js module.")?;
-    let page = Html(format!("{before}{}{after}", include_str!("providers/page.html")));
+    let page = Html(web::page("Provider checks", include_str!("providers/page.html")));
     let routes = axum::Router::new()
         .route("/run", get(move || async move { page }))
         .route(

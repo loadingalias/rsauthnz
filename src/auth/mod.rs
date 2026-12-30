@@ -196,8 +196,8 @@ const SITE_ATTEMPTS: u32 = 2;
 /// The time between two raises of the clock record of a binding with a clock record, by one driver.
 const RAISE_INTERVAL: Duration = Duration::from_secs(1);
 
-/// The most checks of one identifier in one request. The commit of a use can conflict with another request of the
-/// browser. The second check then commits again, and the third one reads the result.
+/// The most checks of one session identifier or of one user code in one request. The commit of a check can conflict with
+/// another request of the browser. The second check then commits again, and the third one reads the result.
 const CHECKS_MAX: u32 = 3;
 
 /// The most proposals of one operation of a budget. A conflict shows that another operation changed the budget first, and

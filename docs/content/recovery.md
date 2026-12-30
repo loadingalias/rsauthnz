@@ -6,7 +6,7 @@ either, because the library has no reset for an operator.
 
 ## Give a recovery code
 
-After a sign-in, call `recoveryCode()` from your [account page](accounts.md):
+A signed-in person makes a code in the element [`<rsauthnz-account>`](components.md). On a page of your own, call `recoveryCode()`:
 
 ```js
 import { recoveryCode } from "/rsauthnz.js";
@@ -18,7 +18,7 @@ After a lost answer, ask for a new code. The store holds only a digest, so nobod
 
 ## Recover the account
 
-On a page that needs no session, ask for the account name and the code:
+`<rsauthnz-sign-in>` and `<rsauthnz-recovery>` ask for the account name and the code. On a page of your own, which needs no session:
 
 ```js
 import { recover, recoveryCode } from "/rsauthnz.js";

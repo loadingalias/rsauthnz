@@ -137,6 +137,7 @@ If the build refuses, [`auth::Error`](../../src/auth/mod.rs) gives the cause and
 
 | You want to | Read |
 | --- | --- |
+| Show a ready page for each journey | [Show a journey with a component](components.md) |
 | Set how long people stay signed in | [Keep a person signed in](sessions.md) |
 | Show passkeys, names, and activity, or invite a person | [Manage accounts](accounts.md) |
 | Let a person in who lost each passkey | [Recover an account](recovery.md) |

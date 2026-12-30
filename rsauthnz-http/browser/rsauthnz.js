@@ -27,22 +27,19 @@ export async function signIn({
     const publicKey = PublicKeyCredential.parseRequestOptionsFromJSON(json);
     if (consent && !(await consent(publicKey))) return null;
     const request = { publicKey, signal };
-    let ended;
+    let end;
     if (conditional) {
       // A conditional request has no timeout, but its challenge ends.
-      const end = new AbortController();
-      ended = setTimeout(() => end.abort(), json.timeout || 300000);
+      end = AbortSignal.timeout(json.timeout || 300000);
       request.mediation = "conditional";
-      request.signal = signal ? AbortSignal.any([signal, end.signal]) : end.signal;
+      request.signal = signal ? AbortSignal.any([signal, end]) : end;
     }
     let credential;
     try {
       credential = await navigator.credentials.get(request);
     } catch (error) {
-      if (conditional && error.name === "AbortError" && !signal?.aborted) continue;
+      if (end?.aborted && !signal?.aborted) continue;
       throw error;
-    } finally {
-      clearTimeout(ended);
     }
     try {
       return await change(finish, credential.toJSON(), { signal });
@@ -121,19 +118,19 @@ export const account = () => read("/account");
 /** A page of the changes of the account, the newest first: `{ activity, next }`. */
 export const activity = (after) => read("/activity", after);
 
-const startProvider = async (path, body) => location.assign((await post(path, body, "restart")).address);
-/** @returns {Promise<"browser-unsupported" | "provider-unsupported" | "fedcm">} */
-export async function providerSignIn(issuer) {
-  const redirect = async () => {
-    await startProvider("/provider/sign-in", { issuer });
-    return "browser-unsupported";
-  };
+// Opens the provider. The page of its callback then opens `next` (`provider.js`).
+const leave = ({ address }, next) => {
+  sessionStorage.setItem("rsauthnz.next", next);
+  location.assign(address);
+};
+const startProvider = async (path, body, next = location.href) => leave(await post(path, body, "restart"), next);
+
+/** Sign in at the provider `issuer`. The browser then opens `next`, a page of this site. The default is this page. */
+export async function providerSignIn(issuer, next = location.href) {
+  const redirect = () => startProvider("/provider/sign-in", { issuer }, next);
   if (!globalThis.IdentityCredential || !navigator.credentials?.get) return redirect();
   const provider = await post("/provider/fedcm/options", { issuer }, "restart");
-  if (provider.address) {
-    location.assign(provider.address);
-    return "provider-unsupported";
-  }
+  if (provider.address) return leave(provider, next);
   let credential;
   try {
     credential = await navigator.credentials.get({ identity: { mode: "active", providers: [provider] } });
@@ -141,15 +138,14 @@ export async function providerSignIn(issuer) {
     if (error.name === "NotSupportedError") return redirect();
     throw error;
   }
-  if (typeof credential?.token !== "string" || !credential.token) throw new Problem("refuse", 0);
   const headers = { "Content-Type": "application/jwt" };
   await change("/provider/fedcm/finish", {}, { redirect: "error", headers, body: credential.token });
-  location.replace("/");
-  return "fedcm";
+  history.replaceState(null, "", next);
+  location.reload();
 }
-export const providerSignUp = (issuer, name) => startProvider("/provider/sign-up", { issuer, name });
-export const linkProvider = (issuer) => startProvider("/provider/link", { issuer });
-export const connectProvider = (issuer) => startProvider("/provider/connect", { issuer });
+export const providerSignUp = (issuer, name, next) => startProvider("/provider/sign-up", { issuer, name }, next);
+export const linkProvider = (issuer, next) => startProvider("/provider/link", { issuer }, next);
+export const connectProvider = (issuer, next) => startProvider("/provider/connect", { issuer }, next);
 export const providerLinks = async () => (await read("/provider/links"))?.links ?? [];
 export const unlinkProvider = ({ issuer, subject }) => change("/provider/unlink", { issuer, subject });
 
@@ -313,7 +309,7 @@ async function post(path, body = {}, lost, init) {
 }
 
 // A read: its JSON, or `null` with no session.
-async function read(path, after) {
+export async function read(path, after) {
   const response = await fetch(after ? `${path}?after=${after}` : path).catch(() => {
     throw new Problem("restart", 0);
   });

@@ -9,10 +9,10 @@ use core::time::Duration;
 use std::sync::PoisonError;
 
 use super::documents::Lookup;
-use super::{Auth, Error, issuer, manage};
+use super::{Auth, CHECKS_MAX, Error, issuer, manage};
 use crate::account::{FRESH_MAX, Fresh};
 use crate::agent::{
-    self, Child, ChildEnd, DeviceCode, Enrollment, Finish, FirstGrant, Identity, Loopback, Pairing, Platform,
+    self, Checked, Child, ChildEnd, DeviceCode, Enrollment, Finish, FirstGrant, Identity, Loopback, Pairing, Platform,
     RedirectCode, Request, Rotation, Standing, Started, Status, UserCode,
 };
 use crate::authz::{self, Granted};
@@ -28,8 +28,20 @@ use crate::session::Access;
 use crate::session_binding::{Challenge, Connection, Session};
 use crate::store::{self, Journal, Store};
 use crate::time::Reading;
-use crate::transition::{Key, OperationId, Outcome, Recover as _, Recovery};
+use crate::transition::{Key, OperationId, Outcome, Receipt, Recover as _, Recovery};
 use rscrypto::SecretString;
+
+/// The answer of `checked`, the check of a user code, after its commit. `None` after a conflict: another page of the person
+/// checked the code first, so check it again. Each answer costs one commit.
+pub(super) fn answer<T, E>(checked: Checked<T>, committed: Result<Receipt, Error<E>>) -> Option<Result<T, Error<E>>> {
+    if let Err(Error::Outcome(Recovery::Restart)) = committed {
+        return None;
+    }
+    Some(committed.and_then(|receipt| {
+        let answer = checked.release(&Outcome::Accepted(receipt));
+        answer.ok_or(Error::Outcome(Recovery::Restart))
+    }))
+}
 
 impl<S: Store + Journal + Clone> Auth<S> {
     /// A new enrollment request of an agent, from `enrollment`: its key, its name, the loopback address of a local
@@ -92,19 +104,17 @@ impl<S: Store + Journal + Clone> Auth<S> {
     /// [`Error::Agent`] for a code that is not an open request. The errors of [`Auth::slot`] and
     /// [`Slot::commit`](super::Slot::commit).
     pub async fn agent_request(&self, access: &Access, code: &UserCode) -> Result<Request, Error<<S as Store>::Error>> {
-        let now = self.now();
-        let mut slot = self.take(None, now).await?;
-        let (store, _, random) = slot.parts();
-        let (proposal, plan, checked) = self
-            .inner
-            .grants
-            .agents
-            .request(store, access, code, now, random)
-            .await?;
-        let receipt = slot.commit(proposal, plan, now).await?;
-        checked
-            .release(&Outcome::Accepted(receipt))
-            .ok_or(Error::Outcome(Recovery::Restart))
+        let agents = &self.inner.grants.agents;
+        let mut slot = self.slot().await?;
+        for _ in 0..CHECKS_MAX {
+            let now = self.now();
+            let (store, _, random) = slot.parts();
+            let (proposal, plan, checked) = agents.request(store, access, code, now, random).await?;
+            if let Some(answer) = answer(checked, slot.commit(proposal, plan, now).await) {
+                return answer;
+            }
+        }
+        Err(Error::Outcome(Recovery::Restart))
     }
 
     /// The approval of the enrollment request `code` by the account of `access`, with a fresh user verification. The
@@ -155,15 +165,17 @@ impl<S: Store + Journal + Clone> Auth<S> {
     /// [`Error::Agent`] for a code that is not an open request. The errors of [`Auth::slot`] and
     /// [`Slot::commit`](super::Slot::commit).
     pub async fn agent_decline(&self, access: &Access, code: &UserCode) -> Result<(), Error<<S as Store>::Error>> {
-        let now = self.now();
-        let mut slot = self.take(None, now).await?;
-        let (store, _, random) = slot.parts();
-        let decline = self.inner.grants.agents.decline(store, access, code, now, random);
-        let (proposal, plan, checked) = decline.await?;
-        let receipt = slot.commit(proposal, plan, now).await?;
-        checked
-            .release(&Outcome::Accepted(receipt))
-            .ok_or(Error::Outcome(Recovery::Restart))
+        let agents = &self.inner.grants.agents;
+        let mut slot = self.slot().await?;
+        for _ in 0..CHECKS_MAX {
+            let now = self.now();
+            let (store, _, random) = slot.parts();
+            let (proposal, plan, checked) = agents.decline(store, access, code, now, random).await?;
+            if let Some(answer) = answer(checked, slot.commit(proposal, plan, now).await) {
+                return answer;
+            }
+        }
+        Err(Error::Outcome(Recovery::Restart))
     }
 
     /// A new pairing code of the account of `access`, with a fresh user verification. The person copies it into the

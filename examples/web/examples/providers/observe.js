@@ -1,6 +1,4 @@
-// Observe the public options and results of this page. The account forms use the unmodified web application.
-import { capabilities, register, signIn } from "/rsauthnz.js";
-
+// Reports the public options and results of this page. The components do the journeys, as in the web example.
 const send = window.fetch.bind(window);
 const byId = (id) => document.getElementById(id);
 const show = (message) => { byId("provider-status").textContent = message; };
@@ -95,52 +93,31 @@ for (const [target, method, event] of [
   }
 }
 
-const browser = navigator.userAgent.includes("Firefox/") ? "firefox" : navigator.userAgent.includes("Chrome/") ? "chrome" : "safari";
-const testName = sessionStorage.getItem("rsauthnz-e8-name") ?? "e8-" + browser + "-" + crypto.randomUUID().slice(0, 8);
-sessionStorage.setItem("rsauthnz-e8-name", testName);
-document.querySelector("#sign-up input").value = testName;
-await import("/app.js");
-report("page", "ready");
-const features = await capabilities();
-for (const [key, event] of [["conditionalGet", "conditional-get"], ["conditionalCreate", "conditional-create"]]) {
-  report(event, features[key] === true ? "yes" : features[key] === false ? "no" : "missing");
-}
+const testName = sessionStorage.getItem("rsauthnz-name") ?? "test-" + crypto.randomUUID().slice(0, 8);
+sessionStorage.setItem("rsauthnz-name", testName);
 
-let pending;
-const stop = byId("stop-conditional");
-stop.onclick = () => pending?.abort();
-for (const id of ["sign-in", "sign-up"]) byId(id).addEventListener("submit", () => pending?.abort(), true);
-
-async function conditional(create) {
-  if (pending) return;
-  pending = new AbortController();
-  stop.disabled = false;
-  const signal = pending.signal;
-  try {
-    show(create ? "Waiting for conditional creation." : "Select the passkey from the name field.");
-    if (!create) document.querySelector("#sign-in input").focus();
-    const result = create ?
-      await register({ options: "/passkeys/add/options", finish: "/passkeys/add/finish", conditional: true, signal }) :
-      await signIn({ options: "/sign-in/options", finish: "/sign-in/finish", conditional: true, signal });
-    report("conditional-result", result === null ? "unsupported" : "ok");
-    if (result === null) show(create ? "Use Add a passkey for explicit registration." : "Use Sign in with a passkey.");
-    else location.reload();
-  } catch (error) {
-    report("conditional-result", error.name === "AbortError" ? "stopped" : "refused");
-    show(error.recovery === "verify" ? "Sign in again before adding a passkey." : "The conditional request stopped. Check the account.");
-  } finally {
-    pending = undefined;
-    stop.disabled = true;
+addEventListener("DOMContentLoaded", async () => {
+  show("Use the name " + testName + ".");
+  report("page", "ready");
+  const { capabilities, register, signIn } = await import("/rsauthnz.js");
+  const features = await capabilities();
+  for (const [key, event] of [["conditionalGet", "conditional-get"], ["conditionalCreate", "conditional-create"]]) {
+    report(event, features[key] === true ? "yes" : features[key] === false ? "no" : "missing");
   }
-}
-
-byId("conditional-get").onclick = () => conditional(false);
-byId("conditional-create").onclick = () => conditional(true);
-byId("cancel-consent").onclick = async () => {
-  pending?.abort();
-  const result = await signIn({ options: "/sign-in/options", finish: "/sign-in/finish", consent: () => false });
-  if (result === null) {
+  byId("conditional-create").onclick = async () => {
+    try {
+      const paths = { options: "/passkeys/add/options", finish: "/passkeys/add/finish" };
+      const result = await register({ ...paths, conditional: true });
+      report("conditional-result", result === null ? "unsupported" : "ok");
+      show(result === null ? "This browser makes no passkey without a prompt." : "The browser made a passkey.");
+    } catch (error) {
+      report("conditional-result", error.name === "AbortError" ? "stopped" : "refused");
+      show(error.recovery === "verify" ? "Sign in again first." : "The browser made no passkey.");
+    }
+  };
+  byId("cancel-consent").onclick = async () => {
+    if (await signIn({ consent: () => false }) !== null) return;
     report("consent", "canceled");
     show("Sign-in canceled before the provider prompt.");
-  }
-};
+  };
+});

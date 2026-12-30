@@ -4,7 +4,7 @@ The core runs in a dedicated browser Worker, and it compiles for iOS and Android
 thread. Your host gives it each input. Use it for an app that [checks grants offline](trust-snapshots.md#check-the-grant-of-an-agent-offline),
 or that has a [local authority](local-authority.md) and no server.
 
-To sign people in on a page, use the [browser adapter](browser-adapter.md) instead.
+To sign people in on a page, use a [component](components.md) instead.
 
 ## Build the module
 
@@ -46,8 +46,9 @@ If you change the core, run this command on a Mac:
 cargo xtask portable
 ```
 
-It builds the example for the Worker and for both mobile targets. Then it runs the example in Chrome, Firefox, and Safari,
-together with the browser adapter and its approval component. Before the first run:
+It builds the example for the Worker and for both mobile targets. Then it runs the example in Chrome, Firefox, and Safari. Each
+browser also does each journey of the [components](components.md), and axe-core checks each page. The first run downloads axe-core
+into `target/`. Before the first run:
 
 1. Install Chrome and Firefox in `/Applications`.
 2. Run `sudo safaridriver --enable`.
@@ -57,7 +58,7 @@ Quit Safari before each run, and keep the Mac unlocked. Safari shows one window 
 
 | Failure | Cause |
 | --- | --- |
-| `gave another report` | A case has another result in that browser. The command prints each line that differs from `report.txt` and `page.txt` in `xtask/portable` |
+| `gave another report` | A case has another result in that browser. The command prints each line that differs from `xtask/portable/report.txt` and `examples/web/examples/journeys/report.txt` |
 | `closure:` | The core got another crate, or native custody. Review the crate, and add it to `CLOSURE` in `xtask/src/portable.rs` |
 | `module:` | The module has an import, shared memory, or another export |
 | `trap:` in a report | The module panicked |

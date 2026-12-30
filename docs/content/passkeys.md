@@ -1,8 +1,8 @@
 # Sign people in with passkeys
 
 A passkey is a key pair that the password manager or the security key of a person keeps for one site. The
-[route set](http-binding.md) and the [browser adapter](browser-adapter.md) run each sign-up and sign-in, as the
-[quickstart](quickstart.md) shows. This page gives the choices that you make for a site, and the correction of each refusal.
+[route set](http-binding.md) and a [component](components.md) or the [browser adapter](browser-adapter.md) run each sign-up and
+sign-in. This page gives the choices that you make for a site, and the correction of each refusal.
 
 ## Choose the domain
 

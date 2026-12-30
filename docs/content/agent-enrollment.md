@@ -64,8 +64,8 @@ program in another language [computes the fingerprint](custody.md#hold-a-key-of-
 
 ## Pair an agent
 
-1. On your page, the owner selects the first grant of the agent and asks for a code. This needs a sign-in in the last 5
-   minutes. The code serves one agent, for 10 minutes.
+1. The owner makes a code with the element [`<rsauthnz-pairing>`](components.md), and selects the first grant there. This needs a
+   sign-in in the last 5 minutes. The code serves one agent, for 10 minutes. A page of your own calls `pairingCode`:
 
    ```js
    import { pairingCode } from "/rsauthnz.js";
@@ -76,7 +76,7 @@ program in another language [computes the fingerprint](custody.md#hold-a-key-of-
    ```
 
    `pairingCode()` gives a code with no grant.
-2. The page shows the code once. Tell the owner to give it only to their own agent.
+2. The page shows the code once. The owner gives it only to their own agent.
 3. The agent makes its key, and sends the key with the code. Send the code only in a body, never in an address.
 
    ```http
@@ -106,20 +106,12 @@ committed, and else a refusal.
    The address is `http://127.0.0.1:<port>/<path>` or `http://[::1]:<port>/<path>`, with no query. The name `localhost`
    refuses.
 2. The answer has `agent`, `user_code`, `device_code`, and `verification_uri_complete`. The agent keeps `device_code` secret,
-   and opens `verification_uri_complete` in the browser. That is your page `/agent`, with the user code in its query:
+   shows its key fingerprint, and opens `verification_uri_complete` in the browser. That is your page `/agent`, with the user
+   code in its query. Serve the element [`<rsauthnz-agent>`](components.md) there. The owner compares the key with the one that
+   the agent shows, and approves the agent. This needs a sign-in in the last 5 minutes.
 
-   ```js
-   import { agentRequest, agentApprove, agentDecline } from "/rsauthnz.js";
-   const code = new URLSearchParams(location.search).get("code");
-   const request = await agentRequest(code); // Show request.name, request.fingerprint, and request.grant as text.
-   approve.onclick = async () =>
-     location.assign((await agentApprove(code, request.accountId, request.grant)).redirect);
-   decline.onclick = () => agentDecline(code);
-   ```
-
-   The approval needs a sign-in in the last 5 minutes. Without one, `agentRequest` and `agentApprove` throw a problem with the
-   recovery [`verify`](browser-adapter.md#handle-a-problem). The owner compares the fingerprint with the one that the agent
-   shows.
+   A page of your own calls `agentRequest(code)`, and shows `name`, `fingerprint`, and `grant` of the answer as text. Then it
+   calls `agentApprove(code, accountId, grant)`, and opens `redirect` of its answer, or it calls `agentDecline(code)`.
 3. The browser goes to the address of the agent with `?code=…`. The agent sends that code with its two other codes:
 
    ```http
@@ -172,8 +164,8 @@ asks again. [Trust snapshots](trust-snapshots.md) explains `freshness`.
 ### Enroll the agent
 
 The agent adds `"token"` to the body of `POST /agents/enroll`, with no `loopback`. Then it shows the user code, and the owner
-opens your page `/agent`. Show `request.workload` first: its `issuer` and its `subject`. The agent sends
-`POST /agents/finish` with no `redirect_code` every 5 seconds, until the answer is not `202`.
+opens your page `/agent`. A page of your own shows `workload` of the request first: its `issuer` and its `subject`. The agent
+sends `POST /agents/finish` with no `redirect_code` every 5 seconds, until the answer is not `202`.
 
 A workload of the [workload authority](workload.md) of this library sends `"credential"` and `"proof"` in place of a token.
 Give its trust to the builder with [`.workloads(…)`](../../src/auth/mod.rs).
@@ -231,8 +223,8 @@ the agent, not the run.
 An agent that takes no input can show its user code. This is the weakest route, so it is off. Turn it on with
 `.remote_agents(Remote::ShownCode)`. The agent enrolls with no `loopback`, and polls `POST /agents/finish` every 5 seconds.
 
-On your page, show the time and the `route` of the request. Ask whether the person started it on another device. Give
-**Decline** the same weight as **Approve**. After five wrong codes, the request ends.
+The page `/agent` warns the owner, and shows the time of the request. It gives **Deny** the same weight as **Approve**. A page of
+your own must do the same. After five wrong codes, the request ends.
 
 ## Ask for the first grant
 
@@ -244,9 +236,10 @@ An agent can ask for its first grant in its enrollment, so one approval gives bo
  "permissions":[{"resource":"app:notes","action":"app:notes.read"}]}
 ```
 
-On your page, `request.grant` then has these members. Show each permission, the deadline, and the reason as text. Give
-`agentApprove` this grant, or a copy with less access: fewer permissions, an earlier deadline, or `approval: true` on a
-permission. A wider one refuses. With no grant in the approval, the agent gets no access.
+The page `/agent` then shows the reason, each permission, and the end. The owner can give less access: fewer permissions, an
+earlier end, or an approval of each operation. A wider grant refuses. When the agent asks for no access, the element offers the
+[access of your page](components.md#set-the-access-and-the-words), so one approval can also give the first grant. On a page of your
+own, `grant` of the request has these members.
 
 The agent chooses what it asks for. For an action that a person must always approve,
 [demand it in your policy](authorization.md#check-an-agent).

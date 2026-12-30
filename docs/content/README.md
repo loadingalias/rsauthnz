@@ -39,6 +39,7 @@ cargo doc --locked --no-deps --workspace --all-features --open
 ## Build the server
 
 - [Serve the routes of a site](http-binding.md)
+- [Show a journey with a component](components.md)
 - [Call the site from a page](browser-adapter.md)
 - [Authorize an operation](authorization.md)
 - [Store the policy as data](policy.md)

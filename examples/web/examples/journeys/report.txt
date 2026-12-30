@@ -1,0 +1,46 @@
+policy: an inline script and eval do not run: ok
+sign-up: ok
+names: ok
+passkeys: ok
+invitation: ok
+sign-in: ok
+confirmation of a change: ok
+recovery: ok
+sessions: ok
+CLI: ok
+agent: ok
+approval: ok
+pairing: ok
+request of an agent: ok
+consent: ok
+stop of all agents: ok
+lost answers: ok
+providers: ok
+words: ok
+export and erasure: ok
+card: Payment
+card: Amount = 1,234.56 EUR
+card: Deposit = 18.446744073709551615 ETH
+card: Messages = 9,007,199,254,740,993 messages
+card: Speed = Instant
+card: Payee = DE89 3704 0044 0532 0130 00
+card: Invoice = https://<strong>pay.example.com:8443</strong>/invoices/42?x=1
+card: Account = bank:account-1
+card: Settles = December 2, 2026 at 2:30:05 PM UTC
+card: Reference = <q>Rent for December</q> <small>The agent wrote this</small>
+card: Payment, Transfer, each labelled by its own title
+card: This request ends at December 2, 2026 at 2:35:00 PM UTC.
+card: Approve with a passkey, Deny
+cards: ok
+events of rsauthnz-account: failed, signedout
+events of rsauthnz-agent: approved, denied, reviewed
+events of rsauthnz-approval: approved, denied, failed, reviewed, signedin, signedout
+events of rsauthnz-cli: approved, denied, failed, reviewed
+events of rsauthnz-consent: approved, denied, reviewed
+events of rsauthnz-invitation: failed, signedin
+events of rsauthnz-recovery: failed, signedin
+events of rsauthnz-sign-in: failed, signedin, signedout
+assertion recovery: one repeat after refusal and none after a lost reply: ok
+renewal: one request after an answer that asks for it, and no error from its lost reply: ok
+fedcm: redirect without support and stop on refusal: ok
+logout: one POST with the hint only in the form: ok

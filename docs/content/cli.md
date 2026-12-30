@@ -9,22 +9,20 @@ no site, see [Open a local authority](local-authority.md).
 ## Prepare the site
 
 1. Give the site an [issuer key](custody.md#give-a-custody-to-a-site) with `.issuer(custody)`.
-2. Serve an approval page, such as `/cli`. It takes the code from its address, or from a form, and shows the request:
+2. Serve an approval page, such as `/cli`. It takes the code from its address or from the person, and shows the request:
 
-   ```js
-   import { cliApprove, cliDecline, cliRequest } from '/rsauthnz.js';
-
-   const cli = await cliRequest(code);
-   details.textContent = `${cli.name} asks to act for ${cli.account}. Key: ${cli.fingerprint}`;
-   approve.onclick = async () => {
-     const { redirect } = await cliApprove(code, cli.accountId);
-     if (redirect) location.href = redirect;
-   };
-   decline.onclick = () => cliDecline(code);
+   ```html
+   <!doctype html>
+   <html lang="en">
+   <meta charset="utf-8">
+   <title>Connect a CLI</title>
+   <rsauthnz-cli></rsauthnz-cli>
+   <script type="module" src="/rsauthnz-components.js"></script>
    ```
 
-Anyone can send a person the code of their own CLI. So ask the person to compare the key with the one in their terminal, and
-to approve only a CLI that they started. When `cli.loopback` is false, the CLI can run on any computer. Then show a warning.
+Anyone can send a person the code of their own CLI. So the [element](components.md) asks the person to compare the key with the one
+in their terminal. For a CLI that can run on any computer, it also shows a warning. A page of your own must do the same with
+`cliRequest`, `cliApprove`, and `cliDecline` of the [browser adapter](browser-adapter.md#agents-oauth-clients-and-clis).
 
 ## Enroll the CLI from a browser
 
@@ -70,8 +68,9 @@ that gets `next` in the answer can use it as its next challenge.
 
 ## List and disconnect a CLI
 
-`GET /clis` gives the CLIs of the signed-in person, each with its name, key fingerprint, and end. `POST /clis/disconnect` with
-`{"serial":…}` ends one. It needs a sign-in in the last 5 minutes. A [recovery of the account](recovery.md) ends each CLI.
+`<rsauthnz-account>` lists the CLIs of the signed-in person, each with its name, key, and end, and **Disconnect** ends one. On a page
+of your own, `read("/clis")` gives the list. `change("/clis/disconnect", { serial })` ends one, after a sign-in in the last
+5 minutes. A [recovery of the account](recovery.md) ends each CLI.
 
 ## Select the custody of the CLI key
 

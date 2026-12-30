@@ -1,7 +1,9 @@
 # Run the web example
 
-The web example is one site on axum. It has the journeys of a person, from the sign-up to the approval of a CLI and of an agent. Read [`src/lib.rs`](../../examples/web/src/lib.rs) for the server, and
-[`www/`](../../examples/web/www/app.js) for the pages. To start your own site, use the [quickstart](quickstart.md).
+The web example is one site on axum, with each journey of a person: from the sign-up to an agent that orders within a budget. Each
+page is one or more [components](components.md). Read [`src/lib.rs`](../../examples/web/src/lib.rs) for the server and its pages, and
+[`www/site.js`](../../examples/web/www/site.js) for the access that a person can give. To start your own site, use the
+[quickstart](quickstart.md).
 
 ## Run the example
 
@@ -17,13 +19,14 @@ with Ctrl+C. The accounts, sessions, and CLIs are in memory, so a restart ends t
 The keys of the site stay in `.rsauthnz-web-example` in your home directory. Delete it when you finish. For another directory, give
 its path: `cargo run --locked -p web -- "$HOME/keys"`.
 
-| On the page | Guide |
-| --- | --- |
-| Sign up, sign in, add a passkey | [Sign people in with passkeys](passkeys.md) |
-| Rename, remove a passkey, end a session, invite | [Build an account page](accounts.md) |
-| Make a recovery code, recover | [Recover an account](recovery.md) |
-| **Connect a CLI** | [Connect a CLI to your account](native-cli-example.md#connect-a-cli-to-your-account) |
-| **Pair an agent**, **Connect an agent with its code** | [Enroll an agent](agent-enrollment.md) |
+| Page | What you do there | Guide |
+| --- | --- | --- |
+| `/` | Sign up, sign in, manage your account and your agents, and invite a person | [Build an account page](accounts.md), [Grant an agent access](grants.md) |
+| `/join` | Make an account from an invitation | [Issue an invitation](accounts.md#issue-an-invitation) |
+| `/recover` | Open your account with a recovery code | [Recover an account](recovery.md) |
+| `/cli` | Approve a CLI | [Connect a CLI to your account](native-cli-example.md#connect-a-cli-to-your-account) |
+| `/agent` | Approve an agent that shows its code | [Enroll an agent](agent-enrollment.md) |
+| `/approve` | Approve an order of an agent | [Approve the operations of an agent](operation-approval.md) |
 
 A page with no session asks for the account and gets `403`. The console of the browser shows this normal answer as an error.
 
@@ -114,7 +117,7 @@ After an interrupted run, remove the container that `docker ps -a --filter name=
    ```
 
 2. Open `https://localhost:8443/run`, and use the test name that the page shows.
-3. Select **Make a passkey**, and then **Sign in with a passkey**. Note the provider and how it verifies you.
+3. Make an account with this name, sign out, and select **Sign in with a passkey**. Note the provider and how it verifies you.
 
 The terminal shows the algorithm of the passkey, the result of the server, and each signal that the browser sent. When you finish,
 delete the test passkeys from the provider, and delete the key directory.
@@ -122,7 +125,8 @@ delete the test passkeys from the provider, and delete the key directory.
 ## Support
 
 These browsers ran on macOS 27.2.1 over HTTPS on 2026-12-11, with Apple Passwords and Touch ID. Each one was offered ML-DSA-65
-first, and selected ES256.
+first, and selected ES256. The pages of that day called the [browser adapter](browser-adapter.md). The
+[components](components.md#tested-browsers), which call it now, ran with a test authenticator.
 
 | Browser | Passed | Not available |
 | --- | --- | --- |

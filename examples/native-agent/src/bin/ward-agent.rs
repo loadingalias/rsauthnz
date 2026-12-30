@@ -66,7 +66,7 @@ async fn main() -> Result<(), Error> {
             println!("Key fingerprint {}", enrollment.fingerprint());
             open(&enrollment.request.page)?;
             let agent = enrollment.finish().await?;
-            println!("Enrolled as {}. Grant it a ward on the page of the record.", agent.id());
+            println!("Enrolled as {}. The page of the record shows its access.", agent.id());
         }
         ["chart", ward] => {
             let (status, chart) = agent.await?.chart(ward).await?;

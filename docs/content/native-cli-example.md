@@ -13,7 +13,7 @@ that `rust-toolchain.toml` pins.
    ```
 
    The browser opens the approval page. In a script, the CLI only prints the address.
-3. Compare the fingerprint with your terminal, and select **Approve this CLI**. The terminal prints the account.
+3. Compare the fingerprint with your terminal, and select **Approve**. The terminal prints the account.
 4. Make another call:
 
    ```sh

@@ -252,14 +252,7 @@ impl Bank {
 
     /// The pages of the bank, its payment route, and the route set of its `Auth`.
     pub fn router(&self) -> Router {
-        let page = |text: &'static str| {
-            get(move || async move {
-                let mut response = Response::new(Body::from(text));
-                let html = header::HeaderValue::from_static("text/html; charset=utf-8");
-                response.headers_mut().insert(header::CONTENT_TYPE, html);
-                response
-            })
-        };
+        let page = |text: &'static str| get(async move || ([(header::CONTENT_TYPE, "text/html; charset=utf-8")], text));
         let bank = self.clone();
         let payments = move |request: AxumRequest| async move { bank.serve(request, Self::pay).await };
         let bank = self.clone();

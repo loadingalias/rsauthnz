@@ -1,0 +1,637 @@
+// A person uses each component of the site in a frame, with their agents and their CLI. The report has one line for
+// each journey. The first failure ends the run, because each journey starts from the state of the one before it.
+import { cases } from "./adapter.js";
+import { reviews } from "./reviews.js";
+
+// A name that gives elements to a component that makes markup from it.
+const MARKUP = "<img src=x onerror=alert(1)><b>Bo</b>";
+
+/** What the pages of the frame share (`device.js`). `passkey` is the number of the passkey that the person selects, or
+ * the name of the error of a prompt that gives none. */
+const device = globalThis.device = {
+  run, passkeys: 0, passkey: undefined, select: undefined, file: undefined,
+  answers: {}, signals: [], errors: [], events: new Set(),
+};
+
+// The result of the step `name` of the server.
+async function run(name, body = "") {
+  const text = typeof body === "string" ? body : JSON.stringify(body);
+  const response = await fetch(`/run/${name}`, { method: "POST", body: text });
+  if (!response.ok) throw Error(`${name}: ${await response.text()}`);
+  return response.text();
+}
+const json = async (name, body) => JSON.parse(await run(name, body));
+
+let frame;
+const page = () => frame.contentDocument;
+const configure = (settings) => frame.contentWindow.configure(settings);
+const roots = () => [...page().querySelectorAll("*")].map((element) => element.shadowRoot).filter(Boolean);
+const root = (part) => page().querySelector(`rsauthnz-${part}`)?.shadowRoot;
+const all = (selector) => roots().flatMap((root) => [...root.querySelectorAll(selector)]);
+const plain = (node) => node?.textContent ?? "";
+
+// The value of `look` as soon as it has one.
+async function until(look, what) {
+  for (let turn = 0; turn < 500; turn++) {
+    const value = await look();
+    if (value) return value;
+    // Safari slows each timer of a page that no person sees, so the server keeps the time.
+    await run("wait");
+  }
+  throw Error(`no ${what} on ${frame.contentWindow.location}: ${roots().map(plain).join(" | ")}`);
+}
+
+function equal(value, expected) {
+  if (value !== expected) throw Error(`${value} is not ${expected}`);
+}
+
+// Opens the page `address` of the site in a new frame, which has the width of a small telephone.
+async function open(address) {
+  const { pathname, search, hash } = new URL(address, location.href);
+  const src = pathname + search + hash;
+  device.select = undefined;
+  frame = Object.assign(document.createElement("iframe"), { width: 320, height: 640, title: "The site", src });
+  const loaded = new Promise((resolve) => frame.addEventListener("load", resolve, { once: true }));
+  document.body.replaceChildren(frame);
+  await loaded;
+}
+
+// The visible control of `part` with the accessible name `name`.
+const find = (part, name, selector = "a, button, summary") =>
+  [...root(part)?.querySelectorAll(selector) ?? []].find((node) => {
+    const own = node.ariaLabel ?? node.textContent;
+    return node.checkVisibility() && (name instanceof RegExp ? name.test(own) : own === name);
+  });
+
+// Uses a control as a person with a keyboard does. The focus stays in the component, and nothing covers it.
+async function press(part, name, selector) {
+  const node = await until(() => find(part, name, selector), `control ${name} in ${part}`);
+  node.focus();
+  node.dispatchEvent(new KeyboardEvent("keyup", { key: "Tab", bubbles: true }));
+  node.click();
+  const here = () => page() === node.ownerDocument;
+  await until(() => !here() || !root(part).querySelector("[aria-busy=true]"), `end of ${name}`);
+  await until(() => {
+    const { activeElement } = here() ? root(part) : {};
+    const { x, y, width, height } = activeElement?.getBoundingClientRect() ?? {};
+    return !here() || activeElement?.contains(root(part).elementFromPoint(x + width / 2, y + height / 2));
+  }, `focus in view after ${name}`);
+}
+
+// Gives `value` to the visible field with the label `name`.
+async function fill(part, name, value, within = "") {
+  const own = (label) => [...label.childNodes].filter((node) => node !== label.control).map(plain).join("");
+  const { control } = await until(() => [...root(part)?.querySelectorAll(`${within} label`) ?? []]
+    .find((label) => label.checkVisibility() && own(label) === name), `field ${name} in ${part}`);
+  control.value = value;
+  control.dispatchEvent(new Event("change"));
+}
+
+const shows = (part, text) => until(() => plain(root(part)).includes(text), `text "${text}" in ${part}`);
+const hides = (part, text) => until(() => !plain(root(part)).includes(text), `end of "${text}" in ${part}`);
+// The secret that the component shows one time.
+const secret = (part) =>
+  until(() => root(part)?.querySelector("[role=status] code")?.textContent, `secret in ${part}`);
+
+// Checks the page with each of its parts open: WCAG 2.2 AA in the light and the dark scheme, no element from a name, no
+// value that is no text, no text over the edge, and no error.
+async function check() {
+  const closed = all("details:not([open])");
+  for (const details of closed) details.open = true;
+  // axe sees no color under the status line, which stays in view.
+  for (const { style } of all("[role=status]")) style.position = "static";
+  equal(all("img, b, script, style, iframe").length, 0);
+  equal(/\[object|undefined|null|NaN|Invalid/.exec(roots().map(plain).join())?.[0], undefined);
+  const { documentElement: html } = page();
+  equal(html.scrollWidth, html.clientWidth);
+  for (const colorScheme of ["light", "dark"]) {
+    // axe takes a page with no color as white.
+    Object.assign(html.style, { colorScheme, background: "Canvas", color: "CanvasText" });
+    const found = await violations();
+    if (found) throw Error(`${colorScheme}: ${found}`);
+  }
+  for (const { style } of all("[role=status]")) style.position = "";
+  for (const details of closed) details.open = false;
+  equal(device.errors.splice(0).join(), "");
+}
+
+async function violations() {
+  const values = ["wcag2a", "wcag2aa", "wcag21a", "wcag21aa", "wcag22aa"];
+  const results = await frame.contentWindow.axe.run({ runOnly: { type: "tag", values } });
+  // A result that axe leaves to a person fails too.
+  return [...results.violations, ...results.incomplete].map(({ id, nodes }) =>
+    `${id}: ${nodes.map((node) => `${node.target} ${node.failureSummary}`)}`).join("; ");
+}
+
+async function signIn(passkey = device.passkey) {
+  device.passkey = passkey;
+  await open("/");
+  await press("sign-in", "Sign in with a passkey");
+  await shows("sign-in", "Signed in as");
+}
+
+// The member `name` of the query that the browser brings to a program or to the identity provider.
+const answered = (name) => until(() => {
+  const { pathname, search } = frame.contentWindow.location;
+  return pathname === "/run/callback" && new URLSearchParams(search).get(name);
+}, `answer with ${name}`);
+
+const ORDERS = { resource: "web:orders", action: "web:orders.place" };
+/** The agent that signs each order. */
+let agent;
+const order = (id, cents) => json(`signed/orders?${agent}`, { id, article: MARKUP, cents });
+
+// A new agent asks for `access`, or for none, and shows its code.
+async function enroll(name, access) {
+  const asked = await json("program/agents/enroll", { name, key: await run("agent"), ...access });
+  agent = asked.agent;
+  return asked;
+}
+
+const journeys = {
+  async "sign-up"() {
+    await open("/");
+    await until(() => find("sign-in", "Make an account"), "sign-in");
+    equal(all("button").filter((button) => plain(button) === "Sign in with a passkey").length, 1);
+    await check();
+    // axe sees the components: it finds this button with no name.
+    const nameless = root("sign-in").appendChild(page().createElement("button"));
+    equal((await violations()).split(":")[0], "button-name");
+    nameless.remove();
+    await fill("sign-in", "Name of a new account", "alice");
+    await press("sign-in", "Make an account");
+    await shows("sign-in", "Signed in as alice.");
+    equal(device.signals.splice(0).map(([signal]) => signal).join(), "CurrentUserDetails,AllAcceptedCredentials");
+  },
+
+  async names() {
+    await fill("account", "Name that others see", MARKUP);
+    await press("account", "Save the names");
+    await shows("account", "Done.");
+    await shows("sign-in", `Signed in as ${MARKUP}.`);
+  },
+
+  async passkeys() {
+    await press("account", /^Change: /);
+    await fill("account", "New name", "first");
+    await press("account", /^Rename: /);
+    await press("account", "Add a passkey");
+    await press("account", /^Change: (?!first)/);
+    await fill("account", "New name", MARKUP);
+    await press("account", /^Rename: /);
+    await press("account", "Change: first");
+    device.signals.length = 0;
+    await press("account", "Remove: first");
+    equal(device.signals.splice(0)[0][0], "UnknownCredential");
+    await press("account", `Change: ${MARKUP}`);
+    await press("account", `Remove: ${MARKUP}`);
+    await shows("account", "Your last way to sign in stays.");
+  },
+
+  async invitation() {
+    const alice = device.passkey;
+    await fill("invite", "Name of the new account", "bob");
+    await press("invite", "Invite");
+    const link = await secret("invite");
+    await check();
+    await press("sign-in", "Sign out");
+    await open(link);
+    await until(() => find("invitation", "Make your passkey"), "invitation");
+    await check();
+    await press("invitation", "Make your passkey");
+    await shows("sign-in", "Signed in as bob.");
+    await press("sign-in", "Sign out");
+    await open(link);
+    await press("invitation", "Make your passkey");
+    await shows("invitation", "This invitation ended, or a person used it.");
+    device.passkey = alice;
+  },
+
+  async "sign-in"() {
+    // The developer opens the site at an origin that its passkeys do not have, and the console gets the reason.
+    const alice = device.passkey;
+    device.passkey = "SecurityError";
+    await open("/");
+    await press("sign-in", "Sign in with a passkey");
+    await shows("sign-in", "The passkey request stopped. You can try again.");
+    equal(device.errors.splice(0).length, 1);
+    device.passkey = alice;
+    // Another site never gets the person.
+    await open("/?next=//evil.example/");
+    await press("sign-in", "Sign in with a passkey");
+    await shows("sign-in", "Signed in as");
+    await press("sign-in", "Sign out");
+    // A place of this page opens no other page, so the components go on.
+    await open("/?next=%23place");
+    await press("sign-in", "Sign in with a passkey");
+    equal(frame.contentWindow.location.hash, "#place");
+    await shows("sign-in", "Signed in as");
+    await press("sign-in", "Sign out");
+    // The challenge of the autofill ends, and the page gets another one.
+    let starts = 0;
+    device.answers["/sign-in/options"] = () => {
+      starts++;
+      return new Response('{"challenge":"AAAA","timeout":50}');
+    };
+    await open("/");
+    await until(() => starts > 1, "second challenge");
+    device.answers = {};
+    await open("/?next=/cli");
+    await (await until(() => device.select, "autofill"))();
+    await shows("cli", "Review the request");
+  },
+
+  async "confirmation of a change"() {
+    const alice = device.passkey;
+    await run("clock", "360");
+    await open("/");
+    device.passkey = "NotAllowedError";
+    await press("account", "Make a new code");
+    await shows("account", "The passkey request stopped. You can try again.");
+    device.passkey = 2;
+    await press("account", "Make a new code");
+    await shows("account", "You signed in to another account. Nothing changed.");
+    await press("sign-in", "Sign out");
+    await signIn(alice);
+    await run("clock", "360");
+    await press("account", "Make a new code");
+    device.code = await secret("account");
+    await hides("account", "Confirm this change");
+  },
+
+  async recovery() {
+    // The code does not stay on the page of the next person.
+    await press("sign-in", "Sign out");
+    await hides("account", device.code);
+    await press("sign-in", "I lost my passkeys");
+    await fill("sign-in", "Name of the account", "alice");
+    await fill("sign-in", "Recovery code", device.code);
+    await press("sign-in", "Recover the account");
+    await shows("sign-in", "Your other passkeys, sessions, and CLIs ended.");
+    const next = await secret("sign-in");
+    await press("sign-in", "Sign out");
+    await open("/recover");
+    await fill("recovery", "Name of the account", "alice");
+    await fill("recovery", "Recovery code", device.code);
+    await press("recovery", "Recover the account");
+    await shows("recovery", "The name or the code is wrong, or the code ended.");
+    await check();
+    await fill("recovery", "Name of the account", "alice");
+    await fill("recovery", "Recovery code", next);
+    await press("recovery", "Recover the account");
+    await secret("recovery");
+  },
+
+  async sessions() {
+    // The person signs in on another computer too.
+    const options = await run("browser/sign-in/options", "{}");
+    await run("browser/sign-in/finish", await run(`get?${device.passkey}`, options));
+    await open("/");
+    await press("account", /^End: /);
+    await until(() => !find("account", /^End: /), "end of the session");
+    // A page with views adds an element again after another part of the page ended the session.
+    const element = page().querySelector("rsauthnz-account");
+    element.remove();
+    await fetch("/sign-out", { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" });
+    page().body.append(element);
+    await until(() => find("sign-in", "Sign in with a passkey"), "sign-in of the page");
+    equal(find("account", "Make a new code"), undefined);
+    await signIn();
+  },
+
+  async CLI() {
+    const code = await run("cli", MARKUP);
+    await open("/cli");
+    await fill("cli", "Code", "BBBB-BBBB");
+    await press("cli", "Review the request");
+    await shows("cli", "No request has this code.");
+    await fill("cli", "Code", code);
+    await press("cli", "Review the request");
+    await shows("cli", `A program with the name ${MARKUP} asks to act for you`);
+    await check();
+    await press("cli", "Approve");
+    await shows("cli", `Approved. Go back to ${MARKUP}.`);
+    equal(await run("cli/finish"), "connected to alice");
+    await open(`/cli?code=${await run("cli", "other")}`);
+    await press("cli", "Deny");
+    await shows("cli", "Denied.");
+    // A CLI on this computer gets the browser back.
+    device.answers["/cli/approve"] = () => new Response('{"redirect":"/run/callback?code=once"}');
+    await open(`/cli?code=${await run("cli", "local")}`);
+    await press("cli", "Approve");
+    equal(await answered("code"), "once");
+    device.answers = {};
+    await open("/");
+    await until(() => find("account", `Disconnect: ${MARKUP}`), "CLI of the account");
+    await check();
+    await press("account", `Disconnect: ${MARKUP}`);
+    await until(() => !find("account", /^Disconnect: /), "end of the CLI");
+  },
+
+  async agent() {
+    await open((await enroll("other")).verification_uri_complete);
+    await press("agent", "Deny");
+    await shows("agent", "Denied.");
+    const deadline = Math.floor(Date.now() / 1000) + 86400;
+    const { user_code, device_code, verification_uri_complete } =
+      await enroll(MARKUP, { reason: MARKUP, deadline, permissions: [ORDERS] });
+    await open(verification_uri_complete);
+    // The agent asks for no budget, and the page has one.
+    await fill("agent", "Limit for 7 days, in EUR", "45");
+    await fill("agent", "Access", "ask");
+    await check();
+    await press("agent", "Approve");
+    await shows("agent", `Approved. Go back to ${MARKUP}.`);
+    equal((await json("program/agents/finish", { user_code, device_code })).recovery, undefined);
+    await open("/");
+    await shows("agents", "0.00 EUR of 45.00 EUR spent");
+  },
+
+  async approval() {
+    // The person opens the link of the agent with no session, and signs in to another account first.
+    const alice = device.passkey;
+    await press("sign-in", "Sign out");
+    await open((await order("1", 500)).page);
+    device.passkey = 2;
+    await press("approval", "Sign in with a passkey");
+    await shows("approval", "This request ended, or it is for another account.");
+    await check();
+    await press("approval", "Sign out");
+    device.passkey = alice;
+    await press("approval", "Sign in with a passkey");
+    await shows("approval", `Your agent ${MARKUP} asks for this:`);
+    equal([...root("approval").querySelectorAll("dl > div")].map((row) => [...row.children].map(plain).join("=")).join(),
+      `Article=${MARKUP} The agent wrote this,Price=5.00 EUR`);
+    await check();
+    await press("approval", "Approve with a passkey");
+    await shows("approval", "Approved.");
+    equal(JSON.stringify(await order("1", 500)), "{}");
+    await order("2", 700);
+    await press("approval", "Show what waits");
+    await shows("approval", "Price7.00 EUR");
+    await check();
+    await press("approval", "Order");
+    await press("approval", "Deny");
+    await shows("approval", "Denied.");
+    equal((await order("2", 700)).recovery, "refuse");
+    await open("/approve?instance=AAAA");
+    await shows("approval", "This request ended, or it is for another account.");
+  },
+
+  async pairing() {
+    await open("/");
+    // One thousand, or 1 with three places: the form refuses it.
+    await fill("pairing", "Limit for 7 days, in EUR", "1,000");
+    await press("pairing", "Make a pairing code");
+    equal(root("pairing").querySelector("code"), null);
+    await fill("pairing", "Limit for 7 days, in EUR", "40");
+    await press("pairing", "Make a pairing code");
+    const code = await secret("pairing");
+    ({ agent } = await json("program/agents/pair", { code, key: await run("agent"), name: "paired" }));
+    equal(JSON.stringify(await order("3", 1000)), "{}");
+    await open("/");
+    await shows("agents", "10.00 EUR of 40.00 EUR spent");
+    await press("agents", "Change: paired");
+    await fill("agents", "Limit for 7 days, in EUR", "30.00");
+    await press("agents", "Give this access: paired");
+    await shows("agents", "10.00 EUR of 30.00 EUR spent");
+    await press("agents", "Change: paired");
+    await press("agents", "End the access: paired");
+    await shows("agents", "No access");
+  },
+
+  async "request of an agent"() {
+    await json(`ask?${agent}`, MARKUP);
+    await open("/approve");
+    await until(() => find("approval", "paired asks for access"), "request");
+    await check();
+    await press("approval", "paired asks for access");
+    await fill("approval", "Access", "allow");
+    await check();
+    await press("approval", "Approve");
+    await shows("approval", "Approved.");
+    equal(JSON.stringify(await order("4", 1000)), "{}");
+    await open((await json(`ask?${agent}`, "again")).page);
+    await press("approval", "Deny");
+    await shows("approval", "Denied.");
+  },
+
+  async consent() {
+    const query = new URLSearchParams({
+      response_type: "code", client_id: "journeys", redirect_uri: `${location.origin}/run/callback`, state: "s",
+      code_challenge: "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM", code_challenge_method: "S256",
+      resource: "https://orders.example/", scope: "orders",
+    });
+    await open(`/oauth/authorize?${query}`);
+    await shows("consent", "<b>Assistant</b> asks for access");
+    await check();
+    await press("consent", "Allow");
+    await answered("code");
+    await open(`/oauth/authorize?${query}`);
+    await press("consent", "Deny");
+    equal(await answered("error"), "access_denied");
+    await open("/");
+    await shows("agents", "<b>Assistant</b>");
+    await check();
+  },
+
+  async "stop of all agents"() {
+    await press("agents", `Change: ${MARKUP}`);
+    await press("agents", `Remove the agent: ${MARKUP}`);
+    await hides("agents", MARKUP);
+    await press("agents", "Stop all agents");
+    await press("agents", "Stop all agents", "button");
+    await shows("agents", "You have no agents.");
+  },
+
+  async "lost answers"() {
+    device.answers["/recovery-code"] = () => { throw new TypeError("no answer"); };
+    await press("account", "Make a new code");
+    await shows("account", "The answer was lost. This page shows the current state.");
+    device.answers = { "/account": () => new Response("{}", { status: 503 }) };
+    await open("/");
+    await shows("sign-in", "The site is busy. Try again in a moment.");
+    equal(all("button").length, 1);
+    device.answers = {};
+    await press("sign-in", "Try again");
+    await shows("account", "Recovery code");
+  },
+
+  async providers() {
+    const alice = device.passkey;
+    const offer = () => configure({ providers: { "https://id.example": "Example" } });
+    const start = async (address) => {
+      await open(address);
+      await offer();
+    };
+    // The browser comes back from the provider with `answer`, and opens the page `address`. After a refusal, the page of
+    // the callback has a text and a link to the page. This gives the text.
+    const back = async (address, answer = { code: "once" }) => {
+      const query = new URLSearchParams({ ...answer, state: await answered("state") });
+      frame.contentWindow.location.assign(`/provider/callback/example?${query}`);
+      let said;
+      await until(() => {
+        const link = page().querySelector("body > a");
+        if (link) said = plain(page().body);
+        link?.click();
+        const { configure, location: { pathname, search } } = frame.contentWindow;
+        return configure && pathname + search === address;
+      }, `page ${address}`);
+      await offer();
+      return said;
+    };
+    await start("/");
+    await press("account", "Link Example");
+    await answered("state");
+    // The page gave the address of another site.
+    sessionStorage.setItem("rsauthnz.next", "https://evil.example/");
+    await back("/");
+    await until(() => find("account", "Unlink: Example"), "link of the account");
+    await check();
+    await press("account", "Unlink: Example");
+    await until(() => find("account", "Link Example"), "end of the link");
+    await press("sign-in", "Sign out");
+    // A person with no account selects the sign-in.
+    await press("sign-in", "Sign in with Example");
+    equal(await back("/"), "No account here has this sign-in. Return to the site to make an account.");
+    await start("/?next=/recover");
+    await check();
+    await fill("sign-in", "Name of a new account", "carol");
+    await press("sign-in", "Make an account with Example");
+    await back("/recover");
+    await shows("recovery", "Signed in as carol.");
+    // The account has no passkey, so the person confirms a change at the provider.
+    await start("/");
+    await press("account", "Make a new code");
+    await shows("account", "Sign in again, and then make this change.");
+    await press("account", "Sign in with Example");
+    await back("/");
+    await until(() => find("account", "Unlink: Example"), "link of the account");
+    // The session ends while the page is open.
+    await run("clock", "4000");
+    device.passkey = "NotAllowedError";
+    await press("account", "Make a new code");
+    await shows("account", "Sign in to continue.");
+    await until(() => find("sign-in", "Sign in with Example"), "sign-in of the page");
+    // The person opens the link of a program with no session, and still gets its review.
+    const review = `/cli?code=${await run("cli", "other")}`;
+    await start(review);
+    await press("cli", "Sign in with Example");
+    await back(review, { error: "access_denied" });
+    await press("cli", "Sign in with Example");
+    await back(review);
+    await shows("cli", "A program with the name other asks to act for you");
+    await open("/#place");
+    await press("sign-in", "Sign out");
+    // FedCM opens no page of the provider, so the browser loads this page again.
+    await offer();
+    frame.contentWindow.IdentityCredential ??= class {};
+    device.answers["/provider/fedcm/options"] = () => new Response("{}");
+    device.answers["/provider/fedcm/finish"] = () => new Response("{}");
+    device.passkey = "NetworkError";
+    await press("sign-in", "Sign in with Example");
+    await shows("sign-in", "The provider did not sign you in. You can try again.");
+    device.passkey = alice;
+    await press("sign-in", "Sign in with Example");
+    device.answers = {};
+    await signIn();
+  },
+
+  async words() {
+    // Also a permission with no budget, and a budget with no period.
+    const calls = { resource: "web:calls", action: "web:call", budget: { unit: "web:call", limit: 3 } };
+    await configure({ permissions: [ORDERS, calls], words: new Proxy({}, { get: (_, text) => `[${text}]` }) });
+    await shows("account", "[Recovery code]");
+    const english = all("h2, button, summary, label, dt").map(plain).filter((text) => !text.startsWith("["));
+    equal(english.join(), "");
+  },
+
+  async "export and erasure"() {
+    await open("/");
+    await press("account", "Export");
+    equal(JSON.parse(await device.file.text()).displayName, MARKUP);
+    await press("account", "Erase the account", "summary");
+    await fill("account", "Name", "bob", "details");
+    await press("account", "Erase the account", "button");
+    await shows("account", "This is not the name of the account.");
+    await fill("account", "Name", "alice", "details");
+    await press("account", "Erase the account", "button");
+    await shows("account", "The site erased the account.");
+  },
+
+  async cards() {
+    await signIn(2);
+    device.answers["/approvals/review"] = () => new Response(reviews.kinds);
+    await open("/approve?instance=kinds");
+    await configure({ timeZone: "UTC" });
+    await shows("approval", "UTC");
+    report.push(...card(root("approval")));
+    await check();
+    for (const name of ["number", "choice", "time", "kind"]) {
+      device.answers["/approvals/review"] = () => new Response(reviews[name]);
+      await open(`/approve?instance=${name}`);
+      await shows("approval", "This page cannot show the request.");
+      equal(all("section, dl").length, 0);
+      equal(find("approval", /^(Approve|Deny)/), undefined);
+      // The console of the page has the cause.
+      equal(device.errors.splice(0).length, 1);
+    }
+  },
+};
+
+// The card of each kind: its title, each label with the HTML of its value, the status, and the buttons.
+function card(root) {
+  const section = root.querySelector("section");
+  const title = section.querySelector("h2").textContent;
+  const lines = [`card: ${title}`];
+  let text = title;
+  for (const { children: [label, value] } of section.querySelectorAll("dl > div")) {
+    lines.push(`card: ${label.textContent} = ${value.innerHTML}`);
+    text += label.textContent + value.textContent;
+  }
+  equal(section.textContent, text);
+  const titles = [...root.querySelectorAll("section")].map((card) =>
+    root.getElementById(card.getAttribute("aria-labelledby")).textContent);
+  lines.push(`card: ${titles.join(", ")}, each labelled by its own title`);
+  lines.push(`card: ${plain(root.querySelector("section:last-of-type + p"))}`);
+  lines.push(`card: ${[...root.querySelectorAll("button")].map(plain).join(", ")}`);
+  return lines;
+}
+
+const worker = new Promise((resolve) => {
+  const worker = new Worker("worker.js");
+  worker.onmessage = (event) => resolve(event.data);
+  worker.onerror = (event) => {
+    event.preventDefault();
+    resolve(`worker error: ${event.message}\n`);
+  };
+});
+
+const report = [];
+let now = "policy: an inline script and eval do not run";
+try {
+  let evaluated = false;
+  try {
+    evaluated = eval("true");
+  } catch {}
+  equal(globalThis.inline || evaluated, false);
+  report.push(`${now}: ok`);
+  for (const [name, steps] of Object.entries(journeys)) {
+    now = name;
+    await steps();
+    await check();
+    report.push(`${name}: ok`);
+  }
+  const events = Map.groupBy([...device.events].sort(), (event) => event.split(" ")[0]);
+  for (const [element, names] of events) {
+    report.push(`events of ${element}: ${names.map((name) => name.split(" ")[1]).join(", ")}`);
+  }
+  for (const [name, steps] of cases) {
+    now = name;
+    await steps();
+    report.push(`${name}: ok`);
+  }
+} catch (error) {
+  report.push(`${now}: FAIL ${error.message}`);
+}
+fetch("/run/report", { method: "POST", body: `${navigator.userAgent}\n${await worker}${report.join("\n")}\n` });

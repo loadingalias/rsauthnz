@@ -2432,6 +2432,7 @@ impl Recover for Error {
     fn cause(&self) -> Option<Cause> {
         match self {
             Self::Taken => Some(Cause::NameTaken),
+            Self::Unlinked => Some(Cause::NoAccount),
             Self::Transition(error) => error.cause(),
             _ => None,
         }

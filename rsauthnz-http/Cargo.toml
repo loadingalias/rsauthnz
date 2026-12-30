@@ -19,8 +19,8 @@ http = "1.5"
 rsauthnz.workspace = true
 # The JSON of the bodies and the answers of the route set, and the base64url of a session key.
 rscodec = { workspace = true, features = ["base64", "json"] }
-# The generator of each signature of a backend, which its custody takes.
-rscrypto = { workspace = true, features = ["chacha20-rng"] }
+# The generator of each signature of a backend, which its custody takes, and the hash of each script for its entity tag.
+rscrypto = { workspace = true, features = ["chacha20-rng", "rapidhash"] }
 
 [dev-dependencies]
 # The file custody of the site secret of the route tests.
