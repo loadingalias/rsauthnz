@@ -217,6 +217,28 @@ fn an_id_jag_finds_its_account_by_issuer_and_subject() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// Contract: an ID-JAG with a new key of its issuer takes one more fetch of the key set, so a key rotation refuses no
+/// client. A key that the issuer does not have refuses the grant, and it takes at most one fetch in each retry time.
+#[test]
+fn an_id_jag_with_a_new_key_of_its_issuer_takes_one_more_fetch() {
+    let (site, host, dir) = configured(enterprise(true));
+    sign_up(&site, &host);
+    let answer = |seed: u8, jti: &str| {
+        let jag = id_jag(&site, A, seed, jti, "repo.read");
+        token(&site, &request(&site, &jag, Some(jti)))
+    };
+    // A verified ID-JAG of A finds no account.
+    assert_eq!(answer(1, "jag-1"), Err(bridge::Error::Unlinked));
+    site.seconds.fetch_add(60, Ordering::SeqCst);
+    assert_eq!(answer(2, "jag-2"), Err(bridge::Error::Unlinked), "the new key");
+    for jti in ["jag-3", "jag-4"] {
+        let refused = Err(bridge::Error::IdJag(rsauthnz::jose::Error::Key));
+        assert_eq!(answer(3, jti), refused, "no key of the issuer");
+    }
+    assert_eq!(host.lock().expect("the provider").keys, 2);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// Contract: with no live grant and no pre-approval of the policy, the refusal names the interactive approval.
 #[test]
 fn with_no_grant_and_no_preapproval_the_refusal_names_the_interactive_approval() {

@@ -73,6 +73,8 @@ struct Provider {
     /// The scopes that the next token reply names.
     scope: Option<&'static str>,
     delay_next_reply: bool,
+    /// Each fetch of a document fails.
+    down: bool,
 }
 
 impl Provider {
@@ -84,6 +86,7 @@ impl Provider {
 
     fn send(&mut self, request: ProviderRequest<'_>, now: u64) -> Result<ProviderReply, FetchError> {
         let body = match request {
+            ProviderRequest::Get(_) if self.down => return Err(FetchError::Transport),
             ProviderRequest::Get("https://a.example/.well-known/openid-configuration") => DISCOVERY.to_owned(),
             ProviderRequest::Get("https://a.example/keys") => {
                 self.keys += 1;
@@ -398,6 +401,32 @@ fn provider_callback_needs_the_starting_browser_and_signs_in_once_after_a_lost_r
             .unwrap()
             .contains(r#""name":"bob""#)
     );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// Contract: while the metadata host of a provider is down, a sign-in starts with the installed documents until their
+/// end. Then it refuses, and it works again after the outage.
+#[test]
+fn an_outage_of_the_metadata_host_refuses_no_sign_in_while_the_documents_serve() {
+    let (site, host, dir) = site();
+    let mut browser = Browser::default();
+    let mut start = |seconds: u64| {
+        site.seconds.fetch_add(seconds, Ordering::SeqCst);
+        let body = br#"{"issuer":"https://a.example"}"#;
+        site.send(&mut browser, "POST", "/provider/sign-in", body).status()
+    };
+    assert_eq!(start(0), StatusCode::OK);
+    host.lock().unwrap().down = true;
+    // A refresh is due at 150 seconds, and the documents end at 300.
+    assert_eq!([start(200), start(1)], [StatusCode::OK; 2]);
+    let refused = [StatusCode::CONFLICT, StatusCode::SERVICE_UNAVAILABLE];
+    assert_eq!(
+        [start(100), start(1)],
+        refused,
+        "a failed fetch, and the wait for the next one"
+    );
+    host.lock().unwrap().down = false;
+    assert_eq!(start(10), StatusCode::OK);
     std::fs::remove_dir_all(dir).unwrap();
 }
 

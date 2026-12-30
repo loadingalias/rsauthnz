@@ -1501,6 +1501,17 @@ impl RelyingParty {
         })
     }
 
+    /// Whether the installed metadata and key set of the issuer `issuer` serve at `now`.
+    pub(crate) fn serves(&self, issuer: &str, now: Reading) -> bool {
+        self.issuer(issuer).is_some_and(|issuer| {
+            let Source::Discovery(found) = &issuer.source else {
+                return true;
+            };
+            let found = found.read().unwrap_or_else(PoisonError::into_inner);
+            found.metadata.view(now).is_ok() && found.keys.views(now).is_ok()
+        })
+    }
+
     /// Installs the result `fetched` of `fetch` at `now`. Only a complete `200` body installs, and a refusal keeps the
     /// installed document and counts as a failed fetch, as a failure does. A discovery document installs when its
     /// `issuer` is the issuer of the configuration, its `authorization_endpoint`, `token_endpoint`, and `jwks_uri` are
@@ -3424,15 +3435,16 @@ impl Recover for Error {
             | Self::Name
             | Self::Record
             | Self::Time(_)
-            | Self::Document
+            | Self::Unsupported(_)
+            | Self::Requested => Recovery::Refuse,
+            Self::LogoutPending => Recovery::Restart,
+            // The documents of the provider do not serve now.
+            Self::Document
             | Self::Discovered
             | Self::Federation
             | Self::FederationLimit
             | Self::Trust(_)
-            | Self::Unsupported(_)
-            | Self::Requested => Recovery::Refuse,
-            Self::LogoutPending => Recovery::Restart,
-            Self::Refreshing => Recovery::Wait,
+            | Self::Refreshing => Recovery::Wait,
             Self::AnswerUnknown => Recovery::Lookup,
             Self::Custody(error) => error.recovery(),
             Self::Transition(error) => error.recovery(),

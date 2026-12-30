@@ -338,6 +338,7 @@ impl Providers {
         )
     }
 
+    /// Fetch each document that is due. A failed fetch refuses only when the installed documents do not serve.
     async fn refresh(&self, issuer: &str, clock: &(dyn Fn() -> Reading + Send + Sync)) -> Result<(), oidc::Error> {
         // One metadata resolution and one key set. Each step consumes one host fetch.
         let mut previous = None;
@@ -346,7 +347,9 @@ impl Providers {
                 break;
             };
             previous = Some(fetch.document);
-            self.install(fetch, clock).await?;
+            if let Err(error) = self.install(fetch, clock).await {
+                return self.rp.serves(issuer, clock()).ok_or(error);
+            }
         }
         Ok(())
     }
@@ -355,8 +358,7 @@ impl Providers {
 impl<S: Store + Journal + Clone> Auth<S> {
     /// The checked ID-JAG of the token request `body` of the JWT bearer grant ([`bridge::JWT_BEARER`]). Its `iss`
     /// before the check selects an issuer of [`Builder::enterprise`], and [`Issuer::verify_id_jag`] checks it for
-    /// `bridge`. A key that the key set of the issuer lacks, or a stale key set, takes one refresh through the host
-    /// and one more check.
+    /// `bridge`. A key that the key set of the issuer lacks takes one key refresh and one more check.
     pub(super) async fn id_jag(
         &self,
         bridge: &crate::bridge::Bridge,
@@ -371,15 +373,16 @@ impl<S: Store + Journal + Clone> Auth<S> {
             .ok_or_else(|| refused(crate::jose::Error::Issuer))?;
         let issuer = providers.rp.issuers().iter().find(|issuer| issuer.id() == &*named);
         let issuer = issuer.ok_or_else(|| refused(crate::jose::Error::Issuer))?;
-        let checked = match issuer.verify_id_jag(&assertion, bridge.issuer(), self.now()) {
-            Err(oidc::Error::UnknownKey | oidc::Error::Trust(_)) => {
-                providers.refresh(issuer.id(), &*self.inner.clock).await?;
-                issuer.verify_id_jag(&assertion, bridge.issuer(), self.now())
-            }
-            checked => checked,
-        };
+        providers.refresh(issuer.id(), &*self.inner.clock).await?;
+        let mut checked = issuer.verify_id_jag(&assertion, bridge.issuer(), self.now());
+        if let Err(oidc::Error::UnknownKey) = checked
+            && self.refresh_key(providers, issuer.id()).await?
+        {
+            checked = issuer.verify_id_jag(&assertion, bridge.issuer(), self.now());
+        }
         checked.map_err(|error| match error {
             oidc::Error::IdJag(cause) => refused(cause),
+            oidc::Error::UnknownKey => refused(crate::jose::Error::Key),
             other => Error::from(other),
         })
     }

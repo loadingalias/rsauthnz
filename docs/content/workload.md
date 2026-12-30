@@ -110,6 +110,8 @@ What the audience reads decides how fast an ended credential refuses there:
 | A [trust snapshot](trust-snapshots.md) | After the refresh that brings the change |
 | Nothing. It makes the issuer from its configuration, and calls no `admits` | At its end. Choose a short lifetime |
 
+With a snapshot, a new workload and a new key of the issuer also work only after that refresh.
+
 ## Lost answers and restore
 
 - **A lost answer.** `driver.commit` finds the outcome of the original operation. `Release::Committed` means that the

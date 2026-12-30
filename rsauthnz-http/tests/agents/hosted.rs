@@ -25,20 +25,24 @@ const FRESHNESS: Freshness = Freshness {
     retry: Duration::from_secs(60),
 };
 
-/// A SPIFFE trust domain: the ES256 key of its JWT bundle.
-struct Domain(EcdsaP256SecretKey);
+/// A SPIFFE trust domain: the ES256 key of its JWT bundle, and the name of the key.
+struct Domain {
+    key: EcdsaP256SecretKey,
+    kid: &'static str,
+}
 
 impl Domain {
     fn new(seed: u8) -> Self {
-        Self(EcdsaP256SecretKey::from_bytes([seed; 32]).expect("a scalar"))
+        let key = EcdsaP256SecretKey::from_bytes([seed; 32]).expect("a scalar");
+        Self { key, kid: "jwt-1" }
     }
 
     /// The JWT bundle of the trust domain, as its bundle endpoint serves it.
     fn bundle(&self) -> String {
-        let point = self.0.public_key().to_sec1_bytes();
-        let (x, y) = (base64url(&point[1..33]), base64url(&point[33..]));
+        let point = self.key.public_key().to_sec1_bytes();
+        let (kid, x, y) = (self.kid, base64url(&point[1..33]), base64url(&point[33..]));
         format!(
-            r#"{{"keys":[{{"use":"jwt-svid","kty":"EC","crv":"P-256","kid":"jwt-1","x":"{x}","y":"{y}"}}],"spiffe_sequence":1}}"#
+            r#"{{"keys":[{{"use":"jwt-svid","kty":"EC","crv":"P-256","kid":"{kid}","x":"{x}","y":"{y}"}}],"spiffe_sequence":1}}"#
         )
     }
 
@@ -51,9 +55,9 @@ impl Domain {
     fn svid_with(&self, sub: &str, key: &AgentKey, ends: u64, more: &str) -> String {
         let aud = Binding::Key.audience(AUDIENCE, &key.public);
         let claims = format!(r#"{{"sub":"{sub}","aud":["{aud}"],"exp":{}{more}}}"#, START + ends);
-        let input = jose::signing_input(Algorithm::Es256, Some("jwt-1"), Some("JWT"), claims.as_bytes())
+        let input = jose::signing_input(Algorithm::Es256, Some(self.kid), Some("JWT"), claims.as_bytes())
             .expect("a signing input");
-        let signature = self.0.try_sign(input.as_bytes()).expect("a signature");
+        let signature = self.key.try_sign(input.as_bytes()).expect("a signature");
         jose::compact(&input, &signature.to_bytes())
     }
 }
@@ -261,6 +265,31 @@ fn an_owner_approves_a_workload_once_and_each_run_gets_a_credential_for_its_own_
     assert_eq!((serves("test:doc.read", 3), secrets()), ([false; 2], [false; 2]));
     let token = domain.svid_with(WORKLOAD, &key, 300, &right);
     assert_eq!(run(&key, &token, 18).0, StatusCode::FORBIDDEN);
+}
+
+/// Contract: a token with a new key of its platform takes one more fetch of the key set, so a key rotation refuses no
+/// agent. A key that the platform does not have takes at most one fetch in each retry time.
+#[test]
+fn a_token_with_a_new_key_of_its_platform_takes_one_more_fetch() {
+    let bundle = Arc::new(Bundle::default());
+    let site = site("hosted-rotated", &bundle);
+    let enroll = |domain: &Domain, seed: u8| {
+        let key = AgentKey::new(seed);
+        enroll(&site, &key, &domain.svid(WORKLOAD, &key, 300)).0
+    };
+    let [old, new, unknown] = [(5, "jwt-1"), (6, "jwt-2"), (7, "jwt-3")].map(|(seed, kid)| Domain {
+        kid,
+        ..Domain::new(seed)
+    });
+    bundle.serve(Some(old.bundle()));
+    assert_eq!(enroll(&old, 9), StatusCode::OK);
+    bundle.serve(Some(new.bundle()));
+    site.advance(60);
+    assert_eq!(enroll(&new, 10), StatusCode::OK, "the new key");
+    for seed in [11, 12] {
+        assert_eq!(enroll(&unknown, seed), StatusCode::FORBIDDEN, "no key of the platform");
+    }
+    assert_eq!(bundle.fetches(), 2);
 }
 
 /// Contract: a missing or stale key set refuses with `503`, so the agent asks again later. A failed fetch holds the next

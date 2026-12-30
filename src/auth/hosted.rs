@@ -17,6 +17,7 @@ use crate::agent::{self, Bootstrap, KEY_BYTES, Platform, Workload};
 use crate::authz::{self, Checked, Stated};
 use crate::evidence::Evidence;
 use crate::id::{Action, Audience, Authority, Id, Principal, Resource};
+use crate::jose;
 use crate::limits::SignatureBudget;
 use crate::store::{Journal, Store};
 use crate::time::Reading;
@@ -27,16 +28,11 @@ type Fetch = Box<dyn Fn() -> Pin<Box<dyn Future<Output = Option<Vec<u8>>> + Send
 
 /// A value that the host fetches: the key set of a platform, or the snapshots of a workload authority.
 pub(super) trait Source {
-    fn refresh(&mut self, now: Reading) -> Result<Refresh, trust::Error>;
     fn install(&mut self, ticket: Ticket, bytes: &[u8], now: Reading) -> Result<(), trust::Error>;
     fn fail(&mut self, ticket: Ticket);
 }
 
 impl Source for Platform {
-    fn refresh(&mut self, now: Reading) -> Result<Refresh, trust::Error> {
-        self.keys.refresh(now)
-    }
-
     fn install(&mut self, ticket: Ticket, bytes: &[u8], now: Reading) -> Result<(), trust::Error> {
         self.keys.install(ticket, bytes, now)
     }
@@ -47,10 +43,6 @@ impl Source for Platform {
 }
 
 impl Source for Trust {
-    fn refresh(&mut self, now: Reading) -> Result<Refresh, trust::Error> {
-        Self::refresh(self, now)
-    }
-
     fn install(&mut self, ticket: Ticket, bytes: &[u8], now: Reading) -> Result<(), trust::Error> {
         Self::install(self, ticket, bytes, now)
     }
@@ -87,10 +79,14 @@ impl<T: Source> Fetched<T> {
         self.value.write().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Fetches and installs the value when it is due at a reading of `clock`. A body that does not install keeps the
+    /// Fetches and installs the value when it is `due` at a reading of `clock`. A body that does not install keeps the
     /// installed value and counts as a failed fetch: its refusal is the cause of a check that then finds no fresh value.
-    async fn refresh(&self, clock: impl Fn() -> Reading) -> Result<(), trust::Error> {
-        let Refresh::Fetch(ticket) = self.write().refresh(clock())? else {
+    async fn refresh(
+        &self,
+        due: impl FnOnce(&mut T, Reading) -> Result<Refresh, trust::Error>,
+        clock: impl Fn() -> Reading,
+    ) -> Result<(), trust::Error> {
+        let Refresh::Fetch(ticket) = due(&mut self.write(), clock())? else {
             return Ok(());
         };
         match (self.fetch)().await {
@@ -151,7 +147,7 @@ impl<S: Store + Journal + Clone> Auth<S> {
         call: &[u8],
     ) -> Result<(), Error<<S as Store>::Error>> {
         let workloads = self.inner.workloads.as_deref().ok_or(Error::Workload)?;
-        let refreshed = workloads.trust.refresh(|| self.now()).await;
+        let refreshed = workloads.trust.refresh(Trust::refresh, || self.now()).await;
         let now = self.now();
         let trust = workloads.trust.read();
         let view = trust
@@ -261,7 +257,7 @@ impl<S: Store + Journal + Clone> Auth<S> {
             }
             Bootstrap::Credential { credential, proof } => {
                 let workloads = self.inner.workloads.as_deref().ok_or(Error::Workload)?;
-                let refreshed = workloads.trust.refresh(|| self.now()).await;
+                let refreshed = workloads.trust.refresh(Trust::refresh, || self.now()).await;
                 let now = self.now();
                 let trust = workloads.trust.read();
                 let view = trust
@@ -276,17 +272,22 @@ impl<S: Store + Journal + Clone> Auth<S> {
     }
 
     /// The result of the check `check` of the token `token` by the platform of its issuer. It first fetches the key set
-    /// of the platform when it is due.
+    /// of the platform when it is due. A token with a key that the set lacks takes one more fetch and one more check.
     pub(super) async fn platform<T>(
         &self,
         token: &str,
-        check: impl FnOnce(&Platform, Reading) -> Result<T, agent::Error>,
+        check: impl Fn(&Platform, Reading) -> Result<T, agent::Error>,
     ) -> Result<T, Error<<S as Store>::Error>> {
         let platforms = &self.inner.platforms;
         let platform = platforms.iter().find(|platform| platform.read().is_issuer_of(token));
         let platform = platform.ok_or(Error::Workload)?;
-        let refreshed = platform.refresh(|| self.now()).await;
-        let checked = check(&platform.read(), self.now());
+        let now = || self.now();
+        let mut refreshed = platform.refresh(|held, now| held.keys.refresh(now), now).await;
+        let mut checked = check(&platform.read(), now());
+        if let Err(agent::Error::Token(jose::Error::Key)) = checked {
+            refreshed = platform.refresh(|held, now| held.keys.unknown_key(now), now).await;
+            checked = check(&platform.read(), now());
+        }
         Ok(checked.map_err(|error| match error {
             agent::Error::Trust(error) => agent::Error::Trust(refreshed.err().unwrap_or(error)),
             error => error,

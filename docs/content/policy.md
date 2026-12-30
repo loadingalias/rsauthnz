@@ -66,7 +66,7 @@ person loses the relation between the check and the commit, the change refuses w
 
 - `Change::Tuple(tuple, Some(end))` gives a relation that ends, such as access for one day.
 - `Change::Remove(tuple)` takes the relation back. The next check refuses, and so does the next request of each agent of that
-  person.
+  person. An effect with an [open hold](budgets.md#wait-for-open-holds-after-a-revocation) can still commit.
 - `Change::Link { from, relation, to }` writes a link, such as the `parent` of a document or a group. An empty `to` removes it.
 
 To commit a change together with your own records, make a [proposal](transitions.md) with `rsauthnz_policy::propose`.

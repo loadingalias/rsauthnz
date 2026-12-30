@@ -121,7 +121,7 @@ export const account = () => read("/account");
 /** A page of the changes of the account, the newest first: `{ activity, next }`. */
 export const activity = (after) => read("/activity", after);
 
-const startProvider = async (path, body) => location.assign((await change(path, body)).address);
+const startProvider = async (path, body) => location.assign((await post(path, body, "restart")).address);
 /** @returns {Promise<"browser-unsupported" | "provider-unsupported" | "fedcm">} */
 export async function providerSignIn(issuer) {
   const redirect = async () => {
@@ -129,7 +129,7 @@ export async function providerSignIn(issuer) {
     return "browser-unsupported";
   };
   if (!globalThis.IdentityCredential || !navigator.credentials?.get) return redirect();
-  const provider = await change("/provider/fedcm/options", { issuer });
+  const provider = await post("/provider/fedcm/options", { issuer }, "restart");
   if (provider.address) {
     location.assign(provider.address);
     return "provider-unsupported";
@@ -286,9 +286,8 @@ export const signalDeleted = ({ rpId, credentialId }) => notify("signalUnknownCr
 export const signalAccepted = ({ rpId, userId, credentialIds }) =>
   notify("signalAllAcceptedCredentials", { rpId, userId, allAcceptedCredentialIds: credentialIds });
 
-/** Update the names shown by the provider. */
-export const signalRenamed = ({ rpId, userId, name, displayName }) =>
-  notify("signalCurrentUserDetails", { rpId, userId, name, displayName });
+/** Update the names shown by the provider: `{ rpId, userId, name, displayName }`. */
+export const signalRenamed = (details) => notify("signalCurrentUserDetails", details);
 
 async function notify(method, details) {
   if (!globalThis.PublicKeyCredential?.[method]) return false;

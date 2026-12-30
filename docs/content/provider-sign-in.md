@@ -82,6 +82,9 @@ Your function takes a `rsauthnz::auth::ProviderRequest` and returns
 Return `ProviderReply::new(status, body, nonce)` for each complete response, also for a refusal of the provider. `nonce`
 is the value of its `DPoP-Nonce` field, or `None`. Return a `FetchError` for a partial, late, or oversized response.
 
+After a failed `Get`, the documents of the last one serve until the end of their
+[freshness](trust-snapshots.md#choose-the-times). Then each request that needs them refuses, until a fetch works.
+
 ## Choose a profile
 
 | Provider | `rsauthnz::oidc::Config` | Notes |
@@ -129,7 +132,7 @@ This check needs a confidential client with bearer tokens, so it excludes DPoP, 
 - An identity links to one account, and an account has at most 16 links.
 - A sign-in with an identity that has no link refuses. Offer a sign-up or a link.
 - A sign-up with a linked identity signs in to its account.
-- A link and an unlink need a fresh user verification.
+- A link and an unlink need a fresh user verification. An unlink ends no [session](sessions.md#end-a-session).
 - A link is a sign-in method, as a passkey is. An account keeps at least one of them, and a recovery code does not count.
 - A [recovery](recovery.md) through the route set and an [erasure](accounts.md#erase-an-account) end each link. The
   identity can then link again.
