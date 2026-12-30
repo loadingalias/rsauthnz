@@ -13,7 +13,7 @@ use core::time::Duration;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 
-use rsauthnz::store::journal::{Append, Mark};
+use rsauthnz::store::journal::{Append, Body, Floor, Mark};
 use rsauthnz::store::{
     Capacity, Commit, Declaration, Entry, Expiry, Import, Insert, Inserted, Installed, Instance, Journal, JournalWrite,
     Kind, Raise, Record, Retention, Sequence, Store, settled,
@@ -574,6 +574,85 @@ fn a_commit_in_flight_holds_back_the_reader_of_the_audit_log() {
         let log = read.await.expect("the audit log");
         let operations: Vec<_> = log.records.iter().map(|(key, _)| &key.as_bytes()[17..]).collect();
         assert_eq!(operations, [b"a", b"b"]);
+    });
+}
+
+/// Contract: a start, a commit, and a journal entry that returned survive a crash of PostgreSQL, also when its settings
+/// let a commit return before it is on the disk. After a lost removal, a removed passkey works again.
+#[test]
+fn each_write_that_returned_survives_a_crash_of_a_server_with_asynchronous_commits() {
+    let asynchronous = ["-cfsync=off", "-csynchronous_commit=off", "-cwal_writer_delay=10s"];
+    let mut cluster = Cluster::configured(19, ECDSA, &asynchronous);
+    let address = cluster.address();
+    sql(address, "postgres", async |client| {
+        let created = client.execute("CREATE DATABASE journal", &[]).await;
+        created.expect("the journal database");
+    });
+    let mut crash = || {
+        cluster.stop("-QUIT");
+        cluster.launch();
+    };
+    let store = async || connect(address, "postgres", "store").await.expect("the store");
+    let registration = durability::key(Kind::Registration, b"a");
+    let (proposal, _) = durability::enrollment(b"a", registration.clone(), Some(b"a"));
+    let floor = Body::Floor(Floor {
+        kind: Kind::Session,
+        value: 1,
+    });
+    let limits = rsauthnz::limits::Limits::default();
+    let append = Mark::EMPTY.next(&proposal.operation().id, &floor, limits);
+    let append = append.expect("a journal entry");
+
+    let instance = run(async { store().await.start(Instance(0)).await }).expect("a start");
+    crash();
+    run(async {
+        let mut store = store().await;
+        assert_eq!(store.instance().await, Ok(instance));
+        assert_eq!(store.commit(&proposal, instance).await, Ok(Commit::Accepted));
+    });
+    crash();
+    run(async {
+        let mut store = store().await;
+        let found = Store::read(&mut store, &registration).await.expect("a read");
+        assert!(found.is_some(), "the commit is lost");
+        assert_eq!(store.append(&append, instance).await, Ok(JournalWrite::Accepted));
+    });
+    crash();
+    let entries = run(async { Journal::read(&mut store().await, Sequence(0), NonZeroUsize::MIN).await });
+    assert_eq!(entries.expect("the journal").len(), 1, "the entry is lost");
+}
+
+/// Contract: an expiry pass reads no live record. A request runs the pass, so its time must not grow with the store.
+#[test]
+fn an_expiry_pass_reads_no_live_record() {
+    with_bindings(19, async |make| {
+        let address = make().control.address;
+        let connections = pool(address, "postgres");
+        let journal = pool(address, "journal");
+        let mut store = Postgres::new(Arc::clone(&connections), journal, settings("live".into(), address));
+        let live = |session: u32| {
+            let record = Record {
+                version: durability::version(),
+                end: Some(Duration::from_secs(2_000_000_000)),
+                data: [].into(),
+            };
+            (durability::key(Kind::Session, &session.to_be_bytes()), record)
+        };
+        let live: Vec<_> = (0..1_000).map(live).collect();
+        assert_eq!(store.install(&live).await, Ok(Installed::Accepted));
+        // The store used one connection, so the pool gives that one, with its counts.
+        let rows_read = async || {
+            let mut connection = connections.get().await.expect("the connection of the store");
+            let flushed = connection.execute("SELECT pg_stat_force_next_flush()", &[]).await;
+            flushed.expect("the counts of the connection");
+            let sql = "SELECT seq_tup_read + idx_tup_fetch FROM pg_stat_user_tables WHERE relname = 'rsauthnz_record'";
+            let rows = connection.query(sql, &[]).await.expect("the counts of the table");
+            rows.get(0).expect("the table").get::<i64>(0).expect("a count")
+        };
+        let before = rows_read().await;
+        let (now, limit) = (Duration::from_secs(1_900_000_000), NonZeroUsize::MIN);
+        assert_eq!(store.candidates(Kind::Session, now, limit).await, Ok(Vec::new()));
+        assert_eq!(rows_read().await, before);
     });
 }
 

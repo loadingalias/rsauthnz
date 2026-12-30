@@ -35,3 +35,7 @@ rsauthnz-postgres = { git = "https://github.com/loadingalias/rsauthnz", branch =
 | Sign-in with a provider | [The OpenID suite and Keycloak](provider-sign-in.md#tested-providers), and no live account of Google, Microsoft, or GitHub |
 | Custody | [Each custody on its platforms](custody.md#tested-platforms) |
 | Storage | [PostgreSQL 15 and 19](postgresql.md#tested-versions) |
+
+In December 2026, an AI reviewer that wrote none of this code read these parts: the secrets that leave a site, the commit of a
+cost, lost and moved keys, the end of an account, the audit log, the provider sign-in, the stored policy, and the PostgreSQL
+binding. Each finding of high or medium severity has a correction and a test. This is no audit.

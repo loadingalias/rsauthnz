@@ -9,10 +9,12 @@
 
 use core::alloc::Layout;
 use core::assert_matches;
+use core::net::SocketAddr;
 use core::num::{NonZeroU32, NonZeroUsize};
 use core::pin::{Pin, pin};
 use core::sync::atomic::{AtomicBool, Ordering};
 use core::task::{Context, Poll, Waker};
+use core::time::Duration;
 use std::sync::Arc;
 use std::task::Wake;
 
@@ -26,7 +28,7 @@ use rspostgres::{
 
 mod cluster;
 
-use cluster::{CA, Cluster, ECDSA, PASSWORD, tls};
+use cluster::{CA, Cluster, ECDSA, PASSWORD, kill, tls};
 
 const ED25519_CA: &[u8] = include_bytes!("tls/ed25519-ca.pem");
 
@@ -76,6 +78,27 @@ async fn client(cluster: &Cluster, tls: &Tls) -> rspostgres::tokio::Client {
         Entry::Request,
     );
     connected.await.expect("a client")
+}
+
+/// The process of the server that serves a connection.
+const PID: &str = "SELECT pg_backend_pid()::int8";
+
+/// A pool of at most `max` connections of the superuser.
+fn pool(cluster: &Cluster, max: usize, limits: Limits) -> Arc<Pool<rspostgres::tokio::Connector>> {
+    let connect = rspostgres::tokio::Connector {
+        host: cluster.address().ip().to_string(),
+        port: cluster.address().port(),
+        tls: tls(CA),
+        server: "server.test".into(),
+        user: "postgres".into(),
+        database: "postgres".into(),
+        password: Password::new(PASSWORD.to_owned()).expect("an ASCII password"),
+        entry: Entry::Request,
+        channel_binding: ChannelBinding::Required,
+        limits,
+        random: std::sync::Mutex::new(ChaCha20Rng::from_seed([3; 32])),
+    };
+    Pool::new(connect, NonZeroUsize::new(max).expect("not zero"))
 }
 
 fn run<F: Future>(test: F) -> F::Output {
@@ -244,16 +267,22 @@ fn no_endpoint_hash(version: u32) {
     });
 }
 
-fn rsasync_binding(version: u32) {
-    let cluster = Cluster::start(version, ECDSA);
-    let address = cluster.address();
+/// The receive buffers of a runtime of rsasync.
+fn buffers() -> Option<ReceiveBuffers> {
     let buffer = Layout::array::<u8>(17 * 1024).expect("the layout of a buffer");
-    let buffers = || Some(ReceiveBuffers::new(NonZeroU32::new(64).expect("not zero"), buffer));
-    let local = Runtime::builder()
+    Some(ReceiveBuffers::new(NonZeroU32::new(64).expect("not zero"), buffer))
+}
+
+/// Runs `test` with a client on a local stream of rsasync.
+fn local<T>(
+    address: SocketAddr,
+    test: impl AsyncFnOnce(&mut rspostgres::rsasync::Client<rsasync::local::TcpStream>) -> T,
+) -> T {
+    let runtime = Runtime::builder()
         .receive_buffers(buffers())
         .build()
         .expect("a runtime");
-    let served = local.block_on(async {
+    let tested = runtime.block_on(async {
         let connect = rsasync::local::TcpStream::connect(address, TcpOptions::default()).expect("a driver");
         let tcp = connect.await.expect("the driver").expect("a TCP connection");
         let password = Password::new(PASSWORD.to_owned()).expect("an ASCII password");
@@ -261,11 +290,18 @@ fn rsasync_binding(version: u32) {
         let mut random = ChaCha20Rng::from_seed([3; 32]);
         let started = rspostgres::rsasync::start_local(tcp, &tls(CA), &options, &mut random).await;
         let mut client = started.expect("a client on a local stream");
-        let served = single(&mut client, "SELECT 1::int8").await;
+        let tested = test(&mut client).await;
         client.close().await.expect("a clean close");
-        served
+        tested
     });
-    assert_eq!(served.expect("the root of the runtime"), Ok(1));
+    tested.expect("the root of the runtime")
+}
+
+fn rsasync_binding(version: u32) {
+    let cluster = Cluster::start(version, ECDSA);
+    let address = cluster.address();
+    let served = local(address, async |client| single(client, "SELECT 1::int8").await);
+    assert_eq!(served, Ok(1));
     let movable = Runtime::builder()
         .movable_workers(2)
         .receive_buffers(buffers())
@@ -355,31 +391,99 @@ fn a_direct_tls_connection_with_the_alpn_of_postgresql_serves() {
     });
 }
 
+/// Contract: a write that returned is committed, also after a call that dropped while it started a transaction. A server
+/// drops the call of a request when its browser goes away, and the next request gets the connection from the pool.
+#[test]
+fn a_write_after_a_dropped_start_of_a_transaction_commits() {
+    let cluster = Cluster::start(19, ECDSA);
+    let tls = tls(CA);
+    run(async {
+        let (mut writer, mut reader) = (client(&cluster, &tls).await, client(&cluster, &tls).await);
+        let created = writer.execute("CREATE TABLE note (id int8 NOT NULL)", &[]).await;
+        created.expect("the table");
+        let mut context = Context::from_waker(Waker::noop());
+        assert!(
+            pin!(writer.transaction(Isolation::ReadCommitted))
+                .poll(&mut context)
+                .is_pending()
+        );
+        assert_eq!(writer.execute("INSERT INTO note VALUES (1)", &[]).await, Ok(1));
+        assert_eq!(single(&mut reader, "SELECT count(*) FROM note").await, Ok(1));
+    });
+}
+
+/// Contract: a statement runs at most one time, also when its call drops before the socket took each byte. The next call
+/// gets its own result.
+#[test]
+fn a_statement_of_a_dropped_call_runs_at_most_one_time() {
+    let cluster = Cluster::start(19, ECDSA);
+    let counts = local(cluster.address(), async |client| {
+        let created = client.execute("CREATE TABLE note (data bytea NOT NULL)", &[]).await;
+        created.expect("the table");
+        let process = single(client, PID).await.expect("the process of the connection");
+        // A stopped process reads nothing, and the statement is larger than the buffers of the two sockets.
+        assert!(kill("-STOP", process));
+        let large = vec![0; 16 << 20];
+        let mut context = Context::from_waker(Waker::noop());
+        assert!(
+            pin!(client.execute("INSERT INTO note VALUES ($1)", &[Param::Bytes(&large)]))
+                .poll(&mut context)
+                .is_pending()
+        );
+        assert!(kill("-CONT", process));
+        let count = "SELECT count(*) FROM note";
+        [single(client, count).await, single(client, count).await]
+    });
+    assert_eq!(counts, [Ok(1), Ok(1)]);
+}
+
+/// Contract: a server that is a standby refuses. After a failover, the name of the server can give the earlier primary
+/// for some time. It has old rows, so a passkey that a person removed would still work.
+#[test]
+fn a_standby_refuses() {
+    for version in [15, 19] {
+        let mut cluster = Cluster::start(version, ECDSA);
+        cluster.stop("-INT");
+        std::fs::write(cluster.dir.join("data/standby.signal"), "").expect("the signal file of a standby");
+        cluster.launch();
+        let refused = run(pool(&cluster, 1, Limits::default()).get());
+        assert_matches!(refused, Err(Error::Standby));
+    }
+}
+
+/// Contract: a call with no answer ends at its time limit, and the pool then opens a new connection. A database host
+/// that is gone closes no connection. Without the limit, each request waits until the kernel ends its connection, about
+/// 15 minutes on Linux.
+#[test]
+fn a_call_with_no_answer_ends_at_its_limit_and_the_next_one_gets_a_new_connection() {
+    let cluster = Cluster::start(19, ECDSA);
+    let limits = Limits {
+        reply_time_max: Duration::from_secs(3),
+        ..Limits::default()
+    };
+    let pool = pool(&cluster, 2, limits);
+    run(async {
+        let mut silent = pool.get().await.expect("a connection");
+        let mut idle = pool.get().await.expect("a second connection");
+        let idle_pid = single(&mut idle, PID).await.expect("its process");
+        drop(idle);
+        assert_eq!(silent.execute("SELECT pg_sleep(60)", &[]).await, Err(Error::Timeout));
+        drop(silent);
+        let mut next = pool.get().await.expect("a new connection");
+        assert_ne!(single(&mut next, PID).await.expect("its process"), idle_pid);
+    });
+}
+
 /// Contract: a pool never opens more connections than its bound. At the bound, a caller waits until a connection
-/// returns, and gets that connection. A connection that the server closed leaves the pool, so the next caller gets a
-/// new one and not a dead one.
+/// returns, and gets that connection. A connection that the server closed leaves the pool, also while it is idle, so the
+/// next caller gets a new one and not a dead one.
 #[test]
 fn a_pool_waits_at_its_bound_and_drops_a_closed_connection() {
     let cluster = Cluster::start(19, ECDSA);
-    let password = Password::new(PASSWORD.to_owned()).expect("an ASCII password");
-    let connect = rspostgres::tokio::Connector {
-        host: cluster.address().ip().to_string(),
-        port: cluster.address().port(),
-        tls: tls(CA),
-        server: "server.test".into(),
-        user: "postgres".into(),
-        database: "postgres".into(),
-        password,
-        entry: Entry::Request,
-        channel_binding: ChannelBinding::Required,
-        limits: Limits::default(),
-        random: std::sync::Mutex::new(ChaCha20Rng::from_seed([3; 32])),
-    };
-    let pool = Pool::new(connect, NonZeroUsize::MIN);
+    let pool = pool(&cluster, 1, Limits::default());
     run(async {
-        let pid = "SELECT pg_backend_pid()::int8";
         let mut first = pool.get().await.expect("a connection");
-        let first_pid = single(&mut first, pid)
+        let first_pid = single(&mut first, PID)
             .await
             .expect("the process of the first connection");
         let mut waiting = pin!(pool.get());
@@ -390,14 +494,27 @@ fn a_pool_waits_at_its_bound_and_drops_a_closed_connection() {
         );
         drop(first);
         let mut second = waiting.await.expect("the returned connection");
-        assert_eq!(single(&mut second, pid).await, Ok(first_pid));
+        assert_eq!(single(&mut second, PID).await, Ok(first_pid));
         let ended = second
             .execute("SELECT pg_terminate_backend(pg_backend_pid())", &[])
             .await;
         assert!(ended.is_err() && second.closed(), "{ended:?}");
         drop(second);
         let mut third = pool.get().await.expect("a new connection");
-        assert_ne!(single(&mut third, pid).await, Ok(first_pid));
+        let third_pid = single(&mut third, PID)
+            .await
+            .expect("the process of the new connection");
+        assert_ne!(third_pid, first_pid);
+        drop(third);
+        // The call waits until the process of the idle connection ended.
+        let mut other = client(&cluster, &tls(CA)).await;
+        other
+            .execute("SELECT pg_terminate_backend($1::int4, 10000)", &[Param::I64(third_pid)])
+            .await
+            .expect("the end of the idle connection");
+        let mut fourth = pool.get().await.expect("a new connection");
+        assert_ne!(single(&mut fourth, PID).await, Ok(third_pid));
+        fourth.query("SELECT 1", &[]).await.expect("a connection that serves");
     });
 }
 

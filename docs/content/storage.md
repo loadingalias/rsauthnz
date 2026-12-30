@@ -27,8 +27,8 @@ that is too weak.
 [`Kind`](../../src/store/mod.rs) lists each kind of record. Some records name a person, such as the name record and the
 name of a passkey. [Erase an account](accounts.md#erase-an-account) states where such data stays, and when it goes.
 
-The site removes its ended records itself, such as sessions, challenges, and old audit records. Each second, a commit can
-start one pass of at most 256 records of each kind. You need no cleanup job.
+The site removes its ended records itself, such as sessions, challenges, and old audit records. Once in each minute, a
+request first removes at most 256 records of each kind. While more remain, the next requests continue. You need no cleanup job.
 
 You choose two times when you make the store:
 

@@ -35,11 +35,13 @@
 //! }
 //! ```
 
+use core::pin::pin;
 use std::sync::{Mutex, PoisonError};
 
 use rscrypto::ChaCha20Rng;
 use tokio::net::TcpStream;
 
+use crate::client::{after, within};
 use crate::start::SSL_REQUEST;
 use crate::{ChannelBinding, Connect, Entry, Error, Limits, Options, Password, Tls};
 
@@ -115,10 +117,14 @@ impl Connect for Connector {
             channel_binding: self.channel_binding,
             limits: self.limits,
         };
-        let tcp = TcpStream::connect((&*self.host, self.port))
-            .await
-            .map_err(|error| Error::Io(error.kind()))?;
-        start(tcp, &self.tls, &options, &mut ChaCha20Rng::from_seed(seed)).await
+        let connected = async {
+            let tcp = TcpStream::connect((&*self.host, self.port))
+                .await
+                .map_err(|error| Error::Io(error.kind()))?;
+            start(tcp, &self.tls, &options, &mut ChaCha20Rng::from_seed(seed)).await
+        };
+        let due = after::<Self::Transport>(self.limits.reply_time_max);
+        within::<Self::Transport, _>(due, pin!(connected)).await
     }
 }
 

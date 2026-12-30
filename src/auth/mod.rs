@@ -42,9 +42,9 @@
 //! - **Lost keys.** A site starts again after the loss of its site secret or its issuer key, with one call and no person
 //!   ([`Builder::replace_lost_keys`]).
 //! - **Sessions.** The default policy is the AAL2 time of NIST SP 800-63B-4 ([`Policy::AAL2`]).
-//! - **Expiry.** At most once in each [`EXPIRY_INTERVAL`], the next request that takes a driver first runs one expiry
-//!   pass, which removes at most [`EXPIRY_BATCH`] ended records of each kind. Then it runs one commit of the deletion
-//!   that an erasure or a recovery left ([`account::Records::purge`]).
+//! - **Expiry.** Once in each [`EXPIRY_INTERVAL`], the next request that takes a driver first runs one expiry pass,
+//!   which removes at most [`EXPIRY_BATCH`] ended records of each kind. Then it runs one commit of the deletion that an
+//!   erasure or a recovery left ([`account::Records::purge`]). When more remains, the next request continues.
 //!
 //! ```
 //! use core::time::Duration;
@@ -126,7 +126,7 @@ use crate::limits::Limits;
 use crate::passkey::{self, Assertion, Decision, RelyingParty, User, UserHandle};
 use crate::session::{self, Access, Check, Identifier, Issued, Opened, Page, Policy, Revoker, Sessions, Use};
 use crate::store::driver::{self, Driver, Plan, Status};
-use crate::store::{self, Journal, Kind, Profile, Store};
+use crate::store::{self, Journal, Kind, Profile, Progress, Store};
 use crate::time::Reading;
 use crate::transition::{self, Audit, Cause, Key, OperationId, Outcome, Proposal, Receipt, Recover, Recovery};
 
@@ -172,8 +172,8 @@ pub fn names_key(rp_id: &str) -> KeyId {
 /// The default path of the approval page ([`Builder::approval_page`]).
 pub const APPROVAL_PAGE: &str = "/approve";
 
-/// The time between two expiry passes.
-pub const EXPIRY_INTERVAL: Duration = Duration::from_secs(1);
+/// The time between two expiry passes, when the first one leaves nothing to remove.
+pub const EXPIRY_INTERVAL: Duration = Duration::from_secs(60);
 
 /// The most ended records of each kind that one expiry pass removes.
 pub const EXPIRY_BATCH: NonZeroUsize = NonZeroUsize::new(256).expect("256 is not zero");
@@ -1763,8 +1763,11 @@ impl<S: Store + Journal + Clone> Slot<'_, S> {
                 .is_ok();
         if due && let Ok(instance) = driven.driver.instance() {
             // A failed pass removes nothing that a check still accepts, and the next pass continues.
-            let _pass = store::expire(&mut driven.store, now, EXPIRY_BATCH, instance).await;
-            let _pass = self.purge(None, now).await;
+            let expired = store::expire(&mut driven.store, now, EXPIRY_BATCH, instance).await;
+            let purged = self.purge(None, now).await;
+            if matches!(expired, Ok(Progress::More)) || matches!(purged, Ok(true)) {
+                inner.expiry_next.store(0, Ordering::Release);
+            }
             self.serve(now).await?;
         }
         Ok(())

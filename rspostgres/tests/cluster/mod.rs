@@ -28,7 +28,7 @@ pub(crate) const ECDSA: Option<(&[u8], &[u8])> = Some((
 
 /// A running cluster, which stops and leaves no file at its drop.
 pub(crate) struct Cluster {
-    dir: PathBuf,
+    pub(crate) dir: PathBuf,
     command: Command,
     server: Option<Child>,
     port: u16,
@@ -122,7 +122,8 @@ impl Cluster {
                 .expect("the server"),
         );
         let start = Instant::now();
-        while !self.log().contains("ready to accept connections") {
+        // A standby is ready to accept only "read-only connections".
+        while !self.log().contains("ready to accept") {
             assert!(
                 start.elapsed() < PATIENCE
                     && self
@@ -144,11 +145,7 @@ impl Cluster {
         if server.try_wait().expect("status").is_some() {
             return;
         }
-        let stopped = Command::new("/bin/kill")
-            .args([signal, &server.id().to_string()])
-            .status()
-            .is_ok_and(|status| status.success());
-        if !stopped {
+        if !kill(signal, server.id().into()) {
             drop(server.kill());
         }
         drop(server.wait());
@@ -169,6 +166,14 @@ impl Drop for Cluster {
         self.stop("-INT");
         drop(fs::remove_dir_all(&self.dir));
     }
+}
+
+/// Sends `signal` to `process`, and gives whether it went.
+pub(crate) fn kill(signal: &str, process: i64) -> bool {
+    Command::new("/bin/kill")
+        .args([signal, &process.to_string()])
+        .status()
+        .is_ok_and(|status| status.success())
 }
 
 /// The TLS of a client that trusts `ca`, in PEM.

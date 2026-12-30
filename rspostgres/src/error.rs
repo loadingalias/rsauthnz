@@ -58,6 +58,12 @@ pub enum Error {
     Value,
     /// The connection ended.
     Closed,
+    /// The server gave no answer within [`Limits::reply_time_max`](crate::Limits::reply_time_max), so the outcome of the
+    /// call is unknown. The connection is closed.
+    Timeout,
+    /// The server is a standby. After a failover, the name of the server can give the earlier primary for some time.
+    /// Connect again later.
+    Standby,
 }
 
 /// The bound that a message or a result passed.
@@ -97,6 +103,8 @@ impl fmt::Display for Error {
             Self::Request => f.write_str("the query holds a NUL or too many parameters"),
             Self::Value => f.write_str("the column is not in the row, has another type, or is NULL"),
             Self::Closed => f.write_str("the connection ended"),
+            Self::Timeout => f.write_str("the server gave no answer in time"),
+            Self::Standby => f.write_str("the server is a standby and not the primary"),
         }
     }
 }

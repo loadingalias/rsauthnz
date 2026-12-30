@@ -272,7 +272,12 @@ impl Engine {
         };
         match result {
             Ok(()) => {
-                self.input = rest.to_vec();
+                // A part of a large message stays in place, so its bytes copy one time.
+                self.input = if rest.len() == input.len() {
+                    input
+                } else {
+                    rest.to_vec()
+                };
                 Ok(())
             }
             Err(error) => {
@@ -305,6 +310,8 @@ impl Engine {
 
     fn handle(&mut self, kind: u8, body: &[u8]) -> Result<(), Error> {
         match (kind, &mut self.state) {
+            // A standby has old rows and refuses each write. The name of a server can give one after a failover.
+            (b'S', State::Starting) if body == b"in_hot_standby\0on\0" => Err(Error::Standby),
             // NoticeResponse, ParameterStatus, and NotificationResponse can come at each time.
             (b'N' | b'S' | b'A', _) => Ok(()),
             (b'E', State::Authenticating(_) | State::Starting) => Err(server_error(body)?.0),

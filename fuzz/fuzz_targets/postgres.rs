@@ -5,6 +5,7 @@
 #[path = "../../rspostgres/tests/support/server.rs"]
 mod server;
 
+use core::time::Duration;
 use std::sync::OnceLock;
 
 use libfuzzer_sys::fuzz_target;
@@ -20,6 +21,8 @@ const LIMITS: Limits = Limits {
     rows_max: ROWS_MAX,
     result_bytes_max: 256 * 1024,
     scram_iterations_max: 4096,
+    // The engine has no clock.
+    reply_time_max: Duration::MAX,
 };
 
 fuzz_target!(|input: &[u8]| {

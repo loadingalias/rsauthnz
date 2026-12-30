@@ -201,8 +201,8 @@ async fn audits(memory: &Memory) -> usize {
 }
 
 /// Contract: after the clock passes the end of a record, the next request that takes a driver first runs an expiry
-/// pass, which removes the record. One pass removes at most 256 records of a kind, and the next pass continues. The last
-/// ended audit record stays until the next one ends.
+/// pass, which removes the record. One pass removes at most 256 records of a kind, and the next request continues, so
+/// ended records do not pile up at a high rate of commits. The last ended audit record stays until the next one ends.
 #[tokio::test]
 async fn an_expiry_pass_removes_ended_records_in_bounded_steps() {
     let ten = Duration::from_secs(600);
@@ -231,7 +231,6 @@ async fn an_expiry_pass_removes_ended_records_in_bounded_steps() {
     site.advance(3_600);
     assert_eq!(sign_up(&site, "bob").await, StatusCode::OK);
     assert_eq!(audits(&memory).await, ended - 256 + 1);
-    site.advance(1);
     assert_eq!(sign_up(&site, "carol").await, StatusCode::OK);
     assert_eq!(audits(&memory).await, 3);
 }

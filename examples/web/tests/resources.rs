@@ -332,10 +332,10 @@ async fn a_legitimate_sign_in_keeps_its_latency_during_a_flood_of_verifications(
 #[ignore = "a resource run: run it alone, in a release build, on a quiet host"]
 async fn the_records_with_an_end_stay_within_their_limit_at_the_commit_budget() {
     // A sign-in keeps a replay record for 302 s, a session for 30 minutes, an audit and an outcome record for the
-    // retention of 1 hour, and an activity record for 90 days, so for the whole run. A pass removes a record at most 5 s
-    // after its end. The start and the burst add 100.
+    // retention of 1 hour, and an activity record for 90 days, so for the whole run. The passes remove a record at most
+    // 61 s after its end. The start and the burst add 100.
     const SIGN_INS: usize = 20;
-    const LIMIT: usize = SIGN_INS * (302 + 1_800 + 2 * 3_600 + 5_400) + SIGN_INS * 4 * 5 + 100;
+    const LIMIT: usize = SIGN_INS * (302 + 1_800 + 2 * 3_600 + 5_400) + SIGN_INS * 4 * 61 + 100;
     println!("risk: records with an end stay in the store after their end");
     println!(
         "budget: {SIGN_INS} sign-ins in each second of the host clock for 5,400 seconds, then 90 days with no sign-in"
@@ -370,8 +370,8 @@ async fn the_records_with_an_end_stay_within_their_limit_at_the_commit_budget() 
             assert!(retained <= LIMIT, "{retained} records after {second} s");
         }
     }
-    // A sign-in with a passkey of no account takes a driver, and its challenge ended, so it commits nothing. The pass of
-    // its second comes first.
+    // A sign-in with a passkey of no account takes a driver, and its challenge ended, so it commits nothing. A pass comes
+    // first, while the last one left ended records.
     let options = site.post(&mut Browser::default(), "/sign-in/options", b"{}").await;
     let stranger = Passkey::new(Algorithm::Ed25519, -8, 2);
     let unknown = Get::new(

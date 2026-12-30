@@ -75,6 +75,16 @@ share the tables and the two pools, so a new tenant adds rows and no table. Keep
 3. Continue with [step 3 of the restore](restore.md#restore-the-store). It applies the journal, and it excludes each earlier
    server.
 
+## Fail over to a standby
+
+1. Replicate both databases synchronously, or use storage that both hosts share. A standby with asynchronous replication can
+   miss the last commits. A passkey that a person removed just before the failover then works again.
+2. If the store database failed over to a standby that can miss commits, stop each server. Then continue with
+   [step 3 of the restore](restore.md#restore-the-store).
+
+The servers follow the DNS name of each database to its new primary, and they refuse a standby. A call to a host that is gone
+fails after 30 seconds, and then the pool opens new connections.
+
 ## Delete old journal entries
 
 The journal database keeps each entry until you delete it. An entry can hold a name or a public key, also of an erased
@@ -109,7 +119,7 @@ A commit holds at most 4,096 records, and a record holds at most 1,000,000 bytes
 ## Tested versions
 
 PostgreSQL 15 and 19 pass each case of the [conformance suite](storage-binding.md#run-the-conformance-suite) that applies.
-PostgreSQL 15.20 and 19.0 also passed a crash test on Linux on 2026-12-16, on x86_64 and aarch64. The test stops the server
+PostgreSQL 15.20 and 19.0 also passed a crash test on Linux on 2026-12-29, on x86_64 and aarch64. The test stops the server
 and PostgreSQL at nine points of two enrollments, and no acknowledged sign-in method was lost. It does not cover a loss of
 power or of a host.
 

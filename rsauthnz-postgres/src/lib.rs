@@ -12,6 +12,9 @@
 //!   would abort one of two such steps when their keys share an index page, which the contract forbids.
 //! - **Audit log.** A commit reads the last key of the log with its other keys, so its position costs no round trip.
 //!   [`Store::settle`] waits for the commits in flight, and only for a new record. No commit waits for it.
+//! - **Durability.** A commit that returned is on the disk of PostgreSQL, also when the database or the role sets
+//!   `synchronous_commit` to `off`. Each write raises it to `local`, and keeps each stricter setting.
+//! - **Expiry.** An index of the ends of each kind gives the ended records, so a pass reads no live record.
 //! - **Clock.** A commit with a deadline reads `clock_timestamp()` of the store database in its transaction, after its
 //!   dependencies ([`Clock::Step`]), with the bound that the operator states ([`Settings::clock_bound`]).
 //!
@@ -81,7 +84,7 @@ use rspostgres::{ChannelBinding, Entry as Start, Tls, tokio::Connector};
 use rspostgres::{Client, Connect, Param, Pool, Row, Rows, Transaction, Type};
 
 /// The relations of the store database, each with the statement of [`migrate`] that makes it.
-const STORE_SCHEMA: [(&str, &str); 3] = [
+const STORE_SCHEMA: [(&str, &str); 4] = [
     // The record with the empty key holds the store instance number. No key of the core is empty.
     (
         "rsauthnz_record",
@@ -97,6 +100,12 @@ const STORE_SCHEMA: [(&str, &str); 3] = [
         "rsauthnz_record_share",
         "CREATE INDEX IF NOT EXISTS rsauthnz_record_share ON rsauthnz_record (store, share, \"end\") \
          WHERE share IS NOT NULL",
+    ),
+    // The audit log is not in it: it is the largest kind, and a pass reads its start with a range.
+    (
+        "rsauthnz_record_end",
+        "CREATE INDEX IF NOT EXISTS rsauthnz_record_end ON rsauthnz_record (store, substr(key, 1, 1), \"end\") \
+         WHERE \"end\" IS NOT NULL AND substr(key, 1, 1) <> '\\x2d'",
     ),
 ];
 
@@ -128,6 +137,10 @@ const BATCH: usize = 1_000;
 
 /// The key of the store instance number, in the list of the keys of a statement.
 const INSTANCE: &str = "''::bytea";
+
+/// The item of a `FROM` that makes the transaction of a write durable ([`CrashLoss::Unsynced`]).
+const DURABLE: &str = "set_config('synchronous_commit', \
+                       replace(current_setting('synchronous_commit'), 'off', 'local'), true) AS durable";
 
 /// The last key of the audit log of the store `$1`: the last one that starts with the number of [`Kind::Audit`].
 const LAST_AUDIT: &str = "SELECT key FROM rsauthnz_record WHERE store = $1 AND key >= '\\x2d'::bytea AND \
@@ -398,7 +411,7 @@ async fn lock(t: &mut impl Query, store: &str, keys: &[&[u8]]) -> Result<(), Err
     // PostgreSQL evaluates a volatile output expression after the sort.
     let sql = format!(
         "SELECT CASE WHEN k = ''::bytea THEN pg_advisory_xact_lock_shared(h) ELSE pg_advisory_xact_lock(h) END \
-         FROM set_config('idle_in_transaction_session_timeout', '5s', true), \
+         FROM {DURABLE}, set_config('idle_in_transaction_session_timeout', '5s', true), \
          pg_advisory_xact_lock(hashtext($1), (random() * 2147483647)::int4), \
          (SELECT k, hashtextextended($1 || ':' || encode(k, 'hex'), 0) AS h FROM (VALUES {}) AS v (k)) AS l \
          ORDER BY k <> ''::bytea, h",
@@ -874,8 +887,10 @@ impl<C: Connect> Store for Postgres<C> {
             let mut connection = self.journal.get().await?;
             let rows = connection
                 .query(
-                    "INSERT INTO rsauthnz_journal_head VALUES ($1, $2 + 1, 0, $3) ON CONFLICT (store) DO UPDATE SET \
-                     instance = greatest(rsauthnz_journal_head.instance, $2) + 1 RETURNING instance",
+                    &format!(
+                        "INSERT INTO rsauthnz_journal_head SELECT $1, $2 + 1, 0, $3 FROM {DURABLE} ON CONFLICT (store) \
+                         DO UPDATE SET instance = greatest(rsauthnz_journal_head.instance, $2) + 1 RETURNING instance"
+                    ),
                     &[store, Param::I64(int(after.0)?), Param::Bytes(&Mark::EMPTY.link.0)],
                 )
                 .await?;
@@ -886,9 +901,11 @@ impl<C: Connect> Store for Postgres<C> {
             let mut connection = self.store.get().await?;
             connection
                 .execute(
-                    "INSERT INTO rsauthnz_record (store, key, version, data) SELECT $1, ''::bytea, ''::bytea, $2 FROM \
-                     pg_advisory_xact_lock(hashtextextended($1 || ':', 0)) ON CONFLICT (store, key) \
-                     DO UPDATE SET data = excluded.data WHERE rsauthnz_record.data < excluded.data",
+                    &format!(
+                        "INSERT INTO rsauthnz_record (store, key, version, data) SELECT $1, ''::bytea, ''::bytea, $2 \
+                         FROM {DURABLE}, pg_advisory_xact_lock(hashtextextended($1 || ':', 0)) ON CONFLICT (store, key) \
+                         DO UPDATE SET data = excluded.data WHERE rsauthnz_record.data < excluded.data"
+                    ),
                     &[store, Param::Bytes(&next.0.to_be_bytes())],
                 )
                 .await?;
@@ -999,16 +1016,15 @@ impl<C: Connect> Store for Postgres<C> {
         self.serving()?;
         let result = async {
             let mut connection = self.store.get().await?;
-            let (low, high, before) = ([kind as u8], [kind as u8 + 1], time(before));
+            // The order makes the index of the ends the cheapest plan, also with a small limit.
             let rows = connection
                 .query(
-                    "SELECT key FROM rsauthnz_record WHERE store = $1 AND key >= $2 AND key < $3 AND \"end\" < $4 \
-                     LIMIT $5",
+                    "SELECT key FROM rsauthnz_record WHERE store = $1 AND substr(key, 1, 1) = $2 AND \"end\" < $3 \
+                     ORDER BY \"end\" LIMIT $4",
                     &[
                         Param::Text(&self.settings.store),
-                        Param::Bytes(&low),
-                        Param::Bytes(&high),
-                        Param::Bytes(&before),
+                        Param::Bytes(&[kind as u8]),
+                        Param::Bytes(&time(before)),
                         count(limit),
                     ],
                 )
@@ -1081,9 +1097,11 @@ impl<C: Connect> Journal for Postgres<C> {
             let mut connection = self.journal.get().await?;
             let appended = connection
                 .execute(
-                    "WITH head AS (UPDATE rsauthnz_journal_head SET sequence = $3, link = $4 WHERE store = $1 AND \
-                     instance = $2 AND sequence = $5 AND link = $6 RETURNING store) \
-                     INSERT INTO rsauthnz_journal SELECT store, $3, $7 FROM head",
+                    &format!(
+                        "WITH head AS (UPDATE rsauthnz_journal_head SET sequence = $3, link = $4 WHERE store = $1 AND \
+                         instance = $2 AND sequence = $5 AND link = $6 RETURNING store) \
+                         INSERT INTO rsauthnz_journal SELECT store, $3, $7 FROM head, {DURABLE}"
+                    ),
                     &[
                         Param::Text(&self.settings.store),
                         Param::I64(int(instance.0)?),

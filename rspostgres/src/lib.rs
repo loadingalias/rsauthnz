@@ -16,7 +16,9 @@
 //!   prove that it knows the verifier of the password. [`ChannelBinding::Required`], the default, binds the
 //!   exchange to the certificate of the TLS connection (`SCRAM-SHA-256-PLUS`), so a party that relays the exchange
 //!   to the server cannot authenticate. A password is ASCII ([`Password`]).
-//! - **Bounds.** [`Limits`] bound each message, the rows and bytes of each result, and the work of SCRAM.
+//! - **Bounds.** [`Limits`] bound each message, the rows and bytes of each result, the work of SCRAM, and the time of
+//!   each answer.
+//! - **The primary only.** The client refuses a standby ([`Error::Standby`]).
 //! - **Pool.** [`Pool`] bounds the connections to one database, which each store of a server shares.
 //! - **Errors.** Each refusal is a typed [`Error`]. A serialization failure or a deadlock is [`Error::Conflict`]. No
 //!   error and no `Debug` output holds a byte of the password.
@@ -47,6 +49,8 @@ mod start;
 #[cfg(feature = "tokio")]
 pub mod tokio;
 mod value;
+
+use core::time::Duration;
 
 pub use client::{Client, Transaction};
 pub use engine::{Engine, Response, Status};
@@ -111,6 +115,10 @@ pub struct Limits {
     pub result_bytes_max: u32,
     /// The most iterations of PBKDF2 that a server can ask SCRAM for.
     pub scram_iterations_max: u32,
+    /// The most time of one exchange, such as a statement and its answer. A server that is gone gives no sign, so a
+    /// longer exchange closes the connection ([`Error::Timeout`]). A [`tokio::Connector`] opens each connection in
+    /// this time.
+    pub reply_time_max: Duration,
 }
 
 impl Default for Limits {
@@ -120,6 +128,7 @@ impl Default for Limits {
             rows_max: 10_000,
             result_bytes_max: 16 << 20,
             scram_iterations_max: 1_000_000,
+            reply_time_max: Duration::from_secs(30),
         }
     }
 }

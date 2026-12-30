@@ -69,7 +69,7 @@ pub(super) fn key(kind: Kind, name: &[u8]) -> Key {
     kind.key(name).expect("a short key")
 }
 
-fn version() -> AuthorityVersion {
+pub(super) fn version() -> AuthorityVersion {
     AuthorityVersion::new(Id::new("test", "authority").expect("authority"), &[1]).expect("version")
 }
 

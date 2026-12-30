@@ -36,7 +36,7 @@ request, and a refusal with no signature check, takes at most 50 ms at the 99th 
 
 Two more runs check the store:
 
-- 20 sign-ins in each second for 90 minutes keep at most 294,640 records with an end. After the last end, only the head of the
+- 20 sign-ins in each second for 90 minutes keep at most 299,020 records with an end. After the last end, only the head of the
   audit log stays.
 - 8 concurrent processes of one agent charge one budget. Each payment with room commits one time, none conflicts, and the spent sum
   is the sum of the committed payments.
@@ -46,17 +46,17 @@ serves. A shutdown answers each request in flight and then stops.
 
 ## The last results
 
-Release builds on Ubuntu 26.04 with 16 Graviton4 vCPUs (EC2 `c8g.4xlarge`), 2026-12-26, and the payments on 2026-12-29. Each
-value is one run, so it is no performance claim. No run on Windows is recorded.
+Release builds on Ubuntu 26.04 with 16 Graviton4 vCPUs (EC2 `c8g.4xlarge`), 2026-12-29. Each value is one run, so it is no
+performance claim. No run on Windows is recorded.
 
 | Run | Refusals (99th percentile) | Legitimate requests during the flood (99th percentile) |
 | --- | --- | --- |
-| Malformed input | 3.3 ms | — |
-| Sign-ins | 4.2 ms | 100 of 100 sign-ins, 2.5 ms |
-| Approvals | 4.7 ms | 100 of 100 approvals, 2.0 ms |
-| Concurrent payments | — | 800 of 800 paid, 2.6 ms. With room for 400, exactly 400 paid |
-| Forged signatures | — | 80 of 80 reads, 7.3 ms |
-| Forged tokens | — | 80 of 80 reads, 4.6 ms |
-| Forged TLS sessions | — | 80 of 80 readings, 2.1 ms |
+| Malformed input | 3.4 ms | — |
+| Sign-ins | 3.7 ms | 100 of 100 sign-ins, 1.7 ms |
+| Approvals | 4.3 ms | 100 of 100 approvals, 1.9 ms |
+| Concurrent payments | — | 800 of 800 paid, 2.5 ms. With room for 400, exactly 400 paid |
+| Forged signatures | — | 80 of 80 reads, 7.7 ms |
+| Forged tokens | — | 80 of 80 reads, 5.8 ms |
+| Forged TLS sessions | — | 80 of 80 readings, 1.5 ms |
 
 The 90 minutes of sign-ins kept at most 294,162 records with an end.

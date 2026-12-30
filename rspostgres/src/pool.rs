@@ -5,14 +5,21 @@ use core::future::poll_fn;
 use core::mem::{self, DropGuard};
 use core::num::NonZeroUsize;
 use core::ops::{Deref, DerefMut};
+use core::pin::pin;
 use core::task::{Poll, Waker};
+use core::time::Duration;
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use rsnetwork::bind::Transport;
+use rsnetwork::time::Instant;
 use rsnetwork::tls;
 
 use crate::{Client, Error};
+
+/// The time after which an idle connection does not serve again. A firewall or a NAT gateway drops an idle connection
+/// with no sign, some after 4 minutes.
+const IDLE_TIME_MAX: Duration = Duration::from_secs(180);
 
 /// The maker of the connections of a [`Pool`]: the server, the options, and the runtime binding.
 pub trait Connect: Send + Sync + 'static {
@@ -25,7 +32,9 @@ pub trait Connect: Send + Sync + 'static {
 
 /// A bounded pool of the connections to one database. At most `max` connections are open. [`Pool::get`] gives an
 /// idle connection, opens a new one under the bound, or waits until a connection returns. A connection returns at the
-/// drop of its [`Pooled`], and a closed connection ([`Client::closed`]) leaves the pool.
+/// drop of its [`Pooled`]. A connection that the server closed leaves the pool, and so does one that was idle for
+/// 3 minutes. After a call that finds its connection closed ([`Client::closed`]), each idle connection leaves too, so a
+/// server that is gone fails few calls.
 pub struct Pool<C: Connect> {
     connect: C,
     max: NonZeroUsize,
@@ -33,7 +42,8 @@ pub struct Pool<C: Connect> {
 }
 
 struct State<B: Transport<Connection = tls::Stream>> {
-    idle: Vec<Client<B>>,
+    /// Each idle connection, with the time of its return.
+    idle: Vec<(Client<B>, Instant)>,
     open: usize,
     /// The waker of each waiting call, by the number of the call.
     waiting: BTreeMap<u64, Waker>,
@@ -73,8 +83,15 @@ impl<C: Connect> Pool<C> {
         });
         let client = poll_fn(|context| {
             let mut state = self.lock();
-            if let Some(client) = state.idle.pop() {
-                return Poll::Ready(Some(client));
+            let now = C::Transport::now();
+            while let Some((mut client, since)) = state.idle.pop() {
+                let fresh = now.duration_since(since).is_ok_and(|idle| idle < IDLE_TIME_MAX);
+                if fresh && client.alive(context) {
+                    return Poll::Ready(Some(client));
+                }
+                state.open -= 1;
+                // One poll sends the Terminate message, so the server logs no lost connection.
+                drop(pin!(client.close()).poll(context));
             }
             if state.open < self.max.get() {
                 state.open += 1;
@@ -105,8 +122,13 @@ impl<C: Connect> Pool<C> {
     /// so a waiting call that dropped loses no connection.
     fn give(&self, client: Option<Client<C::Transport>>) {
         let mut state = self.lock();
-        match client.filter(|client| !client.closed()) {
-            Some(client) => state.idle.push(client),
+        match client {
+            Some(client) if client.closed() => {
+                // A server that is gone closes no connection, so the idle ones would fail too.
+                state.open -= 1 + state.idle.len();
+                state.idle.clear();
+            }
+            Some(client) => state.idle.push((client, C::Transport::now())),
             None => state.open -= 1,
         }
         mem::take(&mut state.waiting).into_values().for_each(Waker::wake);
