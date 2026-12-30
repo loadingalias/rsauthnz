@@ -112,9 +112,10 @@ guides! {
     }
     #[cfg(feature = "tokio")] bearer_bridge { use rsauthnz::bridge::Format; }
     certificates {
-        use rsauthnz::x509::*;
+        use rsauthnz::{sigstore::TrustedRoot, x509::*};
         let (not_before, not_after, service_key, issuer_key): (Duration, Duration, PublicKey, PublicKey) = any();
         let der: Vec<u8> = any();
+        let (trusted_root, bundle, sha256, version): (&[u8], Vec<u8>, [u8; 32], &str) = any();
     }
     cli { let operation: [u8; 16] = any(); }
     client {

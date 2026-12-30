@@ -21,8 +21,8 @@ The CBOR reader accepts only the deterministic encoding of
 [RFC 8949, section 4.2.1](https://www.rfc-editor.org/rfc/rfc8949#section-4.2.1). So sort the map keys, and use the shortest form
 of each number and length. [`rsauthnz::cbor`](../../src/cbor/mod.rs) writes this encoding.
 
-The [certificate reader](certificates.md) has fixed limits. The [route set](http-binding.md) also limits the bytes of each
-request body.
+The readers of [certificates and build attestations](certificates.md) have fixed limits. The [route set](http-binding.md) also
+limits the bytes of each request body.
 
 ## Text shown to a person
 

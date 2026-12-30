@@ -76,6 +76,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "sigstore"
+path = "fuzz_targets/sigstore.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "x509"
 path = "fuzz_targets/x509.rs"
 test = false

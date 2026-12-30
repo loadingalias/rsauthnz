@@ -38,6 +38,7 @@ pub mod retire;
 mod seal;
 pub mod session;
 pub mod session_binding;
+pub mod sigstore;
 pub mod store;
 pub mod text;
 pub mod transition;

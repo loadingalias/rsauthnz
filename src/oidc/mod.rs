@@ -152,6 +152,7 @@ use rscodec::json::{self, Profile::IJson, Slot, Str};
 use rscrypto::{ChaCha20Rng, SecretBytes, SecretString, SecretVec};
 
 use crate::account::{FRESH_MAX, Name};
+use crate::agent::text;
 use crate::cbor::{self, Value};
 use crate::clear::cleared;
 use crate::client;
@@ -3086,12 +3087,6 @@ fn check_sid(sid: Option<&str>) -> Result<(), Error> {
 // OAuth client identifiers and provider session IDs use VSCHAR (RFC 6749, appendix A).
 fn visible(text: &str) -> bool {
     (1..=CONFIG_BYTES_MAX).contains(&text.len()) && text.bytes().all(|byte| matches!(byte, b' '..=b'~'))
-}
-
-/// The text of a JSON string, with its escapes read.
-fn text(value: Str<'_>) -> Result<String, json::Error> {
-    let mut out = vec![0; value.len()];
-    Ok(value.decode(&mut out)?.into())
 }
 
 /// What a login transaction is for ([`RelyingParty::start`]). The transaction holds it, so its callback serves only the

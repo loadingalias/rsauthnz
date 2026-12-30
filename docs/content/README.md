@@ -67,6 +67,7 @@ cargo doc --locked --no-deps --workspace --all-features --open
 - [Verify and sign JOSE tokens](jose.md)
 - [Verify a COSE or CWT artifact](verification.md)
 - [Issue and check X.509 certificates](certificates.md)
+- [Check who built a file](certificates.md#check-who-built-a-file)
 - [Run the core in a browser Worker and on mobile](portable-core.md)
 
 ## Run an example

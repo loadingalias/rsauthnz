@@ -63,7 +63,7 @@
 //! [RFC 9942]: https://www.rfc-editor.org/rfc/rfc9942
 
 mod log;
-mod tree;
+pub(crate) mod tree;
 
 use alloc::boxed::Box;
 use alloc::string::String;

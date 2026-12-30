@@ -12,9 +12,10 @@ use alloc::vec::Vec;
 use core::fmt;
 use core::time::Duration;
 
-use rscodec::json::{self, Profile::IJson, Slot, Str};
+use rscodec::json::{self, Profile::IJson, Slot};
 
 use super::{CONFIGURED_MAX, Client, Error, printable, redirect_uri};
+use crate::agent::text;
 use crate::crypto::{self, Algorithm};
 use crate::jose::{self, Jwk, Kind};
 use crate::limits::Limits;
@@ -403,10 +404,4 @@ fn strings(value: json::Value<'_, '_, '_>) -> Result<Vec<String>, json::Error> {
         out.push(text(item.str()?)?);
     }
     Ok(out)
-}
-
-/// The text of a JSON string, with its escapes read.
-fn text(value: Str<'_>) -> Result<String, json::Error> {
-    let mut out = alloc::vec![0; value.len()];
-    Ok(value.decode(&mut out)?.into())
 }

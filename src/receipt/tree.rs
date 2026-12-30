@@ -10,10 +10,10 @@ use core::ops::Range;
 use crate::crypto;
 
 /// The hash of a leaf, a node, or a root.
-pub(super) type Hash = [u8; 32];
+pub(crate) type Hash = [u8; 32];
 
 /// The hash of the leaf with the input `entry`.
-pub(super) fn leaf(entry: &[u8]) -> Hash {
+pub(crate) fn leaf(entry: &[u8]) -> Hash {
     crypto::sha256_parts(&[&[0], entry])
 }
 
@@ -84,7 +84,7 @@ pub(super) fn consistency(first: u64, size: u64) -> Vec<Range<u64>> {
 
 /// The root of the tree with `size` leaves that `path` gives for the leaf `leaf` at `index` (RFC 9162, section
 /// 2.1.3.2), or `None` for a path with another length.
-pub(super) fn included(leaf: &Hash, index: u64, size: u64, path: &[Hash]) -> Option<Hash> {
+pub(crate) fn included(leaf: &Hash, index: u64, size: u64, path: &[Hash]) -> Option<Hash> {
     (index < size).then_some(())?;
     climb(leaf, index, size - 1, path).map(|(_, root)| root)
 }

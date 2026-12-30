@@ -1,5 +1,5 @@
 //! X.509 certificates ([RFC 5280]): the issuance of certificates for TLS identities, a bounded reader, and the checks of
-//! a certificate of another issuer, such as the Fulcio certificate of a Sigstore build.
+//! a certificate of another issuer. [`crate::sigstore`] checks the certificate of a build with its whole attestation.
 //!
 //! A [`Draft`] builds the DER `TBSCertificate` of [`Fields`]: the serial, the issuer and the subject names, the
 //! validity, the subject key, and the [`Usage`]. The issuer key gives the signature algorithm:
@@ -79,6 +79,7 @@ use alloc::vec::Vec;
 use core::time::Duration;
 use core::{fmt, iter};
 
+pub(crate) use der::civil;
 use rscrypto::ChaCha20Rng;
 
 use self::der::{
@@ -640,7 +641,12 @@ fn record_key(issuer: &PublicKey, serial: &[u8]) -> Key {
 }
 
 /// Verifies `signature` over `message` with `key`.
-fn verify(key: &PublicKey, message: &[u8], signature: &[u8], budget: &mut SignatureBudget) -> Result<(), Error> {
+pub(crate) fn verify(
+    key: &PublicKey,
+    message: &[u8],
+    signature: &[u8],
+    budget: &mut SignatureBudget,
+) -> Result<(), Error> {
     key.0
         .verify_der(message, signature, budget)
         .map_err(Error::Limit)?

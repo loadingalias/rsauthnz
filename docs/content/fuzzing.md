@@ -54,4 +54,4 @@ A short run makes no input of 64 KiB, so it does not reach a limit by itself:
 
 On 2026-12-20, each target ran for 3 minutes on rsauthnz `1cbc175`, with these inputs and `-len_control=0`, on one EC2 c8g.4xlarge
 (aarch64, Ubuntu 26.04.1). Each one ran between 218,613 (`device`) and 7,993,707 (`bootstrap`) inputs, with no finding. No campaign
-has run `cache_control` or `receipt`.
+has run `cache_control`, `receipt`, or `sigstore`.

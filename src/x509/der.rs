@@ -80,7 +80,7 @@ fn push_digits(text: &mut Vec<u8>, value: u64, width: u32) {
 
 /// The year, the month, and the day of the day `days` since the Unix epoch, in the proleptic Gregorian calendar
 /// (H. Hinnant, "chrono-Compatible Low-Level Date Algorithms").
-fn civil(days: u64) -> (u64, u64, u64) {
+pub(crate) fn civil(days: u64) -> (u64, u64, u64) {
     let days = days + 719_468;
     let era = days / 146_097;
     let of_era = days % 146_097;
