@@ -2,7 +2,8 @@
 //! ([`Quic`]). Wrap each end when calling [`rsauthnz::session_binding::to_be_signed`] or
 //! [`rsauthnz::session_binding::Challenge::verify`].
 //!
-//! The optional `tokio` and `rsasync` features add HTTPS fetches of bearer bridge client metadata in `documents`.
+//! The optional `tokio` and `rsasync` features add a server for HTTP/3, HTTP/2, and HTTP/1.1 in `host`, and HTTPS fetches of
+//! bearer bridge client metadata in `documents`.
 
 #![cfg_attr(
     any(feature = "tokio", feature = "rsasync"),
@@ -19,6 +20,15 @@
     )
 ))]
 pub mod documents;
+#[cfg(any(
+    feature = "tokio",
+    all(
+        feature = "rsasync",
+        any(target_os = "linux", target_os = "macos"),
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )
+))]
+pub mod host;
 
 use rsauthnz::session_binding::{Connection, Error, KeyExchange, LABEL, Material, Negotiated, PeerAuthentication};
 use rsnetwork::quic;

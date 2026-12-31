@@ -1,7 +1,8 @@
 # Serve the routes of a site
 
 `rsauthnz-http` serves the routes of an `Auth` on `http` 1.x values. It needs no framework, server, or runtime. The
-[quickstart](quickstart.md#the-server) mounts it on axum with one fallback route.
+[quickstart](quickstart.md#the-server) mounts it on axum with one fallback route. [Serve a site without a proxy](host.md) gives a
+server for HTTP/3, HTTP/2, and HTTP/1.1.
 
 ## The route set
 

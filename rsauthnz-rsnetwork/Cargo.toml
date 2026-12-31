@@ -1,7 +1,7 @@
 [package]
 name = "rsauthnz-rsnetwork"
 version.workspace = true
-description = "Native agent session proofs and HTTPS client metadata documents with rsnetwork."
+description = "One server for HTTP/3, HTTP/2, and HTTP/1.1, HTTPS fetches, and TLS session proofs for rsauthnz, on rsnetwork."
 repository.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -14,23 +14,31 @@ all-features = true
 
 [dependencies]
 rsauthnz.workspace = true
+rsauthnz-http = { workspace = true, optional = true }
 rsnetwork.workspace = true
-rsnetwork-tokio = { workspace = true, optional = true }
+rsnetwork-tokio = { workspace = true, features = ["http"], optional = true }
 tokio = { version = "1.54.1", default-features = false, features = ["net"], optional = true }
 
 [target.'cfg(all(any(target_os = "linux", target_os = "macos"), any(target_arch = "x86_64", target_arch = "aarch64")))'.dependencies]
-rsnetwork-rsasync = { workspace = true, optional = true }
+rsnetwork-rsasync = { workspace = true, features = ["http"], optional = true }
 rsasync = { workspace = true, features = ["movable"], optional = true }
 
 [features]
-tokio = ["dep:rsnetwork-tokio", "dep:tokio"]
-rsasync = ["dep:rsnetwork-rsasync", "dep:rsasync"]
+tokio = ["dep:rsauthnz-http", "dep:rsnetwork-tokio", "dep:tokio"]
+rsasync = ["dep:rsauthnz-http", "dep:rsnetwork-rsasync", "dep:rsasync"]
 
 [dev-dependencies]
+# The file custody of the site secret, and the JSON of the test authenticator.
+rsauthnz = { workspace = true, features = ["native-custody"] }
 rsauthnz-conformance.workspace = true
-rscrypto = { workspace = true, features = ["mldsa65-ed25519", "hkdf", "sha2"] }
+rscodec = { workspace = true, features = ["base64", "json"] }
+rscrypto = { workspace = true, features = ["ecdsa-p256", "ed25519", "hkdf", "ml-dsa", "mldsa65-ed25519", "sha2"] }
 rsnetwork-tokio.workspace = true
-tokio = { version = "1.54.1", default-features = false, features = ["net", "rt", "time"] }
+tokio = { version = "1.54.1", default-features = false, features = ["net", "rt", "sync", "time"] }
+
+[[test]]
+name = "host"
+required-features = ["tokio", "rsasync"]
 
 [lints]
 workspace = true

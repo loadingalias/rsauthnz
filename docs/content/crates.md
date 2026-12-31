@@ -14,9 +14,10 @@ They need stable Rust 1.101 or later. The [quickstart](quickstart.md) has the li
 
 ## Add PostgreSQL or rsnetwork
 
-`rsauthnz-postgres` and `rsauthnz-rsnetwork` wait for a release of rsnetwork, so they come from Git. Take the other crates from
-Git too, because the types of two sources do not match. Copy `rust-toolchain.toml` and `Cargo.lock` of a checkout into your
-project: rsnetwork needs that nightly, and the lock names the tested commits.
+`rsauthnz-postgres` is the [PostgreSQL store](postgresql.md). `rsauthnz-rsnetwork` is a [server for each HTTP version](host.md), and
+it has the HTTPS fetches and the [TLS sessions of agents](native-sessions.md). Both wait for a release of rsnetwork, so they come from
+Git. Take the other crates from Git too, because the types of two sources do not match. Copy `rust-toolchain.toml` and `Cargo.lock`
+of a checkout into your project: rsnetwork needs that nightly, and the lock names the tested commits.
 
 ```toml
 [dependencies]
@@ -24,6 +25,8 @@ rsasync = { git = "https://github.com/loadingalias/rsasync", branch = "main", de
 rsauthnz = { git = "https://github.com/loadingalias/rsauthnz", branch = "main", features = ["native-custody"] }
 rsauthnz-http = { git = "https://github.com/loadingalias/rsauthnz", branch = "main" }
 rsauthnz-postgres = { git = "https://github.com/loadingalias/rsauthnz", branch = "main", features = ["tokio"] }
+rsauthnz-rsnetwork = { git = "https://github.com/loadingalias/rsauthnz", branch = "main", features = ["tokio"] }
+rsnetwork = { git = "https://github.com/loadingalias/rsnetwork", branch = "main" }
 ```
 
 ## What has run
@@ -35,6 +38,7 @@ rsauthnz-postgres = { git = "https://github.com/loadingalias/rsauthnz", branch =
 | Sign-in with a provider | [The OpenID suite and Keycloak](provider-sign-in.md#tested-providers), and no live account of Google, Microsoft, or GitHub |
 | Custody | [Each custody on its platforms](custody.md#tested-platforms) |
 | Storage | [PostgreSQL 15 and 19](postgresql.md#tested-versions) |
+| The [server](host.md) | The client of rsnetwork over HTTP/3, HTTP/2, and HTTP/1.1: on Linux and macOS, and with Tokio on Windows x86_64. curl 8.7.1 over HTTP/2 and HTTP/1.1. No browser yet |
 
 In December 2026, an AI reviewer that wrote none of this code read these parts: the secrets that leave a site, the commit of a
 cost, lost and moved keys, the end of an account, the audit log, the provider sign-in, the stored policy, and the PostgreSQL

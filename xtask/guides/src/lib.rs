@@ -140,6 +140,11 @@ guides! {
         use grant::History;
         let (draft, start, at, limit): (grant::Draft<'_>, Duration, Duration, NonZeroUsize) = any();
     }
+    #[cfg(feature = "tokio")] host {
+        use rsauthnz_rsnetwork::host::{Host, Server};
+        fn page() -> http::Response<Vec<u8>> { any() }
+        let (host, server, renewed): (Host, Server, rsnetwork::tls::Identity) = any();
+    }
     http_binding {
         fn save_note(_: &rsauthnz::account::Account, _: &[u8]) {}
         let response: http::Response<Vec<u8>> = any();
