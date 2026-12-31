@@ -62,7 +62,8 @@ approval refuses: call `execute` or `hold` for it. For a request that comes befo
 
 The body stays at your backend: the client sends only its digest. For a large upload, give a `Request<BodyDigest>`
 ([Check an upload before you read it](http-signatures.md#check-an-upload-before-you-read-it)). A signed request serves one
-call, so name each action of its operation in that call.
+call, so name each action of its operation in that call. A request with a [short secret](short-secret.md) serves more than one
+call. To learn which actions its client can do, make one call for each.
 
 ## Execute or hold an operation
 
