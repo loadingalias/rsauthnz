@@ -42,7 +42,8 @@ journey.
 - `next="/home"` on `<rsauthnz-sign-in>` or `<rsauthnz-invitation>` names the page after the sign-in. A `?next=` in the address
   replaces it. A page of another site does not open.
 - `page="/welcome"` on `<rsauthnz-invite>` names the page of the invitation. The default is `/join`.
-- `query="?code=…"` on an element that reviews a request replaces the query of the page.
+- `query="?code=…"` on an element that reviews a request replaces the query of the page. When you change it, the element shows
+  the other request.
 
 An element uses only the public calls of the [browser adapter](browser-adapter.md). So you can replace each one with your own.
 

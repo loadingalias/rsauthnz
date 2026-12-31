@@ -87,6 +87,12 @@ async function fill(part, name, value, within = "") {
   control.dispatchEvent(new Event("change"));
 }
 
+// Gives an element a value as React and Vue do: a property when the element has one, and otherwise the attribute.
+function give(element, name, value) {
+  if (name in element) element[name] = value;
+  else element.setAttribute(name, value);
+}
+
 const shows = (part, text) => until(() => plain(root(part)).includes(text), `text "${text}" in ${part}`);
 const hides = (part, text) => until(() => !plain(root(part)).includes(text), `end of "${text}" in ${part}`);
 // The secret that the component shows one time.
@@ -236,7 +242,8 @@ const journeys = {
     await open("/");
     await until(() => starts > 1, "second challenge");
     device.answers = {};
-    await open("/?next=/cli");
+    await open("/");
+    give(page().querySelector("rsauthnz-sign-in"), "next", "/cli");
     await (await until(() => device.select, "autofill"))();
     await shows("cli", "Review the request");
   },
@@ -345,6 +352,48 @@ const journeys = {
     equal((await json("program/agents/finish", { user_code, device_code })).recovery, undefined);
     await open("/");
     await shows("agents", "0.00 EUR of 45.00 EUR spent");
+  },
+
+  async "page with views"() {
+    const asked = [];
+    for (const euros of [1, 2, 3]) asked.push(new URL((await order(`view ${euros}`, euros * 100)).page, origin).search);
+    const element = page().createElement("rsauthnz-approval");
+    give(element, "query", asked[0]);
+    // The page learns of each request when its card shows, and shows the next one as soon as it knows the decision.
+    const cards = [];
+    element.addEventListener("reviewed", () => cards.push(plain(root("approval").querySelector("dl"))));
+    element.addEventListener("approved", () => give(element, "query", asked[1]), { once: true });
+    page().body.append(element);
+    await shows("approval", "1.00 EUR");
+    await press("approval", "Approve with a passkey");
+    await shows("approval", "2.00 EUR");
+    equal(plain(root("approval")).includes("Approved."), false);
+    // The person selects another request, and no button of the earlier one stays.
+    give(element, "query", asked[2]);
+    equal(find("approval", "Approve with a passkey"), undefined);
+    await shows("approval", "3.00 EUR");
+    equal(cards.map((card) => card.split("Price")[1]).join(), "1.00 EUR,2.00 EUR,3.00 EUR");
+    await press("approval", "Approve with a passkey");
+    give(element, "query", asked[1]);
+    await press("approval", "Approve with a passkey");
+    // The browser shows a page again that it kept. A view with no component keeps what the person wrote.
+    let loads = 0;
+    const { navigation, PageTransitionEvent } = frame.contentWindow;
+    navigation.addEventListener("navigate", (event) => {
+      event.preventDefault();
+      loads++;
+    });
+    const kept = () => frame.contentWindow.dispatchEvent(new PageTransitionEvent("pageshow", { persisted: true }));
+    page().body.replaceChildren();
+    kept();
+    give(element, "query", "?");
+    page().body.append(element);
+    await shows("approval", "Nothing waits for you.");
+    equal(loads, 0);
+    // Another person can have the session now, so a view with a component loads again. Safari starts the load later.
+    kept();
+    await until(() => loads, "load of a kept page");
+    await open("/");
   },
 
   async approval() {

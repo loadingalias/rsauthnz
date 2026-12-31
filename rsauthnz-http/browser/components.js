@@ -191,11 +191,16 @@ function refresh() {
 }
 
 // A page from the back and forward cache can show the state of another session.
-addEventListener("pageshow", ({ persisted }) => persisted && location.reload());
+addEventListener("pageshow", ({ persisted }) => persisted && shown.size && location.reload());
 
-/** The base of each component. `show(me)` gives the nodes of the current state, and `run` makes one change.
+/** The base of each component. `show(me)` gives the nodes of the current state, and `run` makes one change. React and Vue
+ * set a member in place of an attribute with its name, so no member has the name of an attribute.
  * Events: `failed` (`detail`: the error), and `signedin` and `signedout` after a change of the session. */
 class Component extends HTMLElement {
+  static observedAttributes = ["query"];
+
+  /** The query of the request that a review shows. */
+  search;
   #body = el("div");
   #status = el("div", { tabIndex: -1 });
   // The height of the status line.
@@ -203,6 +208,7 @@ class Component extends HTMLElement {
   #turn;
   #owner;
   #busy = false;
+  #waits = false;
   #autofill;
 
   connectedCallback() {
@@ -215,8 +221,11 @@ class Component extends HTMLElement {
       root.addEventListener("keyup", ({ key }) => key === "Tab" && this.#reveal());
     }
     shown.add(this);
-    // A page can add a component after the state changed.
-    refresh();
+    this.#start();
+  }
+
+  attributeChangedCallback() {
+    this.#start();
   }
 
   disconnectedCallback() {
@@ -224,9 +233,16 @@ class Component extends HTMLElement {
     this.#autofill?.abort();
   }
 
-  /** The query of the attribute `query`, or of the page. */
-  get query() {
-    return this.getAttribute("query") ?? location.search;
+  // Shows the request of the attribute `query`, or of the page, and nothing of an earlier one. An action ends first. All
+  // components load, because a page can add this one after the state changed.
+  #start() {
+    this.#waits = this.#busy;
+    if (this.#busy || !shown.has(this)) return;
+    this.search = this.getAttribute("query") ?? location.search;
+    delete this.show;
+    this.#put([]);
+    this.say();
+    refresh();
   }
 
   /** Shows the current state. The last call wins. */
@@ -248,6 +264,7 @@ class Component extends HTMLElement {
     }
     if (turn !== this.#turn) return;
     this.#put(nodes);
+    if (nodes.asked) this.emit("reviewed", nodes.asked);
     if (!failure || failure === told) return;
     told = failure;
     const cause = this.refusal ? ended(failure) : failure;
@@ -294,6 +311,7 @@ class Component extends HTMLElement {
     }
     this.#body.ariaBusy = "false";
     this.#busy = false;
+    if (this.#waits) this.#start();
   }
 
   // A change that needs a recent sign-in: the same person signs in, and the change runs one more time.
@@ -378,7 +396,7 @@ class Component extends HTMLElement {
       return this.enter();
     };
     const create = async ({ name }, issuer) => {
-      if (issuer) return away(providerSignUp(issuer, name, this.next));
+      if (issuer) return away(providerSignUp(issuer, name, this.#next));
       await signUp(name);
       return this.first();
     };
@@ -386,7 +404,7 @@ class Component extends HTMLElement {
       this.button(t("Sign in with a passkey"), entry, {
         kind: "main", refusal: "This passkey opens no account here. Use another passkey, or recover the account.",
       }),
-      ...this.#providers(this.next),
+      ...this.#providers(this.#next),
       site.signUp && this.form(t("Make an account"), [
         field(t("Name of a new account"), { ...NAME, autocomplete: "username webauthn" }),
       ], create, {
@@ -431,7 +449,7 @@ class Component extends HTMLElement {
   }
 
   /** The page after a sign-in: `?next=` of this page, or the attribute `next`. Only a page of this site counts. */
-  get next() {
+  get #next() {
     const given = new URLSearchParams(location.search).get("next") ?? this.getAttribute("next");
     const next = given && URL.parse(given, location.href)?.href;
     return next?.startsWith(`${location.origin}/`) ? next : undefined;
@@ -444,7 +462,7 @@ class Component extends HTMLElement {
         ? "The site accepted your passkey. Open the site over HTTPS, so that your browser can keep you signed in."
         : "The site accepted your passkey, but your browser keeps no cookie of this site.");
     }
-    const { next } = this;
+    const next = this.#next;
     if (!next) return "";
     location.assign(next);
     // An address with a fragment can be a place of this page, which then stays.
@@ -510,7 +528,7 @@ class Invitation extends Component {
     const entry = given ? [] : [field(t("Invitation"), { ...NAME, name: "invitation", maxLength: 1024 })];
     return [this.form(t("Make your passkey"), entry, async ({ invitation = given }) => {
       await activate(invitation);
-      history.replaceState(null, "", location.pathname + location.search);
+      history.replaceState(history.state, "", location.pathname + location.search);
       this.open = false;
       return this.first();
     }, { kind: "main", refusal: "This invitation ended, or a person used it. Ask for a new one." })];
@@ -772,16 +790,14 @@ class Pairing extends Component {
 // The review of a user code. `calls` has the request, the approval, and the denial.
 class Review extends Component {
   refusal = "No request has this code. After 5 wrong codes, or after 10 minutes, start again.";
-  #code;
 
   async show() {
-    this.#code ??= new URLSearchParams(this.query).get("code") ?? "";
-    const code = this.#code;
+    const code = new URLSearchParams(this.search).get("code");
     const [request, approve, deny] = this.calls;
     const entry = this.form(t("Review the request"), [
       field(t("Code"), { ...NAME, name: "code", value: code, maxLength: 16, autocapitalize: "characters" }),
-    ], (values) => {
-      this.#code = values.code.trim();
+    ], ({ code }) => {
+      this.search = `?${new URLSearchParams({ code: code.trim() })}`;
       return "";
     });
     if (!code) return [entry];
@@ -790,19 +806,18 @@ class Review extends Component {
       asked = await request(code);
     } catch (error) {
       // A wrong code counts, so the component sends it one time.
-      this.#code = "";
+      this.search = "";
       this.fail(ended(error));
       return [entry];
     }
     const { name } = asked;
     if (asked.approved) return [note(t("This request has its approval. Go back to {name}.", { name }))];
-    this.emit("reviewed", asked);
     // The request of a CLI names no grant. An agent that asks for no access can get some now.
     const { grant: wanted } = asked;
     const deadline = wanted?.deadline;
     const permissions = wanted?.permissions.map(capped) ?? (wanted === null ? site.permissions : []);
     const terms = access(permissions, wanted ? permissions : [], { until: deadline, latest: deadline, needed: false });
-    return [
+    return Object.assign([
       el("h2", {}, t("A program with the name {name} asks to act for you", { name })),
       facts(
         [t("Verified workload"), asked.workload && t("{subject} from {issuer}", asked.workload)],
@@ -824,7 +839,7 @@ class Review extends Component {
           return this.end("denied", t("Denied."));
         })],
       }),
-    ];
+    ], { asked });
   }
 }
 
@@ -844,25 +859,24 @@ class Consent extends Component {
   refusal = "This request ended, or you cannot give this access.";
 
   async show() {
-    const { client, resource, requested, redirect } = await authorization(this.query);
+    const { client, resource, requested, redirect } = await authorization(this.search);
     if (redirect) return [];
     // A scope of OAuth names no resource, so the person selects one that the page offers.
     const choices = requested.map((wanted) =>
       wanted.resource ? [capped(wanted)] : site.permissions.filter(({ action }) => action === wanted.action));
     const terms = access(choices.flat(), choices.flatMap(alone));
-    this.emit("reviewed", { client, resource, requested });
     // The browser goes back to the client with each decision.
-    const deny = this.button(t("Deny"), () => away(denyClient(this.query).then(() => this.emit("denied"))));
-    return [
+    const deny = this.button(t("Deny"), () => away(denyClient(this.search).then(() => this.emit("denied"))));
+    return Object.assign([
       el("h2", {}, t("{name} asks for access", { name: client.name })),
       facts(
         [t("Address of the client"), el("strong", {}, client.described ?? t("This site knows the client"))],
         [t("Service"), resource],
       ),
       ...terms.nodes.length ? [this.form(t("Allow"), terms.nodes,
-        () => away(approveClient(terms.read(), this.query).then(() => this.emit("approved"))), { others: [deny] })]
+        () => away(approveClient(terms.read(), this.search).then(() => this.emit("approved"))), { others: [deny] })]
         : [note(t("You have no access that this client can use.")), deny],
-    ];
+    ], { asked: { client, resource, requested } });
   }
 }
 
@@ -879,7 +893,7 @@ class Approval extends Component {
   refusal = "This request ended, or it is for another account.";
 
   async show() {
-    const query = new URLSearchParams(this.query);
+    const query = new URLSearchParams(this.search);
     if (query.has("instance")) return this.#operations();
     if (query.has("request")) return this.#request(query.get("request"));
     const [{ approvals: operations, requests }, all] = await Promise.all([approvals(), agents()]);
@@ -899,13 +913,12 @@ class Approval extends Component {
   }
 
   async #operations() {
-    const [review, all] = await Promise.all([approvalReview(this.query), agents()]);
+    const [review, all] = await Promise.all([approvalReview(this.search), agents()]);
     // Each card is complete before it reaches the page, and the button approves only this review.
     const cards = review.operations.map(({ operation }, at) => card(operation, `card-${at}`));
     const ends = t("This request ends at {time}.", { time: when(review.expires, EXACT) });
     const name = nameOf(review.agent, all);
-    this.emit("reviewed", review);
-    return [
+    return Object.assign([
       note(t("Your agent {name} asks for this:", { name })), ...cards, note(ends),
       this.button(t("Approve with a passkey"), async () => {
         // An instance that ended before the approval gets none.
@@ -917,7 +930,7 @@ class Approval extends Component {
         await approvalDeny(review);
         return this.#decided("denied", t("Denied."));
       }),
-    ];
+    ], { asked: review });
   }
 
   async #request(request) {
@@ -926,8 +939,7 @@ class Approval extends Component {
     const held = asked.held.map(capped);
     const terms = access(held, held, { until: deadline, latest: deadline });
     const missing = permissions.filter((wanted) => !held.some((one) => same(one, wanted))).map(named);
-    this.emit("reviewed", asked);
-    return [
+    return Object.assign([
       el("h2", {}, t("{name} asks for access", { name })),
       facts(
         [t("Reason"), el("q", {}, reason)],
@@ -944,7 +956,7 @@ class Approval extends Component {
           return this.#decided("denied", t("Denied."));
         })],
       }),
-    ];
+    ], { asked });
   }
 }
 

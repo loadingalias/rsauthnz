@@ -9,6 +9,7 @@ recovery: ok
 sessions: ok
 CLI: ok
 agent: ok
+page with views: ok
 approval: ok
 pairing: ok
 request of an agent: ok
