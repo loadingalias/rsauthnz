@@ -40,7 +40,7 @@ rsnetwork = { git = "https://github.com/loadingalias/rsnetwork", branch = "main"
 | Custody | [Each custody on its platforms](custody.md#tested-platforms) |
 | Storage | [PostgreSQL 15 and 19](postgresql.md#tested-versions) |
 | The [server](host.md) | The client of rsnetwork over HTTP/3, HTTP/2, and HTTP/1.1: on Linux and macOS, and with Tokio on Windows x86_64. curl 8.7.1 over HTTP/2 and HTTP/1.1. No browser yet |
-| The [HTTPS client](https-client.md) | On Linux and macOS: a sign-in and an API call at a test provider over HTTP/2, and one server over HTTP/1.1. No live provider yet |
+| The [HTTPS client](https-client.md) | On Linux and macOS, and with Tokio on Windows x86_64: a sign-in and an API call at a test provider over HTTP/2, and one server over HTTP/1.1. No live provider yet |
 
 In December 2026, an AI reviewer that wrote none of this code read these parts: the secrets that leave a site, the commit of a
 cost, lost and moved keys, the end of an account, the audit log, the provider sign-in, the stored policy, and the PostgreSQL
