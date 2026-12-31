@@ -549,13 +549,19 @@ const journeys = {
     await press("sign-in", "Make an account with Example");
     await back("/recover");
     await shows("recovery", "Signed in as carol.");
-    // The account has no passkey, so the person confirms a change at the provider.
+    // The account has no passkey, and the sign-in at this provider permits only the first one.
+    await run("clock", "300");
     await start("/");
     await press("account", "Make a new code");
+    await shows("account", "Add a passkey, and then make this change.");
+    await press("account", "Add a passkey", "[role=status] button");
     await shows("account", "Sign in again, and then make this change.");
     await press("account", "Sign in with Example");
     await back("/");
-    await until(() => find("account", "Unlink: Example"), "link of the account");
+    await press("account", "Add a passkey");
+    await until(() => find("account", /^Change: /), "passkey of the account");
+    await press("account", "Make a new code");
+    await secret("account");
     // The session ends while the page is open.
     await run("clock", "4000");
     device.passkey = "NotAllowedError";

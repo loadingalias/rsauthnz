@@ -47,6 +47,12 @@ are taken by nature, so the type tells no more than the journey.
 No account links the identity of a sign-in at an identity provider. The recovery is `restart`. The person makes an account with
 the provider, or signs in another way and links the identity ([Link identities to accounts](provider-sign-in.md#link-identities-to-accounts)).
 
+## passkey-required
+
+The sign-in of the session does not show that a device verified the person, and the same sign-in again does not show it. An
+example is a sign-in with GitHub. The recovery is `verify`. The person signs in with a passkey. A person with no passkey first
+adds one ([Add the first passkey](accounts.md#add-the-first-passkey)).
+
 ## provider-consent
 
 The owner has no connection that a call to the provider can use. No consent exists, an unlink or the provider ended it, or

@@ -771,14 +771,10 @@ impl<S: Store + Journal + Clone> Auth<S> {
     /// [`oidc::Error::LogoutUnavailable`] without a provider hint or endpoint. A failed commit releases no hint.
     pub async fn provider_sign_out(&self, access: &Access) -> Result<oidc::LogoutRequest, Error<<S as Store>::Error>> {
         let session = access.session();
-        let registration = session.registration().ok_or(oidc::Error::LogoutUnavailable)?;
-        let providers = self.identity()?;
-        let issuer = providers
-            .rp
-            .issuers()
-            .iter()
-            .find(|issuer| issuer.registration() == *registration)
+        let issuer = session
+            .issuer(self.identity_providers())
             .ok_or(oidc::Error::LogoutUnavailable)?;
+        let providers = self.identity()?;
         providers.refresh(issuer.id(), &*self.inner.clock).await?;
         let sessions = &self.inner.sessions;
         let hint = sessions

@@ -23,6 +23,9 @@
 //! ([`RelyingParty::link`], [`RelyingParty::unlink`]), and the erasure of the account ([`Records::erase`]). A rename of a
 //! passkey needs only the session of the account ([`RelyingParty::rename`]).
 //!
+//! A sign-in at some providers states no user verification. When it is [`Recent`], it permits only the first passkey of an
+//! account that has none ([`Decision::First`](crate::passkey::Decision::First)).
+//!
 //! The example asks for the options of an activation on the memory binding of `rsauthnz-conformance`. A value that
 //! is not an open invitation refuses after one keyed read. An issue needs the evidence of a signed-in issuer, and a
 //! finish needs a browser and an authenticator.
@@ -90,13 +93,14 @@ use crate::cbor::{self, Value};
 use crate::client::Client;
 use crate::crypto;
 use crate::id::{Action, AuthorityVersion, Human, Id, Principal, Resource};
+use crate::oidc;
 use crate::passkey::{self, Credential, Failure, RelyingParty, Response, User, UserHandle};
 use crate::session::{Access, Generation};
 use crate::store::driver::{Driver, Plan};
 use crate::store::journal::Role;
 use crate::store::{Kind, Record, Store};
 use crate::time::{Reading, TimeError};
-use crate::transition::{self, Dependency, Key, OperationId, Prepared, Proposal, Recover, Recovery};
+use crate::transition::{self, Cause, Dependency, Key, OperationId, Prepared, Proposal, Recover, Recovery};
 
 /// The most time from the user verification of a session to the commit of a sensitive change: 300 seconds. An
 /// application can only make it shorter ([`Fresh::check`]).
@@ -153,17 +157,21 @@ impl Fresh {
     ///
     /// # Errors
     ///
-    /// [`Error::Stale`] if the evidence has no user verification or is older than `max_age`: verify the user again.
-    /// [`Error::Replaced`] if `access` holds the replaced generation. [`Error::Window`] if `max_age` is longer than
-    /// [`FRESH_MAX`], and [`Error::Time`] if a reading has no bound.
+    /// [`Error::Unverified`] if the evidence has no user verification, and [`Error::Stale`] if it is older than `max_age`:
+    /// verify the user again. [`Error::Replaced`] if `access` holds the replaced generation. [`Error::Window`] if
+    /// `max_age` is longer than [`FRESH_MAX`], and [`Error::Time`] if a reading has no bound.
     pub fn check(access: &Access, max_age: Duration, now: Reading) -> Result<Self, Error> {
         (max_age <= FRESH_MAX).ok_or(Error::Window)?;
+        access.session().evidence().user_verified().ok_or(Error::Unverified)?;
+        Self::within(access, max_age, now)
+    }
+
+    /// The session of `access`, if its sign-in is less than `max_age` before `now`.
+    fn within(access: &Access, max_age: Duration, now: Reading) -> Result<Self, Error> {
         (access.generation() == Generation::Current).ok_or(Error::Replaced)?;
         let session = access.session();
-        let evidence = session.evidence();
-        evidence.user_verified().ok_or(Error::Stale)?;
-        let verified = evidence.time().earliest()?;
-        let deadline = verified
+        let signed_in = session.evidence().time().earliest()?;
+        let deadline = signed_in
             .checked_add(max_age)
             .ok_or(TimeError::Overflow)?
             .min(session.end());
@@ -204,6 +212,30 @@ impl Fresh {
         proposal.until(self.deadline);
         proposal.client = Some(self.client);
         Ok(())
+    }
+}
+
+/// A sign-in in a browser at a provider, at most [`FRESH_MAX`] ago. Its provider can sign a person in with no user
+/// verification, so it permits only the first passkey of an account that has none
+/// ([`Decision::First`](crate::passkey::Decision::First)). Its deadline and its reads are those of a [`Fresh`].
+#[derive(Clone, Debug)]
+pub struct Recent(pub(crate) Fresh);
+
+impl Recent {
+    /// Checks that a client of `issuers`, the configured issuers of the site ([`oidc::RelyingParty::issuers`]), opened the
+    /// session of `access` less than [`FRESH_MAX`] before the latest time of `now`. A public client does not count: it can
+    /// sign in on a device, and another person can start that sign-in.
+    ///
+    /// Cost class: [`Parse`](crate::limits::Class::Parse).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Stale`] for an older sign-in, and for a session that no such client opened: sign in at the provider again.
+    /// [`Error::Replaced`] and [`Error::Time`] as for [`Fresh::check`].
+    pub fn check(access: &Access, issuers: &[oidc::Issuer], now: Reading) -> Result<Self, Error> {
+        let issuer = access.session().issuer(issuers);
+        issuer.is_some_and(|issuer| !issuer.public()).ok_or(Error::Stale)?;
+        Fresh::within(access, FRESH_MAX, now).map(Self)
     }
 }
 
@@ -780,11 +812,13 @@ pub(crate) struct Rekeyed {
     pub(crate) ends: Vec<(Key, AuthorityVersion)>,
 }
 
-/// The cause of a refused [`Fresh::check`].
+/// The cause of a refused [`Fresh::check`] or [`Recent::check`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
-    /// The evidence of the session has no user verification, or it is older than the maximum age. Verify the user
-    /// again: a passkey sign-in that replaces the session.
+    /// The evidence of the session has no user verification, and another sign-in at the same provider gives none. Sign in
+    /// with a passkey that verifies the user. A person with no passkey adds one first ([`Recent`]).
+    Unverified,
+    /// The sign-in of the session is older than the maximum age. Sign in again, with a sign-in that replaces the session.
     Stale,
     /// The identifier holds the replaced generation of its session. The next request holds the current one.
     Replaced,
@@ -797,21 +831,26 @@ pub enum Error {
 crate::store::converts!(Error: Time(TimeError));
 
 impl Recover for Error {
-    /// The recovery of the caller: verify the user again after [`Error::Stale`], and send the request again with the
-    /// current identifier after [`Error::Replaced`]. Refuse each other request.
+    /// The recovery of the caller: verify the user again after [`Error::Unverified`] and [`Error::Stale`], and send the
+    /// request again with the current identifier after [`Error::Replaced`]. Refuse each other request.
     fn recovery(&self) -> Recovery {
         match self {
-            Self::Stale => Recovery::Verify,
+            Self::Unverified | Self::Stale => Recovery::Verify,
             Self::Replaced => Recovery::Restart,
             Self::Window | Self::Time(_) => Recovery::Refuse,
         }
+    }
+
+    fn cause(&self) -> Option<Cause> {
+        matches!(self, Self::Unverified).then_some(Cause::PasskeyRequired)
     }
 }
 
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Stale => f.write_str("the session has no fresh user verification"),
+            Self::Unverified => f.write_str("the sign-in of the session verified no user"),
+            Self::Stale => f.write_str("the sign-in of the session is too old"),
             Self::Replaced => f.write_str("the identifier holds a replaced generation"),
             Self::Window => f.write_str("the maximum age of a user verification is too long"),
             Self::Time(error) => write!(f, "the time reading gave no value: {error}"),

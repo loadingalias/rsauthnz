@@ -331,6 +331,11 @@ impl Site {
 
     /// Commits the start of an additional passkey of alice at 12 with the verification `fresh`, and gives its options.
     fn add_options(&mut self, fresh: &Fresh) -> Vec<u8> {
+        self.options_for(Decision::Add(fresh, &[]))
+    }
+
+    /// Commits the start of a passkey of alice at 12 with the decision `decision`, and gives its options.
+    fn options_for(&mut self, decision: Decision<'_>) -> Vec<u8> {
         let alice = alice();
         let name = Name::new("alice@app.example").expect("a name");
         let user = User {
@@ -342,7 +347,7 @@ impl Site {
         let start = self.rp.start(
             &mut self.node.memory,
             &user,
-            Decision::Add(fresh, &[]),
+            decision,
             at(12),
             &mut self.random,
             &mut self.node.driver,

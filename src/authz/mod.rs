@@ -288,11 +288,11 @@ impl Requirements {
 /// [`Refusal::Agent`] for the evidence of an agent, which has access only through its grant ([`check_agent`]).
 /// [`Refusal::Undecided`] with [`Undecided::Store`] if the decision needs a record. [`Refusal::Denied`] if the policy
 /// gives no permit, and [`Refusal::Scope`] if the permit names another principal, action, or resource.
-/// [`Refusal::Stale`] if the permit is not of the current policy version, and [`Refusal::Requirements`] if the
-/// evidence does not meet its requirements. [`Refusal::Expired`] if `now` permits a time at or after the deadline, and
-/// [`Refusal::Time`] if `now` or the time of the evidence has no known bound. The deadline is the earliest of the end of
-/// the permit, the end of the maximum age of the evidence, and the end of the credential of the evidence
-/// ([`Evidence::expires`]).
+/// [`Refusal::Stale`] if the permit is not of the current policy version, [`Refusal::Requirements`] if the evidence does
+/// not meet its requirements, and [`Refusal::Old`] if it is before its maximum age. [`Refusal::Expired`] if `now` permits
+/// a time at or after the deadline, and [`Refusal::Time`] if `now` or the time of the evidence has no known bound. The
+/// deadline is the earliest of the end of the permit, the end of the maximum age of the evidence, and the end of the
+/// credential of the evidence ([`Evidence::expires`]).
 pub fn check(
     evidence: &Evidence,
     action: &Id<Action>,
@@ -351,10 +351,10 @@ impl Stated {
         let aged = self.authenticated.and_then(|at| at.checked_add(requires.max_age));
         let aged = aged.unwrap_or(Duration::MAX);
         let met = (self.user_verified || !requires.user_verified)
-            && (self.phishing_resistant || !requires.phishing_resistant)
-            && (self.authenticated.is_some() || requires.max_age == Duration::MAX)
-            && now.latest()? < aged;
+            && (self.phishing_resistant || !requires.phishing_resistant);
         met.ok_or(Refusal::Requirements)?;
+        let recent = (self.authenticated.is_some() || requires.max_age == Duration::MAX) && now.latest()? < aged;
+        recent.ok_or(Refusal::Old)?;
         Ok(aged.min(permit.expires))
     }
 }
@@ -598,9 +598,10 @@ pub enum Refusal {
     Stale,
     /// The check cannot finish the decision of the policy.
     Undecided(Undecided),
-    /// The evidence does not meet the requirements of the permit, such as an authentication before its maximum age.
-    /// Authenticate again.
+    /// The evidence has no user verification or no phishing resistance, and the permit requires it. Sign in with a passkey.
     Requirements,
+    /// The authentication is before the maximum age of the permit, or its time is not known. Authenticate again.
+    Old,
     /// The reading permits a time at or after the deadline.
     Expired,
     /// A reading has no known bound, or a bound passes the representable times.
@@ -616,6 +617,7 @@ impl fmt::Display for Refusal {
             Self::Stale => f.write_str("the permit is not of the current policy version or records"),
             Self::Undecided(cause) => cause.fmt(f),
             Self::Requirements => f.write_str("the evidence does not meet the requirements of the permit"),
+            Self::Old => f.write_str("the authentication is before the maximum age of the permit"),
             Self::Expired => f.write_str("the scope has expired"),
             Self::Time(error) => write!(f, "the time reading cannot bound the check: {error}"),
         }
@@ -625,18 +627,22 @@ impl fmt::Display for Refusal {
 impl core::error::Error for Refusal {}
 
 impl Recover for Refusal {
-    /// The recovery of the caller: verify the user again after [`Refusal::Requirements`], and start again after
-    /// [`Refusal::Stale`]. Refuse each other request.
+    /// The recovery of the caller: verify the user again after [`Refusal::Requirements`] and [`Refusal::Old`], and start
+    /// again after [`Refusal::Stale`]. Refuse each other request.
     fn recovery(&self) -> Recovery {
         match self {
-            Self::Requirements => Recovery::Verify,
+            Self::Requirements | Self::Old => Recovery::Verify,
             Self::Stale => Recovery::Restart,
             _ => Recovery::Refuse,
         }
     }
 
     fn cause(&self) -> Option<Cause> {
-        matches!(self, Self::Expired).then_some(Cause::GrantEnded)
+        match self {
+            Self::Requirements => Some(Cause::PasskeyRequired),
+            Self::Expired => Some(Cause::GrantEnded),
+            _ => None,
+        }
     }
 }
 

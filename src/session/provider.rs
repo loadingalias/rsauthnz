@@ -79,8 +79,12 @@ fn index(digest: &[u8; 32], family: &Key) -> Key {
 }
 
 impl Session {
-    pub(crate) fn registration(&self) -> Option<&[u8; 32]> {
-        self.provider.as_ref().map(|provider| &provider.registration)
+    /// The issuer of `issuers` whose client opened this session.
+    pub(crate) fn issuer<'a>(&self, issuers: &'a [oidc::Issuer]) -> Option<&'a oidc::Issuer> {
+        let provider = self.provider.as_ref()?;
+        issuers
+            .iter()
+            .find(|issuer| issuer.registration() == provider.registration)
     }
 }
 

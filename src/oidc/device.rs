@@ -82,9 +82,14 @@ impl RelyingParty {
 }
 
 impl Issuer {
+    /// Whether the client has no credential. Only such a client signs in on a device.
+    pub(crate) const fn public(&self) -> bool {
+        matches!(self.client.auth, Auth::Public)
+    }
+
     fn device_client(&self) -> Result<(), Error> {
         let client = &self.client;
-        (matches!(client.auth, Auth::Public)
+        (self.public()
             && client.tls().is_none()
             && client.dpop.is_none()
             && client.par == Par::Off

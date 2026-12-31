@@ -110,9 +110,9 @@ A sensitive change needs a [fresh user verification](accounts.md#fresh-user-veri
 old, with a signed `auth_time`. For another OpenID Connect provider that gives `auth_time`, set
 `config.verification = Verification::Recent`.
 
-The Google, Entra, Apple, and GitHub profiles do not ask for one, so those sign-ins permit no sensitive change. An account with
-only such a link signs in, but it can never add a passkey, approve an agent, or erase itself. For these changes, let the
-person make the account with a passkey, and then link the provider.
+The Google, Entra, Apple, and GitHub profiles do not ask for one. Those sign-ins permit only
+[the first passkey](accounts.md#add-the-first-passkey) of an account, for 5 minutes. The passkey then permits the rest, such as the
+approval of an agent and the erasure of the account.
 
 ### Check the UserInfo subject
 
@@ -242,7 +242,8 @@ Use `Config::native`. The provider must advertise the device grant and put the n
 4. Call `auth.device_poll(&mut device, client).await` once. For `Ok(None)`, go to step 3. `Ok(Some(opened))` gives the session.
 5. Stop at an error. Start again only when the person asks.
 
-The provider limits the guesses of a user code, so check its limit first. A device sign-in is never a fresh verification.
+The provider limits the guesses of a user code, so check its limit first. A device sign-in permits no sensitive change, and no
+first passkey.
 
 ## Sign in with FedCM
 

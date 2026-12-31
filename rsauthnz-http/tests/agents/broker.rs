@@ -15,13 +15,13 @@ use super::provider::{B, config, field, id_token, set};
 use super::*;
 
 const API: &str = "https://api.example";
-const GITHUB: &str = "https://github.com";
+pub(super) const GITHUB: &str = "https://github.com";
 const CHECK: &[u8] = br#"{"recovery":"check"}"#;
 
 /// The provider `issuer`. `B` binds each token to a DPoP key, and its API asks for a nonce in the proof first (RFC 9449,
 /// section 9). The API keeps the call and gives `reply` one time. With no reply, it loses the answer.
 #[derive(Default)]
-struct Provider {
+pub(super) struct Provider {
     issuer: &'static str,
     /// The page with the address of the last sign-in.
     start: String,
@@ -36,7 +36,15 @@ struct Provider {
 }
 
 impl Provider {
-    fn send(&mut self, request: ProviderRequest<'_>, now: u64) -> Result<ProviderReply, FetchError> {
+    pub(super) fn new(issuer: &'static str) -> Arc<Mutex<Self>> {
+        let provider = Self {
+            issuer,
+            ..Self::default()
+        };
+        Arc::new(Mutex::new(provider))
+    }
+
+    pub(super) fn send(&mut self, request: ProviderRequest<'_>, now: u64) -> Result<ProviderReply, FetchError> {
         let body = match request {
             ProviderRequest::Post(_) if self.down => return Ok(ProviderReply::new(502, b"<html>".to_vec(), None)),
             ProviderRequest::Post(request) if self.issuer == GITHUB => self.github(request.body()),
@@ -82,11 +90,16 @@ impl Provider {
     }
 }
 
-/// The browser goes to the provider through the route `path`, comes back, and keeps a new session. The answer of the
-/// callback has the status.
-fn connect(site: &Site, provider: &Mutex<Provider>, browser: &mut Browser, path: &str) -> StatusCode {
+/// The browser goes to the provider through the route `path`, comes back, and keeps a new session. A sign-up makes the
+/// account `alice`. The answer of the callback has the status.
+pub(super) fn connect(site: &Site, provider: &Mutex<Provider>, browser: &mut Browser, path: &str) -> StatusCode {
     let issuer = provider.lock().expect("the provider").issuer;
-    let body = format!(r#"{{"issuer":"{issuer}"}}"#);
+    let name = if path == "/provider/sign-up" {
+        r#","name":"alice""#
+    } else {
+        ""
+    };
+    let body = format!(r#"{{"issuer":"{issuer}"{name}}}"#);
     let start = ready(site.routes.serve(page(browser, "POST", path, body.as_bytes())));
     let address = str::from_utf8(start.body()).expect("text").to_owned();
     let state = field(&address, "state");
@@ -131,11 +144,7 @@ impl Broker {
 
     /// The site of [`Self::new`] with the provider `issuer`, before the connection.
     fn linked(issuer: &'static str, name: &'static str, method: &str, terms: &str) -> Self {
-        let provider = Provider {
-            issuer,
-            ..Provider::default()
-        };
-        let provider = Arc::new(Mutex::new(provider));
+        let provider = Provider::new(issuer);
         let host = Arc::clone(&provider);
         let site = Site::with(name, |build| {
             let version = AuthorityVersion::new(auth::authority(), &[1]).expect("a version");

@@ -11,7 +11,7 @@ use rscrypto::{SecretString, SecretVec};
 
 use super::{Auth, Error, Slot, cli, site_id};
 use crate::account::{
-    self, Account, Activity, FRESH_MAX, Fresh, INVITATION_BYTES, Invite, Issuer, Link, Name, Records,
+    self, Account, Activity, FRESH_MAX, Fresh, INVITATION_BYTES, Invite, Issuer, Link, Name, Recent, Records,
 };
 use crate::authz;
 use crate::grant::{Ack, Listed};
@@ -49,6 +49,21 @@ pub fn invite_resource() -> Id<Resource> {
 
 /// The most commits of the deletion of an account before the answer of [`Auth::erase_account`].
 const PASSES_MAX: usize = 64;
+
+/// The sign-in that permits a passkey of its account.
+enum Adds {
+    Any(Fresh),
+    First(Recent),
+}
+
+impl Adds {
+    const fn decision(&self) -> Decision<'_> {
+        match self {
+            Self::Any(fresh) => Decision::Add(fresh, &[]),
+            Self::First(recent) => Decision::First(recent, &[]),
+        }
+    }
+}
 
 /// One page of the data that the site holds about an account ([`Auth::export_account`]). It holds no secret and no
 /// digest of one.
@@ -93,49 +108,55 @@ impl<S: Store + Journal + Clone> Auth<S> {
         Ok(self.inner.rp.passkeys(&mut self.store(), &account.handle()).await?)
     }
 
+    /// The sign-in of `access` that permits a passkey at `now`.
+    fn adds(&self, access: &Access, now: Reading) -> Result<Adds, account::Error> {
+        match Fresh::check(access, FRESH_MAX, now) {
+            Err(account::Error::Unverified) => Recent::check(access, self.identity_providers(), now).map(Adds::First),
+            fresh => fresh.map(Adds::Any),
+        }
+    }
+
     /// The options of another passkey of the account of `access`, for
-    /// `PublicKeyCredential.parseCreationOptionsFromJSON()`. It needs a fresh user verification.
+    /// `PublicKeyCredential.parseCreationOptionsFromJSON()`. It needs a fresh user verification, or for the first passkey
+    /// a [recent sign-in](Recent) at a provider.
     ///
     /// Cost class: [`Mutate`](crate::limits::Class::Mutate). The reads and the commit of the pending registration.
     ///
     /// # Errors
     ///
-    /// [`Error::Account`] with [`account::Error::Stale`] with no fresh user verification. The errors of
-    /// [`Auth::slot`] and [`Slot::commit`].
+    /// [`Error::Account`] with [`account::Error::Stale`] for an older sign-in, and [`Error::Passkey`] with
+    /// [`passkey::Error::Fresh`] for a sign-in at a provider when the account has a passkey. The errors of [`Auth::slot`]
+    /// and [`Slot::commit`].
     pub async fn add_passkey_options(
         &self,
         access: &Access,
         account: &Account,
     ) -> Result<Vec<u8>, Error<<S as Store>::Error>> {
         let now = self.now();
-        let fresh = Fresh::check(access, FRESH_MAX, now)?;
+        let adds = self.adds(access, now)?;
         let mut slot = self.take(None, now).await?;
         let (store, driver, random) = slot.parts();
         let user = account.user();
-        let start = self
-            .inner
-            .rp
-            .start(store, &user, Decision::Add(&fresh, &[]), now, random, driver);
+        let start = self.inner.rp.start(store, &user, adds.decision(), now, random, driver);
         let proposal = start.await?;
         artifact(&mut slot, proposal, now, |bytes| Some(bytes.to_vec())).await
     }
 
     /// Another passkey of the account of `access`, from `response`, the response of `navigator.credentials.create()`.
-    /// The fresh user verification must still hold at the commit.
+    /// The sign-in of [`Self::add_passkey_options`] must still hold at the commit.
     ///
     /// Cost class: [`Mutate`](crate::limits::Class::Mutate). The verification of the registration and one commit.
     ///
     /// # Errors
     ///
-    /// [`Error::Account`] with no fresh user verification, and [`Error::Passkey`] for each refusal of the
-    /// registration. The errors of [`Auth::slot`] and [`Slot::commit`].
+    /// The errors of [`Self::add_passkey_options`], and [`Error::Passkey`] for each refusal of the registration.
     pub async fn add_passkey(&self, access: &Access, response: &Response) -> Result<(), Error<<S as Store>::Error>> {
         let now = self.now();
-        let fresh = Fresh::check(access, FRESH_MAX, now)?;
+        let adds = self.adds(access, now)?;
         let mut slot = self.take(None, now).await?;
         let (store, driver, _) = slot.parts();
         let registration = self.inner.rp.finish(store, response, now, driver).await?;
-        let (proposal, plan) = registration.propose(Decision::Add(&fresh, &[]))?;
+        let (proposal, plan) = registration.propose(adds.decision())?;
         slot.commit(proposal, plan, now).await?;
         Ok(())
     }

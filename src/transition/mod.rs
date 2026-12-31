@@ -1058,6 +1058,9 @@ pub enum Cause {
     /// No account links the identity of a provider sign-in: make an account with the provider, or link the identity to an
     /// account.
     NoAccount,
+    /// The sign-in of the session verified no user, and another one of its kind verifies none: sign in with a passkey. A
+    /// person with no passkey adds one first ([`account::Recent`](crate::account::Recent)).
+    PasskeyRequired,
     /// The site holds no usable API grant of a provider: the owner connects the provider again.
     ProviderConsent,
     /// The token of a run of a workload is not of the workload that the owner approved: compare its claims with the
@@ -1067,13 +1070,14 @@ pub enum Cause {
 
 impl Cause {
     /// Each cause.
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 9] = [
         Self::ApprovalRequired,
         Self::ApprovalDenied,
         Self::BudgetSpent,
         Self::GrantEnded,
         Self::NameTaken,
         Self::NoAccount,
+        Self::PasskeyRequired,
         Self::ProviderConsent,
         Self::WorkloadMismatch,
     ];
@@ -1090,6 +1094,7 @@ impl Cause {
             Self::GrantEnded => "grant-ended",
             Self::NameTaken => "name-taken",
             Self::NoAccount => "no-account",
+            Self::PasskeyRequired => "passkey-required",
             Self::ProviderConsent => "provider-consent",
             Self::WorkloadMismatch => "workload-mismatch",
         }

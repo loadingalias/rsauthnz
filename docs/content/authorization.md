@@ -64,7 +64,7 @@ In a handler that gives a [`Problem`](../../rsauthnz-http/src/response.rs), `?` 
 
 | Response | Cause | What the page does |
 | --- | --- | --- |
-| `403` with `"recovery":"verify"` | The person is signed out, or the sign-in is older than `max_age` or has no user verification | Calls `signIn()`, then sends the request again |
+| `403` with `"recovery":"verify"` | The person is signed out, or the sign-in is older than `max_age`. With the type [`passkey-required`](problems.md#passkey-required), it is not strong enough | Calls `signIn()`, then sends the request again |
 | `409` with `"recovery":"restart"` | The policy or a record of its decision changed | Sends the request again |
 | `403` with `"recovery":"refuse"` | The policy does not permit the request, or the permit ended | Shows the refusal |
 

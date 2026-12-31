@@ -405,7 +405,7 @@ fn a_sensitive_change_with_an_old_or_unverified_assertion_refuses_and_with_a_fre
     let unverified = site.signed_in_at(&first, 21, None, UNVERIFIED);
     assert_eq!(
         Fresh::check(&unverified, account::FRESH_MAX, at(22)).err(),
-        Some(account::Error::Stale)
+        Some(account::Error::Unverified)
     );
     // A verification at 31 is older than a window of 30 seconds at 62. No window is longer than `FRESH_MAX`.
     let verified = site.signed_in_at(&first, 31, Some(&unverified), VERIFIED);
@@ -601,10 +601,10 @@ fn the_end_of_another_session_of_the_account_needs_a_fresh_verification() {
             .map(|_| ())
             .err()
     };
-    let stale = site.signed_in_at(&passkey, 11, None, UNVERIFIED);
+    let unverified = site.signed_in_at(&passkey, 11, None, UNVERIFIED);
     assert_eq!(
-        Fresh::check(&stale, account::FRESH_MAX, at(40)).err(),
-        Some(account::Error::Stale)
+        Fresh::check(&unverified, account::FRESH_MAX, at(40)).err(),
+        Some(account::Error::Unverified)
     );
     assert_eq!(
         revoke(&mut site, Revoker::Own(&phone)),

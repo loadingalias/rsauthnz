@@ -49,10 +49,23 @@ remove.onclick = () => run(() => removePasskey(id));
 Use a button such as `again`, because a browser can refuse a passkey prompt that no click started. The new sign-in replaces the
 session.
 
-- A sign-in with a provider counts only when the provider [states its time](provider-sign-in.md#fresh-verification).
+- A sign-in with a provider counts only when the provider [states its time](provider-sign-in.md#fresh-verification). Each other
+  one permits only [the first passkey](#add-the-first-passkey).
 - The session of a [recovery](recovery.md) counts for its first 5 minutes.
 - For an action of your application, set `max_age` in [the permit of your policy](authorization.md#write-the-policy). For a change
   that you commit yourself, use [`Fresh::check`](../../src/account/mod.rs) and `fresh.gate(&mut proposal)`.
+
+## Add the first passkey
+
+A person who makes an account with GitHub, Google, Entra, or Apple has no passkey, and needs one for each sensitive change. In
+the 5 minutes after a sign-in there, `addPasskey()` adds the first one.
+
+- Each other sensitive change throws a `Problem` with the type [`passkey-required`](problems.md#passkey-required). Show a button
+  that calls `addPasskey()`.
+- When the sign-in is older, `addPasskey()` throws `verify` with no type. Show a button that calls `providerSignIn(issuer)`.
+- The provider can sign the person in with no prompt. So a person at an unlocked device can add a passkey.
+- A sign-in [on another device](provider-sign-in.md#sign-in-without-a-browser-on-the-device) permits no passkey, because another
+  person can start it.
 
 ## Rename an account
 

@@ -228,8 +228,8 @@ fn denial_a_lost_reply_and_a_token_for_another_device_end_polling() {
 }
 
 #[test]
-fn a_device_sign_up_commits_once_and_never_gives_fresh_verification() {
-    use rsauthnz::account::{FRESH_MAX, Fresh};
+fn a_device_sign_up_commits_once_and_permits_no_passkey() {
+    use rsauthnz::account;
     use std::sync::Mutex;
 
     let world = World::new();
@@ -277,7 +277,9 @@ fn a_device_sign_up_commits_once_and_never_gives_fresh_verification() {
     seconds.store(20, Ordering::Relaxed);
     let opened = ready(auth.device_poll(&mut login, Client::UNKNOWN)).unwrap().unwrap();
     let (access, account) = ready(auth.session(opened.session.identifier())).unwrap();
-    Fresh::check(&access, FRESH_MAX, at(20)).unwrap_err();
+    // Another person can start a device sign-in, so it does not permit the first passkey of its account.
+    let refused = ready(auth.add_passkey_options(&access, &account)).unwrap_err();
+    assert_eq!(refused, SiteError::Account(account::Error::Stale));
     assert_eq!(ready(auth.provider_links(&account)).unwrap().len(), 1);
     assert!(matches!(
         ready(auth.device_poll(&mut login, Client::UNKNOWN)),

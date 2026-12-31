@@ -140,10 +140,7 @@ fn the_evidence_must_meet_the_requirements_and_the_deadline() {
     let evidence = passkey(human());
     let scope = check(&evidence, &read, &x, &policy, reading(1_297)).unwrap();
     assert_eq!(scope.deadline(), Duration::from_secs(1_299));
-    assert_eq!(
-        check(&evidence, &read, &x, &policy, reading(1_298)),
-        Err(Refusal::Requirements)
-    );
+    assert_eq!(check(&evidence, &read, &x, &policy, reading(1_298)), Err(Refusal::Old));
     assert_eq!(scope.enforce(&read, &x, &policy, reading(1_298)), Err(Refusal::Expired));
 
     // The end of the permit, 2,000 seconds, comes before the end of the maximum age.

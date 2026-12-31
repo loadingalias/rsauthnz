@@ -41,7 +41,7 @@ answer is in Unix seconds.
 | `revoke(key)` * | Ends a session. The session of this page needs no recent sign-in |
 | `asserted(send)` | Sends a request of your application [with an assertion](sessions.md#check-a-request-without-a-store-read) |
 | `activity(after)` | `{ activity, next }`: the newest [changes of the account](accounts.md#show-the-activity-of-an-account). Give `next` for more |
-| `addPasskey()` * | Adds a passkey |
+| `addPasskey()` * | Adds a passkey. After a sign-in at a provider, also [the first one](accounts.md#add-the-first-passkey) |
 | `renamePasskey(id, name)` | Names a passkey |
 | `removePasskey(id)` * | Ends a passkey for good. The password manager forgets it |
 | `renameAccount(name, displayName)` * | Changes the names, also in the password manager. A new display name alone needs no recent sign-in |
@@ -94,7 +94,7 @@ Each refusal, and each request with no answer, throws a `Problem`. Its `recovery
 | --- | --- |
 | `restart` | Starts the action again. Nothing changed. For the `status` 503, it waits first |
 | `check` | Loads the current state. The change can be committed, so the page never sends the request again |
-| `verify` | Calls `signIn()`, or `providerSignIn(issuer)` for a person with no passkey, and then starts the action again |
+| `verify` | Calls `signIn()`, and then starts the action again. A person with no passkey signs in at the provider, or [adds one](accounts.md#add-the-first-passkey) |
 | `forget` | Asks the person to sign in with another passkey. The password manager already forgot this one |
 | `refuse` | Stops, and shows the refusal |
 

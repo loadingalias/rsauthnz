@@ -2,7 +2,9 @@
 
 use rsauthnz::account::FRESH_MAX;
 use rsauthnz::local;
+use rsauthnz::oidc::Config;
 
+use super::broker::{GITHUB, Provider, connect};
 use super::thumbprint::thumbprint;
 use super::*;
 
@@ -214,6 +216,83 @@ fn an_erasure_ends_the_agents_and_the_clis_of_the_account_also_after_a_restore()
     restored.sign_in(&mut bob, &other, bob_handle);
     let (status, account) = restored.send(&mut bob, "GET", "/session", b"");
     assert_eq!(status, StatusCode::OK, "{account}");
+}
+
+/// Contract: a person who makes an account with a provider that states no user verification adds the first passkey in the
+/// 5 minutes after a sign-in there. That sign-in permits no other change, and no second passkey. Then the passkey
+/// permits each change.
+#[test]
+fn a_sign_in_at_a_provider_permits_the_first_passkey_and_the_passkey_permits_the_rest() {
+    let provider = Provider::new(GITHUB);
+    let host = Arc::clone(&provider);
+    let site = Site::with("first-passkey", |build| {
+        let keys = FileCustody::open(directory("first-passkey"), Isolation::User).expect("the custody of the site");
+        let config = Config::github("client", "https://app.example/provider/callback/github", "secret");
+        let build = build.identity_providers(&[config], keys, move |request| {
+            let reply = host.lock().expect("the provider").send(request, START);
+            Box::pin(async { reply })
+        });
+        build.expect("the provider")
+    });
+    let mut alice = Browser::default();
+    assert_eq!(
+        connect(&site, &provider, &mut alice, "/provider/sign-up"),
+        StatusCode::OK
+    );
+    let (key, handle) = (AgentKey::new(9), site.handle("alice"));
+    let send = |browser: &mut Browser, path: &str, body: &str| {
+        let (status, answer) = site.send(browser, "POST", path, body.as_bytes());
+        (status.as_u16(), answer)
+    };
+
+    let enroll = format!(
+        r#"{{"name":"agent","key":"{}","loopback":"{LOOPBACK}"}}"#,
+        base64url(&key.public)
+    );
+    let (_, asked) = site.machine("/agents/enroll", "application/json", enroll.as_bytes());
+    let (agent, code) = (member(&asked, "agent"), member(&asked, "user_code"));
+    let id = access(&site, &alice).session().account().to_string();
+    let needs = (
+        403,
+        format!(
+            r#"{{"type":"{}passkey-required","recovery":"verify"}}"#,
+            rsauthnz_http::TYPES
+        ),
+    );
+    for (path, body) in [
+        ("/provider/link", format!(r#"{{"issuer":"{GITHUB}"}}"#)),
+        ("/provider/unlink", format!(r#"{{"issuer":"{GITHUB}","subject":"42"}}"#)),
+        ("/recovery-code", "{}".into()),
+        ("/agents/approve", format!(r#"{{"code":"{code}","accountId":"{id}"}}"#)),
+        (
+            "/grants",
+            format!(
+                r#"{{"agent":"{agent}","deadline":{},"permissions":[{READ}]}}"#,
+                START + 3_600
+            ),
+        ),
+        ("/account/erase", r#"{"name":"alice"}"#.into()),
+    ] {
+        assert_eq!(send(&mut alice, path, &body), needs, "{path}");
+    }
+
+    let options = "/passkeys/add/options";
+    let old = (403, r#"{"recovery":"verify"}"#.to_owned());
+    site.advance(FRESH_MAX.as_secs());
+    assert_eq!(send(&mut alice, options, "{}"), old);
+    assert_eq!(
+        connect(&site, &provider, &mut alice, "/provider/sign-in"),
+        StatusCode::OK
+    );
+    let passkey = Passkey::new(Algorithm::Ed25519, -8, 1);
+    let challenge = authenticator::challenge(site.post(&mut alice, options, b"{}").as_bytes());
+    let json = Registration::new(&passkey, RP_ID, ORIGIN, challenge).json();
+    site.post(&mut alice, "/passkeys/add/finish", &json);
+    assert_eq!(send(&mut alice, options, "{}"), old, "a second passkey");
+
+    site.sign_in(&mut alice, &passkey, handle);
+    site.granted(&mut alice, &key, READ);
+    assert_eq!(send(&mut alice, "/account/erase", r#"{"name":"alice"}"#).0, 200);
 }
 
 /// Contract: a person ends the request of a CLI that they did not start, with its code and no fresh user verification.

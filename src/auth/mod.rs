@@ -2074,6 +2074,7 @@ impl<E> Recover for Error<E> {
         match self {
             Self::Passkey(error) => error.cause(),
             Self::Provider(error) => error.cause(),
+            Self::Account(error) => error.cause(),
             Self::Grant(error) => error.cause(),
             Self::Approval(error) => error.cause(),
             Self::Waiting(_) => Some(Cause::ApprovalRequired),

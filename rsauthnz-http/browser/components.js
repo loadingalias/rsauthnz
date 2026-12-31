@@ -172,6 +172,9 @@ const FAILED = {
   IdentityCredentialError: REFUSED,
 };
 
+// The name of the problem type of `error`.
+const problem = ({ type }) => type?.split("#")[1];
+
 // The refusal of a review that the server does not find. Only its program can start another one.
 const ended = (error) => error.recovery === "restart" && error.status ? new Problem("refuse", error.status) : error;
 
@@ -322,8 +325,12 @@ class Component extends HTMLElement {
       const me = error.recovery === "verify" && await who();
       if (!me) throw error;
       const now = await account();
-      // A person with no passkey signs in at a provider.
-      if (now?.passkeys.length === 0) return [t("Sign in again, and then make this change."), " ", this.#providers()];
+      // A person with no passkey signs in at a provider. When that sign-in verifies no person, it permits only a passkey.
+      if (now?.passkeys.length === 0) {
+        return problem(error) === "passkey-required"
+          ? [t("Add a passkey, and then make this change."), " ", this.passkey()]
+          : [t("Sign in again, and then make this change."), " ", this.#providers()];
+      }
       this.say(t("Confirm this change with your passkey."));
       // With no session, the page shows its sign-in after a stop.
       const confirmed = await signIn().catch((error) => { if (now) throw error; });
@@ -349,9 +356,9 @@ class Component extends HTMLElement {
   }
 
   fail(error, refusal = this.refusal ?? "The site refused this request.") {
-    const { name, recovery, status, type } = error;
+    const { name, recovery, status } = error;
     const text = status === 503 ? "The site is busy. Try again in a moment."
-      : FAILED[type?.split("#")[1]] ?? (recovery === "refuse" ? refusal : FAILED[recovery ?? name]);
+      : FAILED[problem(error)] ?? (recovery === "refuse" ? refusal : FAILED[recovery ?? name]);
     this.say(t(text ?? (error instanceof DOMException ? STOPPED : "This page cannot show the request.")));
     this.emit("failed", error);
     // No text names this failure, so the developer gets it.
@@ -371,6 +378,11 @@ class Component extends HTMLElement {
 
   button(text, action, { kind = "", refusal } = {}) {
     return el("button", { type: "button", className: kind, onclick: () => this.run(action, refusal) }, text);
+  }
+
+  /** Adds a passkey to the account. */
+  passkey() {
+    return this.button(t("Add a passkey"), () => addPasskey());
   }
 
   /** A form whose `action` takes its values and the value of its button. `others` are more buttons. */
@@ -586,7 +598,7 @@ class Account extends Component {
           ], ({ name }) => renamePasskey(key.id, name), { refusal }),
           note(t("A removed passkey signs in no more. The sessions that it opened stay open.")),
           this.button(t("Remove"), () => removePasskey(key.id), { kind: "danger", refusal: LAST }))))),
-        this.button(t("Add a passkey"), () => addPasskey())),
+        this.passkey()),
       section(t("Sessions"), list(all.map((open) => item(open.client, [
         open.current && t("This browser"),
         t("Signed in {time}", { time: time(open.started) }),

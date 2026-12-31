@@ -153,7 +153,7 @@ use rscodec::base64::Profile::Url;
 use rscodec::json::{self, Profile::Rfc8259, Slot, Str};
 use rscrypto::{ChaCha20Rng, SecretBytes};
 
-use crate::account::{Fresh, Name, generation::Epoch};
+use crate::account::{Fresh, Name, Recent, generation::Epoch};
 use crate::authz;
 use crate::cbor::{self, Value};
 use crate::clear::cleared;
@@ -455,9 +455,9 @@ impl RelyingParty {
     /// authenticator that holds one of them refuses to make another passkey for the account, so it cannot replace a
     /// passkey that the store counts as a sign-in method.
     ///
-    /// `decision` is the decision of the application that the account can register: [`Decision::SignUp`] for an account
-    /// with no passkey, such as an open sign-up, and [`Decision::Add`] with a fresh user verification of the account
-    /// for an additional passkey. The proposal reads each read of the decision, so the start commits only while the
+    /// `decision` is the decision of the application that the account can register: [`Decision::SignUp`] for a new account,
+    /// [`Decision::First`] for an account with no passkey after a recent sign-in at a provider, and [`Decision::Add`] with a
+    /// fresh user verification of the account. The proposal reads each read of the decision, so the start commits only while the
     /// decision holds. The finish does not keep it: decide again there ([`Registration::propose`]).
     ///
     /// Cost class: [`Mutate`](crate::limits::Class::Mutate). One account revision lookup and one range read of at most [`CREDENTIALS_MAX`] credential
@@ -469,8 +469,8 @@ impl RelyingParty {
     /// name of a [`Decision::SignUp`] fails the [text check](crate::text::check). An added passkey takes the stored display name, which only its
     /// length bounds. [`Error::Full`] if the
     /// account has [`CREDENTIALS_MAX`] passkeys, and [`Error::Record`] if one of them has no valid form. [`Error::Fresh`]
-    /// for a [`Decision::SignUp`] of an account with a passkey, or a [`Decision::Add`] whose verification is of another
-    /// account. [`Error::Taken`] for a [`Decision::SignUp`] whose name another account holds: the finish claims it. [`Error::Time`] if the end of the record overflows. [`Error::Driver`] if the driver does not serve, and
+    /// for a [`Decision::SignUp`] or a [`Decision::First`] of an account with a passkey, or a decision whose sign-in is of
+    /// another account. [`Error::Taken`] for a [`Decision::SignUp`] whose name another account holds: the finish claims it. [`Error::Time`] if the end of the record overflows. [`Error::Driver`] if the driver does not serve, and
     /// [`Error::Transition`] for the proposal, also for a `decision` that reads more records than the limits permit.
     /// [`Error::Dit`] if this build on this CPU cannot encode the challenge with data-independent timing.
     /// [`Failure::Store`] if the read fails.
@@ -1711,20 +1711,20 @@ impl Registration {
     /// The commit of the registration, with `decision`. Submit the proposal with the plan, and give the browser the
     /// response of the outcome.
     ///
-    /// `decision` is the decision of the application that [`Self::account`] can register this passkey now:
-    /// [`Decision::SignUp`] when the account has no passkey, and [`Decision::Add`] when it has one. Decide again with
+    /// `decision` is the decision of the application that [`Self::account`] can register this passkey now, of the kind of the
+    /// start ([`RelyingParty::start`]). Decide again with
     /// the current state, not with the decision of the start: a session or a permission can end during the ceremony.
     /// The commit that writes the credential reads each read of the decision, so a change after the decision makes it
     /// conflict. A conflict commits nothing, and the pending record stays: finish again with a new decision, or start
-    /// a new ceremony. The fresh user verification of an addition must hold at the commit: after [`Error::Fresh`] or
+    /// a new ceremony. The sign-in of an addition must hold at the commit: after [`Error::Fresh`] or
     /// an expired commit, verify the user again and finish again.
     ///
     /// Cost class: [`Parse`](crate::limits::Class::Parse).
     ///
     /// # Errors
     ///
-    /// [`Error::Fresh`] for a [`Decision::SignUp`] of an account that has a passkey, and for a [`Decision::Add`] whose
-    /// verification is of another account. [`Error::Transition`] if `decision` reads a record of the registration with
+    /// [`Error::Fresh`] for a [`Decision::SignUp`] or a [`Decision::First`] of an account that has a passkey, and for a
+    /// decision whose sign-in is of another account. [`Error::Transition`] if `decision` reads a record of the registration with
     /// another result, or reads more records than the limits permit.
     pub fn propose(mut self, decision: Decision<'_>) -> Result<(Proposal, Plan), Error> {
         (self.sign_up == matches!(decision, Decision::SignUp(_))).ok_or(Error::Fresh)?;
@@ -1748,6 +1748,9 @@ impl fmt::Debug for Registration {
 pub enum Decision<'a> {
     /// The first passkey of an account, such as at an open sign-up. It refuses for an account that has a passkey.
     SignUp(&'a [Dependency]),
+    /// The first passkey of the signed-in account of a recent sign-in at a provider. It refuses for an account that has a
+    /// passkey. The commit reads its session as for [`Self::Add`].
+    First(&'a Recent, &'a [Dependency]),
     /// An additional passkey of the signed-in account of the fresh user verification. The commit reads its session at
     /// its version, and its deadline is the end of the verification.
     Add(&'a Fresh, &'a [Dependency]),
@@ -1756,17 +1759,15 @@ pub enum Decision<'a> {
 impl Decision<'_> {
     /// Adds the decision for `account` to `proposal`. `existing` tells whether the account has a passkey.
     fn apply(self, proposal: &mut Proposal, account: &Id<Human>, epoch: &Epoch, existing: bool) -> Result<(), Error> {
-        let reads = match self {
-            Self::SignUp(reads) => {
-                (!existing).ok_or(Error::Fresh)?;
-                reads
-            }
-            Self::Add(fresh, reads) => {
-                (fresh.account() == account && &fresh.epoch == epoch).ok_or(Error::Fresh)?;
-                fresh.gate(proposal)?;
-                reads
-            }
+        (!existing || matches!(self, Self::Add(..))).ok_or(Error::Fresh)?;
+        let (session, reads) = match self {
+            Self::SignUp(reads) => (None, reads),
+            Self::First(Recent(session), reads) | Self::Add(session, reads) => (Some(session), reads),
         };
+        if let Some(session) = session {
+            (session.account() == account && &session.epoch == epoch).ok_or(Error::Fresh)?;
+            session.gate(proposal)?;
+        }
         decide(proposal, reads)?;
         Ok(())
     }
@@ -2375,8 +2376,8 @@ pub enum Error {
     Transition(transition::Error),
     /// The session of the sign-in refuses.
     Session(session::Error),
-    /// The change needs a fresh user verification of the account ([`Fresh`]): a [`Decision::SignUp`] of an account
-    /// that has a passkey, or a verification of another account.
+    /// The change needs a fresh user verification of the account ([`Fresh`]): a [`Decision::SignUp`] or a
+    /// [`Decision::First`] of an account that has a passkey, or a sign-in of another account.
     Fresh,
     /// No open invitation has the value or the challenge: the invitation ended, or an activation consumed it.
     Invitation,

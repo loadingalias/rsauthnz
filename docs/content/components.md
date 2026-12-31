@@ -37,7 +37,7 @@ journey.
 
 - A signed-out person gets one sign-in, and then the journey of the page. So a review page needs no `<rsauthnz-sign-in>`.
 - A change that needs a [recent sign-in](accounts.md#fresh-user-verification) asks for the passkey, and then runs. A person with
-  no passkey signs in at the [provider](provider-sign-in.md#fresh-verification), and then makes the change again.
+  no passkey signs in at the provider again, or [adds a passkey](accounts.md#add-the-first-passkey), and then makes the change again.
 - After a lost answer, an element loads the current state. It never sends the change again.
 - `next="/home"` on `<rsauthnz-sign-in>` or `<rsauthnz-invitation>` names the page after the sign-in. A `?next=` in the address
   replaces it. A page of another site does not open.

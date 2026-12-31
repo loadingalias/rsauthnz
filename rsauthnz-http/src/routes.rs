@@ -30,7 +30,7 @@
 //! | `POST /backend` | CBOR `[credential, proof, call]` of a backend in another process | The answer to the call, in CBOR: the assertion keys, the check of the request of an agent, or the hold of a budget for its operation, its capture, its void, or its lookup. [`Backend`](crate::Backend) is the client. At most [`BACKEND_BYTES_MAX`] bytes. Needs [`Builder::workloads`](rsauthnz::auth::Builder::workloads) |
 //! | `POST /sessions/renew` | `{}` | `{}`, and the cookie of the next identifier when the renewal is due. So two tabs of a browser renew one time |
 //! | `GET /account` | | The members of `GET /session`, `"passkeys":[{"id":…,"name":…,"provider":…,"client":…,"created":…,"used":…,"synced":…,"retired":…}]` with each ID in base64url, the provider of its AAGUID or `null`, the client label and the time of its registration, the day of its last use, whether its provider syncs it, and `retired` for a passkey of a retired algorithm, the first page of `GET /sessions`, and `"retired":[…]`: the name of each primitive that the site retired |
-//! | `POST /passkeys/add/options` | `{}` | The creation options of another passkey. Needs a fresh user verification |
+//! | `POST /passkeys/add/options` | `{}` | The creation options of another passkey. Needs a fresh user verification. The first passkey of an account needs only a [recent sign-in](rsauthnz::account::Recent) at a provider |
 //! | `POST /passkeys/add/finish` | `credential.toJSON()` | `{}` after the commit of the passkey |
 //! | `POST /passkeys/rename` | `{"id":…,"name":…}` | `{}`: the passkey has the new name |
 //! | `POST /passkeys/remove` | `{"id":…}` | `{"rpId":…}`: the server never accepts the passkey again. Needs a fresh user verification |

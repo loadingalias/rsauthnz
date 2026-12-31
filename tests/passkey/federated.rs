@@ -5,7 +5,7 @@
 use core::time::Duration;
 
 use core::num::NonZeroUsize;
-use rsauthnz::account::{FRESH_MAX, Fresh, Link, Name};
+use rsauthnz::account::{FRESH_MAX, Fresh, Link, Name, Recent};
 
 use rsauthnz::crypto::Algorithm;
 use rsauthnz::custody::{FileCustody, Isolation};
@@ -17,7 +17,7 @@ use rsauthnz::oidc::{
     self, Authorization, Binding, Callback, ClientAuth, Config, Fetched, Intent, IssParameter, Issuer, Jar, Jarm,
     Metadata, Par, ResponseMode, Security, TokenBinding,
 };
-use rsauthnz::passkey::{Error, User, UserHandle};
+use rsauthnz::passkey::{Decision, Error, User, UserHandle};
 use rsauthnz::recovery::Methods;
 use rsauthnz::session::{Access, Check, Opened};
 use rsauthnz::store::driver::{Answer, Lookup, Plan};
@@ -27,8 +27,8 @@ use rsauthnz_conformance::suite::{Fault, Subject as _};
 use rscodec::base64::Profile::Url;
 use rscrypto::auth::Ed25519SecretKey;
 
-use super::authenticator::Passkey;
-use super::{HANDLE, Site, alice, at, authority, ready, refused};
+use super::authenticator::{Passkey, Registration, challenge};
+use super::{HANDLE, ORIGIN, RP_ID, Site, alice, at, authority, ready, refused};
 
 const A: &str = "https://a.example";
 const B: &str = "https://b.example";
@@ -592,6 +592,30 @@ fn a_provider_sign_in_is_fresh_only_with_a_max_age_of_at_most_fresh_max() {
         let access = world.access(&opened, 22);
         assert_eq!(Fresh::check(&access, FRESH_MAX, at(22)).is_ok(), fresh, "{max_age:?}");
     }
+}
+
+/// Contract: a sign-in with no user verification permits one first passkey. When two pages each read an account with no
+/// passkey, one of them commits.
+#[test]
+fn two_pages_after_one_recent_sign_in_add_one_first_passkey() {
+    let mut world = World::new();
+    world.alice();
+    let opened = world.sign_in(A, "a-1", None, 10).expect("a sign-in");
+    let access = world.access(&opened, 12);
+    let recent = Recent::check(&access, world.oidc.issuers(), at(12)).expect("a recent sign-in");
+    let decision = Decision::First(&recent, &[]);
+    let proposals = [1, 2].map(|seed| {
+        let challenge = challenge(&world.site.options_for(decision));
+        let passkey = Passkey::new(Algorithm::Ed25519, -8, seed);
+        let json = Registration::new(&passkey, RP_ID, ORIGIN, challenge).json();
+        let registration = world.site.finish(&json, at(13)).expect("a finish");
+        registration.propose(decision).expect("a proposal")
+    });
+    let outcomes = proposals.map(|(proposal, plan)| world.site.node.commit(proposal, plan));
+    assert!(
+        matches!(outcomes, [Outcome::Accepted(_), Outcome::Conflict]),
+        "{outcomes:?}"
+    );
 }
 
 /// Contract: a sign-in without API consent keeps no API token. After the sign-up and a sign-in,
