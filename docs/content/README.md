@@ -29,6 +29,7 @@ cargo doc --locked --no-deps --workspace --all-features --open
 - [Sign the requests of an agent](http-signatures.md)
 - [Give a standard client a short secret](short-secret.md)
 - [Authenticate an agent on a TLS connection](native-sessions.md)
+- [Compare with the NIST tenets for agents](nist-tenets.md)
 
 ## Connect CLIs and workloads
 
