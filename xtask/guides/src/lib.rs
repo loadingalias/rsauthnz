@@ -145,6 +145,7 @@ guides! {
         fn page() -> http::Response<Vec<u8>> { any() }
         let (host, server, renewed): (Host, Server, rsnetwork::tls::Identity) = any();
     }
+    #[cfg(feature = "tokio")] https_client { let (keys, work): (Arc<FileCustody>, oidc::Config<'_>) = any(); }
     http_binding {
         fn save_note(_: &rsauthnz::account::Account, _: &[u8]) {}
         let response: http::Response<Vec<u8>> = any();

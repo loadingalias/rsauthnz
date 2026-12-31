@@ -45,7 +45,7 @@ A [new site secret](export.md#keys-that-stay-behind) also ends each grant.
 - For a GitHub App, give `&[]`, and keep the expiry of user tokens on. The permissions of the app limit the access.
 - Register no scope that another one includes, such as `read:user` with `user`. GitHub returns only the wider scope, so
   the consent refuses. It also refuses when the person removes a scope.
-- Add `X-GitHub-Api-Version` and a `User-Agent` to each API request in your [HTTPS function](provider-sign-in.md#send-the-requests).
+- GitHub refuses a request with no `User-Agent`. [`Fetch`](https-client.md) sends one.
 
 ### Refresh a grant
 
@@ -65,7 +65,7 @@ A provider that rotates refresh tokens can refuse the refresh after a lost reply
 The agent calls your site, and the site adds the token of its owner.
 
 1. Let the owner [connect the provider](#request-provider-api-access). An owner with two connected identities at one issuer gets a refusal.
-2. Handle `ProviderRequest::Api(call, request)` in your [HTTPS function](provider-sign-in.md#send-the-requests):
+2. [`Fetch`](https-client.md) sends the call. With another HTTP client, handle `ProviderRequest::Api(call, request)`:
    - Send `call.method`, `call.url`, `call.fields`, and `call.body`. Add the fields that the API needs, such as its version.
    - Set `Authorization` and `DPoP` from `request`, as in [step 4](#request-provider-api-access).
    - Refuse an answer over `oidc::API_BYTES_MAX` (1 MiB).

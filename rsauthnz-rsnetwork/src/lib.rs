@@ -2,14 +2,8 @@
 //! ([`Quic`]). Wrap each end when calling [`rsauthnz::session_binding::to_be_signed`] or
 //! [`rsauthnz::session_binding::Challenge::verify`].
 //!
-//! The optional `tokio` and `rsasync` features add a server for HTTP/3, HTTP/2, and HTTP/1.1 in `host`, and HTTPS fetches of
-//! bearer bridge client metadata in `documents`.
-
-#![cfg_attr(
-    any(feature = "tokio", feature = "rsasync"),
-    feature(allocator_ext),
-    expect(unstable_features, reason = "rsnetwork needs the pinned nightly too")
-)]
+//! The optional `tokio` and `rsasync` features add a server for HTTP/3, HTTP/2, and HTTP/1.1 in `host`, and an HTTPS client for
+//! the requests of a site in `fetch`.
 
 #[cfg(any(
     feature = "tokio",
@@ -19,7 +13,7 @@
         any(target_arch = "x86_64", target_arch = "aarch64")
     )
 ))]
-pub mod documents;
+pub mod fetch;
 #[cfg(any(
     feature = "tokio",
     all(

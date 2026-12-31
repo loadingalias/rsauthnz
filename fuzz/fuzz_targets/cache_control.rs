@@ -5,7 +5,7 @@ use core::time::Duration;
 
 use libfuzzer_sys::fuzz_target;
 
-#[path = "../../rsauthnz-rsnetwork/src/documents/cache.rs"]
+#[path = "../../rsauthnz-rsnetwork/src/fetch/cache.rs"]
 mod cache;
 
 fuzz_target!(|input: &[u8]| {

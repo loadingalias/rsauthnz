@@ -61,8 +61,8 @@ A sign-in ends after ten minutes. A new start replaces the open one in all tabs 
 
 ## Send the requests
 
-Your function takes a `rsauthnz::auth::ProviderRequest` and returns
-`Result<rsauthnz::auth::ProviderReply, rsauthnz::oidc::FetchError>`.
+With [`Fetch`](https-client.md), the function is `move |request| Box::pin(fetch.provider(request))`. With another HTTP client, your
+function takes a `rsauthnz::auth::ProviderRequest` and returns `Result<rsauthnz::auth::ProviderReply, rsauthnz::oidc::FetchError>`:
 
 - Check TLS, and check the destination against your egress policy.
 - Set a deadline and a byte limit that include the decoding of the body.

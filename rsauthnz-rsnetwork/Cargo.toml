@@ -1,7 +1,7 @@
 [package]
 name = "rsauthnz-rsnetwork"
 version.workspace = true
-description = "One server for HTTP/3, HTTP/2, and HTTP/1.1, HTTPS fetches, and TLS session proofs for rsauthnz, on rsnetwork."
+description = "The server and the HTTPS client of an rsauthnz site, and TLS session proofs for its agents, on rsnetwork."
 repository.workspace = true
 edition.workspace = true
 license.workspace = true

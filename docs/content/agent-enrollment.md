@@ -150,8 +150,9 @@ let builder = Auth::builder("https://app.example", "Example").platform(platform,
 ```
 
 - The first address is the issuer of the tokens. The second one is the audience that names your site.
-- `key_set` gives a future of `Option<Vec<u8>>`: the key set from the address that **you** configure, over TLS, within a size
-  and a time limit. Never fetch from an address in a token. Log each failure there, because `Auth` sees only `None`.
+- `key_set` gives a future of `Option<Vec<u8>>`: the key set from the address that **you** configure, never from an address in a
+  token. With [`Fetch`](https-client.md), it is `move || fetch.get(url)`. Another HTTP client uses TLS, a size limit, and a time
+  limit. It logs each failure, because `Auth` sees only `None`.
 - For a SPIFFE trust domain, use `Kind::Svid`, and the SPIFFE ID of the trust domain as the issuer.
 - With `Binding::Key`, the token names the key of the agent, so a stolen token serves no other key. SPIRE, Google Cloud, and
   GitHub Actions can give such a token. The agent asks for the audience `Binding::Key.audience(audience, &key)`.

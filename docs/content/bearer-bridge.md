@@ -11,7 +11,7 @@ each request.
 
 ```rust
 use rsauthnz::bridge::{Format, Resource, Scope};
-use rsauthnz_rsnetwork::documents::Fetch;
+use rsauthnz_rsnetwork::fetch::Fetch;
 
 let mcp = Resource {
     uri: "https://app.example/mcp".into(),
@@ -19,17 +19,20 @@ let mcp = Resource {
     format: Format::Native,
 };
 let read = Scope { name: "notes.read".into(), action: Id::new("app", "notes.read")? };
-let fetch = Fetch::new()?;
+let fetch = Fetch::tokio(None, |host, error| eprintln!("{host}: {error}"))?;
 let builder = Auth::builder("https://app.example", "Example")
     .authorization(policy)
     .issuer(custody)
     .bridge(vec![], vec![mcp], vec![read])
-    .documents(move |url| fetch.tokio(url));
+    .documents(move |url| fetch.document(url));
 ```
 
 - The [policy](authorization.md) says which access a person can give, and the [custody](custody.md) of the issuer signs the tokens.
 - A `Scope` maps a scope value of OAuth to an action of your application.
-- `documents` serves each client that names itself by the URL of its metadata document. MCP clients do this.
+- `documents` serves each client that names itself by the URL of its metadata document. MCP clients do this. The client selects this
+  URL, so [`Fetch`](https-client.md) reaches only public addresses. For a client on your own computer, set
+  `fetch.egress = Egress::Loopback`. For another HTTP client, follow the rules of [`Builder::documents`](../../src/auth/mod.rs).
+- If a fetch fails, the bridge uses the last document for at most 24 hours. With no document, the client refuses.
 - The empty list holds the [clients that have no document](#add-a-client-with-no-document).
 
 The [route set](http-binding.md) now serves the metadata, the token endpoint, and the data of the consent page.
@@ -105,19 +108,6 @@ curl https://app.example/oauth/introspect -u "https%3A%2F%2Fdocs.example%2Fapi:$
 ```
 
 The answer is `{"active":true,…}` with the owner, the client, and the actions, or `{"active":false}`.
-
-## Use the HTTPS fetch
-
-A client selects the URL of its document, so the fetch must not reach your own network. The
-[`Fetch`](../../rsauthnz-rsnetwork/src/documents.rs) of `rsauthnz-rsnetwork` connects only to public addresses, follows no
-redirect, and stops after 5 seconds or 5 KiB. Make one `Fetch` for the site.
-
-- On Tokio, use the feature `tokio` and `fetch.tokio(url)`. On rsasync, use the feature `rsasync` and `fetch.rsasync(&service, url)`.
-- For a client on your own computer, set `fetch.egress = Egress::Loopback`.
-- `Fetch::new()` reads the certificate roots of the system one time. Make a new one after a change of the roots.
-- If a fetch fails, the bridge uses the last document for at most 24 hours. With no document, the client refuses.
-
-For another HTTP client, follow the rules of [`Builder::documents`](../../src/auth/mod.rs).
 
 ## Add a client with no document
 

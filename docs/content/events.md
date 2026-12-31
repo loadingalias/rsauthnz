@@ -221,9 +221,9 @@ with `request` in place of `instance`. The request waits for at most 24 hours.
 The site can send each event to a receiver that does not poll ([RFC 8935](https://www.rfc-editor.org/rfc/rfc8935)):
 
 1. Name the address in `Receiver::push`. A receiver that asks for another address gets `400`.
-2. Give the HTTPS POST of your client to the builder: `.push_events(|push| async move { … })`. It sends `push.token` to
-   `push.address`, with `push.authorization` in the `Authorization` field and `Content-Type: application/secevent+jwt`. It follows
-   no redirect, retries nothing, and ends at a deadline.
+2. Give the request to the builder. With [`Fetch`](https-client.md), it is `.push_events(move |push| fetch.push(push))`. Another
+   HTTP client posts `push.token` to `push.address`, with `push.authorization` in the `Authorization` field and
+   `Content-Type: application/secevent+jwt`. It follows no redirect, retries nothing, and ends at a deadline.
 3. The receiver makes its stream with that address:
 
    ```json

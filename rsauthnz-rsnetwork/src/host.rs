@@ -221,9 +221,7 @@ where
     let adapter = Adapter::new(server::Limits::DEFAULT.head, &host.budget);
     let request = adapter.request(exchange.head(), ())?;
     let (method, uri) = (request.method().clone(), request.uri().clone());
-    let now = B::now();
-    let late = now.checked_add(host.limits.body_time_max);
-    let late = Deadline::at(late.unwrap_or_else(|_| Instant::new(now.domain(), u64::MAX)));
+    let late = after(B::now(), host.limits.body_time_max);
     let body = {
         let (mut body, mut timer) = (pin!(host.body(&mut exchange)), pin!(B::Timer::default()));
         poll_fn(|cx| match body.as_mut().poll(cx) {
@@ -277,11 +275,17 @@ fn refusal(refused: Problem) -> Response<Vec<u8>> {
     response
 }
 
-/// Memory for the receives and the output of each thread that drives a connection. The host copies each part of a body at
-/// once, so a thread needs few slots.
-fn pools<const BYTES: usize>(budget: &Budget) -> Pools {
+/// Memory for the receives and the output of each thread that drives a connection. The server and the client copy each part
+/// of a body at once, so a thread needs few slots.
+pub(crate) fn pools<const BYTES: usize>(budget: &Budget) -> Pools {
     const SLOTS: NonZeroU32 = NonZeroU32::new(4).expect("positive slots");
     Pools::new(budget, SLOTS, Layout::new::<[u8; BYTES]>())
+}
+
+/// The deadline at `time` after `now`, or at the end of the clock.
+pub(crate) fn after(now: Instant, time: Duration) -> Deadline {
+    let late = now.checked_add(time);
+    Deadline::at(late.unwrap_or_else(|_| Instant::new(now.domain(), u64::MAX)))
 }
 
 type Closed = Pin<Box<dyn Future<Output = ()> + Send>>;

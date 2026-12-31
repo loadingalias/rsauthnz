@@ -41,6 +41,7 @@ cargo doc --locked --no-deps --workspace --all-features --open
 
 - [Serve the routes of a site](http-binding.md)
 - [Serve a site without a proxy](host.md)
+- [Send the HTTPS requests of a site](https-client.md)
 - [Show a journey with a component](components.md)
 - [Call the site from a page](browser-adapter.md)
 - [Authorize an operation](authorization.md)
