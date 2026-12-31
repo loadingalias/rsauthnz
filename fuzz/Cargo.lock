@@ -135,7 +135,7 @@ dependencies = [
 [[package]]
 name = "rsnetwork"
 version = "0.1.0-alpha.2"
-source = "git+https://github.com/loadingalias/rsnetwork?branch=main#0774d2247b40a1e67cd7770d6f9d2384426e659a"
+source = "git+https://github.com/loadingalias/rsnetwork?branch=main#b5f8038d2a576210380965621d1b7c760f2e0b6b"
 dependencies = [
  "rscodec",
  "rscrypto",
