@@ -12,8 +12,9 @@ build. Use it when people decide who can do what. If a build can hold each rule,
 | Rule | An action holds for a path: links from the resource, and then one tuple | `example:doc.read` holds for `parent`, then `viewer` |
 
 A principal holds an action when one rule of the action holds. If more than one holds, the rule whose tuple ends last decides,
-and then the first one. A tuple names a person or a workload. An agent has access only through the [grant](grants.md) of its
-owner. [`rsauthnz_policy`](../../rsauthnz-policy/src/lib.rs) gives each bound, such as 64 rules and 4 relations in a path.
+and then the first one. A rule with an empty path gives its action to each person, on each resource. A tuple names a person or a
+workload. An agent has access only through the [grant](grants.md) of its owner.
+[`rsauthnz_policy`](../../rsauthnz-policy/src/lib.rs) gives each bound, such as 64 rules and 4 relations in a path.
 
 ## Set up the policy
 
@@ -94,8 +95,8 @@ These systems define a relation from other relations. Here, write one rule for e
 | `viewer` from `parent` | One rule of the action for `parent`, then `viewer` |
 | A group as a subject | A link from the resource to the group, and one rule for that link, then `member` |
 
-An intersection, an exclusion, a condition on an attribute, and a public subject have no form here. Use a compiled `Policy` for
-them.
+An intersection, an exclusion, a condition on an attribute, and one resource that is public have no form here. Use a compiled
+`Policy` for them.
 
 ## When a check refuses
 

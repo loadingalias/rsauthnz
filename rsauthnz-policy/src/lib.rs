@@ -7,8 +7,8 @@
 //! - A **link** gives one resource one relation to at most [`LINK_MAX`] other resources, such as its `parent`, its
 //!   organization, or a group.
 //! - A [`Rule`] gives an action to a path of relations: zero or more links from the resource of the request, then one
-//!   tuple of its principal. A principal holds an action when one rule of the action holds. A decision takes the rule
-//!   whose tuple ends last, and the first such rule in the order of the rules.
+//!   tuple of its principal. A rule of no relation gives it to each person. A principal holds an action when one rule of
+//!   the action holds. A decision takes the rule whose tuple ends last, and the first such rule in the order of the rules.
 //!
 //! [`Stored`] is the [`Policy`] of the rules of one policy version. [`Auth`] loads it from the
 //! policy record ([`Builder::stored`](rsauthnz::auth::Builder::stored)), and loads it again after a rule change. It
@@ -174,8 +174,8 @@ impl Relation {
 pub struct Rule {
     /// The action.
     pub action: Id<Action>,
-    /// From 1 to [`PATH_MAX`] relations: the relation of each link from the resource, then the relation of the tuple
-    /// of the principal.
+    /// At most [`PATH_MAX`] relations: the relation of each link from the resource, then the relation of the tuple of
+    /// the principal. With no relation, the action holds for each person on each resource, and for no workload.
     pub path: Vec<Relation>,
     /// The evidence that the action requires, and the approval that the operation of an agent needs.
     pub requires: Requirements,
@@ -194,9 +194,9 @@ impl Rules {
     ///
     /// # Errors
     ///
-    /// [`Undecided::Bound`] for more than [`RULES_MAX`] rules, or a path of no relation or of more than [`PATH_MAX`].
+    /// [`Undecided::Bound`] for more than [`RULES_MAX`] rules, or a path of more than [`PATH_MAX`] relations.
     pub fn new(rules: Vec<Rule>) -> Result<Self, Undecided> {
-        let bounded = rules.len() <= RULES_MAX && rules.iter().all(|rule| (1..=PATH_MAX).contains(&rule.path.len()));
+        let bounded = rules.len() <= RULES_MAX && rules.iter().all(|rule| rule.path.len() <= PATH_MAX);
         bounded.ok_or(Undecided::Bound)?;
         Ok(Self(rules))
     }
@@ -367,9 +367,11 @@ impl Stored {
     }
 
     /// The latest end of a known tuple that gives the principal of `request` the path of `rule`, or `None` when no
-    /// known tuple gives it. A tuple with no end ends at `Duration::MAX`.
+    /// known tuple gives it. A tuple with no end, and a rule of no relation for a person, end at `Duration::MAX`.
     fn holds(&self, rule: &Rule, request: &Request<'_>, walk: &mut Walk<'_>) -> Option<Duration> {
-        let (last, links) = rule.path.split_last()?;
+        let Some((last, links)) = rule.path.split_last() else {
+            return matches!(request.principal, Principal::Human(_)).then_some(Duration::MAX);
+        };
         let mut reached = vec![request.resource.clone()];
         for relation in links {
             let mut next = Vec::new();

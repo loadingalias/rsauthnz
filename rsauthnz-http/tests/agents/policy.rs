@@ -12,7 +12,7 @@
 use std::io::Write as _;
 use std::process::{Command, Stdio};
 
-use rsauthnz::authz::{Checked, Refusal, Undecided};
+use rsauthnz::authz::{Checked, Refusal, Stated, Undecided};
 use rsauthnz::id::Principal;
 use rsauthnz::transition;
 use rsauthnz_http::routes::{DECISION_METADATA, EVALUATION, EVALUATIONS, EVALUATIONS_MAX};
@@ -283,6 +283,31 @@ fn a_path_follows_its_links_and_a_decision_over_a_bound_refuses_with_its_error()
     };
     let refusal = auth::Error::Authorization(Refusal::Agent);
     assert_eq!(site.change(by, Change::Tuple(agent, None)), Err(refusal));
+}
+
+/// Contract: a rule of no relation gives its action to each person with no tuple, and to no workload.
+#[test]
+fn a_rule_of_no_relation_holds_for_each_person_and_for_no_workload() {
+    let site = Site::with("policy-each", stored);
+    let rules = Rules::new(vec![rule("test:orders.place", &[], true)]);
+    site.changed(Change::Rules(&rules.expect("the rules")));
+    let (alice, _) = site.signed_in("alice", &Passkey::new(Algorithm::Ed25519, -8, 1));
+    assert!(site.decides(&alice, "test:orders.place", "test:orders"));
+    assert!(!site.decides(&alice, "test:orders.cancel", "test:orders"));
+
+    let stated = Stated {
+        user_verified: true,
+        phishing_resistant: true,
+        authenticated: Some(Duration::from_secs(START)),
+    };
+    let (action, orders) = (id::<Action>("test:orders.place"), id::<Resource>("test:orders"));
+    let refused = auth::Error::Authorization(Refusal::Denied);
+    let auth = site.routes.auth();
+    assert_eq!(
+        ready(auth.evaluate(&site.person(&alice), &action, &orders, stated)),
+        Ok(())
+    );
+    assert_eq!(ready(auth.evaluate(&console(), &action, &orders, stated)), Err(refused));
 }
 
 /// Contract: a rule change by an administrator commits a new policy version. A scope and a commit of the earlier
