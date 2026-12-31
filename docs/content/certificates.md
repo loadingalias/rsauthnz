@@ -77,7 +77,8 @@ attestation of a file, with no request. Version 0.1.0 does not have it.
    ```
 
 The closure is your policy. Each repository can attest each file, so compare these four claims. An old release also has a valid
-attestation, so compare the tag with the version that you expect.
+attestation, so compare the tag with the version that you expect. A workflow that runs on a branch names no tag. Then also compare
+`source_repository_digest` with the commit of the release.
 
 `Error::Untrusted` shows that Sigstore has a new key. A program with an old trusted root refuses each release after that, so renew
 the file with your releases. For each error, do not use the archive.
