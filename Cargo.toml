@@ -73,7 +73,7 @@ rsauthnz-rsnetwork = { version = "0.1.0", path = "rsauthnz-rsnetwork" }
 rspostgres = { version = "0.1.0", path = "rspostgres" }
 rsasync = { git = "https://github.com/loadingalias/rsasync", branch = "main", default-features = false }
 rscodec = { version = "0.4.0", default-features = false }
-rscrypto = { version = "0.16.1", default-features = false }
+rscrypto = { version = "0.16.2", default-features = false }
 rsnetwork = { git = "https://github.com/loadingalias/rsnetwork", branch = "main", default-features = false, features = ["tls"] }
 rsnetwork-rsasync = { git = "https://github.com/loadingalias/rsnetwork", branch = "main" }
 rsnetwork-tokio = { git = "https://github.com/loadingalias/rsnetwork", branch = "main" }
