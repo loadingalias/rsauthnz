@@ -56,7 +56,6 @@ use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec::Vec;
 use core::cmp::Ordering;
 use core::fmt;
-use core::num::NonZeroU64;
 use core::time::Duration;
 
 pub use rules::{
@@ -370,26 +369,6 @@ pub struct Floor {
     pub kind: Kind,
     /// The highest value that a commit can allocate.
     pub value: u64,
-}
-
-impl Floor {
-    /// The floor that must be durable before a commit of `value`, a value of the counter of `kind`, when `durable` is
-    /// its durable floor: `None` when `durable` covers `value`, else a floor that reserves the block of `block` values
-    /// from `value`. Thus the commits of one block need one floor entry, and a restore raises the counter past each
-    /// value that a commit can have released.
-    ///
-    /// Cost class: [`Parse`](crate::limits::Class::Parse).
-    ///
-    /// # Errors
-    ///
-    /// [`Error::Overflow`] for a block past the largest value.
-    pub fn reserve(kind: Kind, durable: u64, value: u64, block: NonZeroU64) -> Result<Option<Self>, Error> {
-        if value <= durable {
-            return Ok(None);
-        }
-        let value = value.checked_add(block.get() - 1).ok_or(Error::Overflow)?;
-        Ok(Some(Self { kind, value }))
-    }
 }
 
 /// The verified entries of a journal after a low-water mark: each one with the next sequence and the link of the entry

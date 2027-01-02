@@ -4,7 +4,6 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::assert_matches;
 use core::iter;
-use core::num::NonZeroU64;
 use core::time::Duration;
 
 use super::{
@@ -604,21 +603,6 @@ fn a_completion_needs_each_condition_of_the_model() {
     for (name, present) in rows {
         assert_eq!(completions(&r, &present, &[]), [op("r-1")], "{name}");
     }
-}
-
-/// One floor entry covers each block of values, not each value.
-#[test]
-fn one_floor_entry_reserves_each_block() {
-    let block = NonZeroU64::new(4).unwrap();
-    let mut durable = 0;
-    let mut floors = Vec::new();
-    for value in 1..=10 {
-        if let Some(floor) = Floor::reserve(Kind::Session, durable, value, block).unwrap() {
-            durable = floor.value;
-            floors.push(floor.value);
-        }
-    }
-    assert_eq!(floors, [4, 8, 12]);
 }
 
 /// Reconciliation reads only the entries after the mark. It voids an entry whose fact does not hold, never one whose

@@ -1354,12 +1354,6 @@ impl Unlink {
     pub const fn call(&self) -> &Call {
         &self.call
     }
-
-    /// The administrator whose binding the unlink ends.
-    #[must_use]
-    pub const fn administrator(&self) -> &Id<Human> {
-        &self.administrator
-    }
 }
 
 /// The challenge that a challenge request offers ([`Authority::challenge`]).
