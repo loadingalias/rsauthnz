@@ -128,22 +128,24 @@ pub(crate) fn note(proposal: &mut Proposal) -> Result<(), transition::Error> {
         accounts.retain(|account, _| *account == person);
     }
     let (name, decided) = (proposal.agent.take(), mem::take(&mut proposal.decided));
-    let mut entries: Vec<_> = decided
-        .into_iter()
-        .map(|(id, decision)| (*id.as_bytes(), decision))
-        .collect();
-    if entries.is_empty() {
-        let operation = crypto::sha256(proposal.operation().id.as_bytes());
-        entries.push((*operation.first_chunk().expect("a digest has 32 bytes"), None));
-    }
+    // A commit has one entry for each request, or one for the change itself.
+    let entries = decided.iter().map(Some).chain(decided.is_empty().then_some(None));
     let time = proposal.audit().time.estimate();
     let nanos = u64::try_from(time.as_nanos()).unwrap_or(u64::MAX);
     for (account, agent) in accounts {
         let client = proposal.client.filter(|_| account == person);
-        for (id, decision) in &entries {
-            let request = decision.as_ref().map(|decision| decision.request.form()).transpose();
+        let prefix = prefix(&account);
+        for entry in entries.clone() {
+            // A request can repeat at the same time. One commit can decide a set of requests.
+            let operation = proposal.operation().id.as_bytes();
+            let (digest, decision) = match entry {
+                Some((id, decision)) => (crypto::sha256_parts(&[operation, id.as_bytes()]), decision.as_ref()),
+                None => (crypto::sha256(operation), None),
+            };
+            let id = digest.first_chunk::<16>().expect("a digest has 32 bytes");
+            let request = decision.map(|decision| decision.request.form()).transpose();
             let request = request.map_err(|_| transition::Error::Limit(Limit::Bytes))?;
-            let decision = decision.as_ref().zip(request.as_deref());
+            let decision = decision.zip(request.as_deref());
             let mut items = vec![
                 Value::Text(EARLIER),
                 proposal.audit().action.to_cbor(),
@@ -156,7 +158,7 @@ pub(crate) fn note(proposal: &mut Proposal) -> Result<(), transition::Error> {
             items.push(name.as_deref().map_or(Value::Null, Value::Text));
             items.push(decision.map_or(Value::Null, |(decision, request)| decision.to_cbor(request)));
             let data = cbor::encode(&Value::Array(items), Limits::default()).map_err(transition::Error::Request)?;
-            let key = Key::new(&[prefix(&account).as_bytes(), &(!nanos).to_be_bytes(), id].concat())?;
+            let key = Key::new(&[prefix.as_bytes(), &(!nanos).to_be_bytes(), id].concat())?;
             let end = Some(time.saturating_add(ACTIVITY_LIFETIME));
             proposal.write(key, None, store::written_once("activity"), end, data.into())?;
             proposal.earlier(earlier);

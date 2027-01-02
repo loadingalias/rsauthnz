@@ -12,7 +12,8 @@ use rsauthnz::transition::{Audit, Key as RecordKey, Proposal};
 use rsauthnz_http::routes::proof_json;
 use rscodec::base64::Profile::Standard;
 
-use super::approvals::{PERMISSIONS, published, publishing};
+use super::approvals::{PERMISSIONS, THRESHOLD, published, publishing};
+use super::holds::{operation, refusal};
 use super::*;
 
 const BEGIN: &str = "-----BEGIN RSAUTHNZ PROOF-----";
@@ -117,6 +118,42 @@ fn signature((client_data, data, signature): &Parts) -> Vec<(&'static [usize], V
     ]
 }
 
+/// After a void, the owner can approve the same request again at the same time. Each approval has its own proof.
+#[test]
+fn two_approvals_of_one_request_at_one_time_have_distinct_proofs() {
+    let site = publishing("proof-repeat");
+    let passkey = Passkey::new(Algorithm::Ed25519, -8, 1);
+    let (mut alice, handle) = site.signed_in("alice", &passkey);
+    let key = AgentKey::new(9);
+    let (_, credential) = site.granted(&mut alice, &key, THRESHOLD);
+    site.advance(60);
+    let before = site.changes(&mut alice).len();
+    let approve = |alice: &mut Browser, nonce| {
+        site.approved((alice, (&passkey, handle)), (&key, &credential), &[("7", 60)], nonce);
+    };
+    approve(&mut alice, 1);
+    let auth = site.routes.auth();
+    let mut scope = site.limited(&key, &credential, 2);
+    let (id, release) = (operation("publish-7"), published("7", 60));
+    ready(auth.hold(&mut scope, &id, &release, grant::DEADLINE_DEFAULT)).expect("a hold");
+    ready(auth.void(&id, refusal("publication failed"))).expect("a void");
+    approve(&mut alice, 3);
+
+    let changes = site.changes(&mut alice);
+    assert_eq!(changes.len(), before + 2);
+    let verifier = site.verifier();
+    let [first, second] = [&changes[0], &changes[1]].map(|key| {
+        let proof = verifier.proof(&site.save(&mut alice, key)).expect("a proof");
+        assert_eq!(proof.activity.time, site.now().estimate());
+        let approved = decision(&proof);
+        assert_eq!(approved.request.operation, release);
+        assert!(matches!(approved.answer, Answer::Approved { .. }));
+        (approved.id, approved.nonce)
+    });
+    assert_eq!(first.0, second.0);
+    assert_ne!(first.1, second.1);
+}
+
 /// Contract: a person saves one file for each operation that they decided, also of a set that one passkey signature
 /// approved, and for the end of an agent. A reader who has only the public keys of the site gets from it the person, the
 /// agent with its name, the operation with its amount, the decision with its reason, and the time. The file of one
@@ -129,8 +166,19 @@ fn a_reader_with_the_public_keys_alone_learns_what_a_person_decided() {
     let key = AgentKey::new(9);
     let (agent, credential) = site.granted(&mut alice, &key, PERMISSIONS);
     site.advance(60);
-    let operations = [("invoice-7", 4_200), ("invoice-8", 1), ("invoice-9", 250)];
+    let operations = [
+        ("invoice-2", 100),
+        ("invoice-3", 200),
+        ("invoice-4", 300),
+        ("invoice-5", 400),
+        ("invoice-6", 500),
+        ("invoice-7", 4_200),
+        ("invoice-8", 1),
+        ("invoice-9", 250),
+    ];
+    let before = site.changes(&mut alice).len();
     site.approved((&mut alice, (&passkey, handle)), (&key, &credential), &operations, 1);
+    assert_eq!(site.changes(&mut alice).len(), before + operations.len());
     let approved_at = site.now().estimate();
     site.advance(1);
     let asked = site.ask(&key, &credential, "invoice-10", 9, 9);
@@ -146,7 +194,10 @@ fn a_reader_with_the_public_keys_alone_learns_what_a_person_decided() {
 
     site.advance(60);
     let changes = site.changes(&mut alice);
-    let files: Vec<String> = changes[..5].iter().map(|key| site.save(&mut alice, key)).collect();
+    let files: Vec<String> = changes[..operations.len() + 2]
+        .iter()
+        .map(|key| site.save(&mut alice, key))
+        .collect();
     let account = access(&site, &alice).session().account().clone();
     let verifier = site.verifier();
     let proofs: Vec<Proof> = files
@@ -160,7 +211,7 @@ fn a_reader_with_the_public_keys_alone_learns_what_a_person_decided() {
         assert_eq!(proof.activity.name.as_deref(), Some("build-agent"));
     }
     let [ended, denied, approved @ ..] = proofs.as_slice() else {
-        panic!("five proofs")
+        panic!("the revocation, the denial and the approvals")
     };
     assert_eq!(
         (ended.activity.action.value(), &ended.activity.decision),
@@ -179,7 +230,7 @@ fn a_reader_with_the_public_keys_alone_learns_what_a_person_decided() {
         let Answer::Approved { set, .. } = &decided.answer else {
             panic!("an approval")
         };
-        assert_eq!((set.len(), proof.activity.time), (3, approved_at));
+        assert_eq!((set.len(), proof.activity.time), (operations.len(), approved_at));
         let shown = left
             .iter()
             .position(|(release, price)| decided.request.operation == published(release, *price));
