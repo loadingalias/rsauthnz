@@ -6,7 +6,6 @@ repository.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
-# It waits for a release of rsnetwork on crates.io.
 publish = false
 
 [dependencies]

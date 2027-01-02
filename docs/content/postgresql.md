@@ -12,7 +12,15 @@ The [site program](site.md#use-postgresql) needs only step 1 below. Its host fil
 
 1. Make a role for the site in each database, with a SCRAM-SHA-256 password. It needs `CREATE` on the schema for the first
    start of each release, which makes the tables. The server needs a TLS certificate for its host name.
-2. [Add `rsauthnz-postgres`](crates.md#add-postgresql-or-rsnetwork). Connect, and give the store to the `Auth` of each server:
+2. Use Rust `nightly-2026-12-19`. For a [site on Tokio](crates.md#add-postgresql-or-rsnetwork), add these dependencies to `Cargo.toml`.
+
+   ```toml
+   [dependencies]
+   rsauthnz = { version = "0.1.0", features = ["native-custody"] }
+   rsauthnz-postgres = { version = "0.1.0", features = ["tokio"] }
+   ```
+
+3. Connect to both databases. Give the store to the `Auth` of each server.
 
    ```rust
    use core::num::NonZeroUsize;

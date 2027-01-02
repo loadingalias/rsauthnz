@@ -3,11 +3,12 @@ name = "rsauthnz-postgres"
 version.workspace = true
 description = "The official PostgreSQL binding of the rsauthnz storage contract, on the owned client rspostgres."
 repository.workspace = true
+keywords = ["authentication", "authorization", "postgresql", "storage"]
+categories = ["authentication", "database"]
 edition.workspace = true
 license.workspace = true
-rust-version.workspace = true
-# It waits for a release of rsnetwork on crates.io.
-publish = false
+rust-version = "1.103"
+include = ["/src", "/LICENSE", "/README.md"]
 
 [package.metadata.docs.rs]
 all-features = true

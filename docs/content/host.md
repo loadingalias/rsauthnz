@@ -5,8 +5,8 @@ HTTP/2, and HTTP/1.1 on one port. It needs no web framework.
 
 ## Start the server
 
-You need a certificate with its chain and its key, in PEM. Open the port on TCP and on UDP. The crate comes [from
-Git](crates.md#add-postgresql-or-rsnetwork).
+[Add `rsauthnz-rsnetwork`](crates.md#add-postgresql-or-rsnetwork). You need a certificate with its chain and its key, in PEM.
+Open the port on TCP and on UDP.
 
 ```rust
 use core::error::Error as _;

@@ -16,20 +16,22 @@ They need stable Rust 1.101 or later. The [quickstart](quickstart.md) has the li
 
 ## Add PostgreSQL or rsnetwork
 
-`rsauthnz-postgres` is the [PostgreSQL store](postgresql.md). `rsauthnz-rsnetwork` is a [server for each HTTP version](host.md),
-and it has the [HTTPS client](https-client.md) of a site and the [TLS sessions of agents](native-sessions.md). Both wait for a
-release of rsnetwork, so they come from Git. Take the other crates from Git too, because the types of two sources do not match.
-Copy `rust-toolchain.toml` and `Cargo.lock` of a checkout into your project: rsnetwork needs that nightly, and the lock names
-the tested commits.
+Use `rsauthnz-postgres` for the [PostgreSQL store](postgresql.md). It uses the `rspostgres` client.
+`rsauthnz-rsnetwork` gives you an [HTTP server](host.md), an [HTTPS client](https-client.md) and
+[TLS sessions for agents](native-sessions.md).
+
+These three crates need Rust 1.103 for rsnetwork. Use `nightly-2026-12-19`.
+For a site on Tokio, put these lines in `Cargo.toml`.
 
 ```toml
 [dependencies]
-rsasync = { git = "https://github.com/loadingalias/rsasync", branch = "main", default-features = false, features = ["std"] }
-rsauthnz = { git = "https://github.com/loadingalias/rsauthnz", branch = "main", features = ["native-custody"] }
-rsauthnz-http = { git = "https://github.com/loadingalias/rsauthnz", branch = "main" }
-rsauthnz-postgres = { git = "https://github.com/loadingalias/rsauthnz", branch = "main", features = ["tokio"] }
-rsauthnz-rsnetwork = { git = "https://github.com/loadingalias/rsauthnz", branch = "main", features = ["tokio"] }
-rsnetwork = { git = "https://github.com/loadingalias/rsnetwork", branch = "main" }
+rsasync = { version = "0.2.0", default-features = false, features = ["std"] }
+rsauthnz = { version = "0.1.0", features = ["native-custody"] }
+rsauthnz-http = "0.1.0"
+rsauthnz-postgres = { version = "0.1.0", features = ["tokio"] }
+rsauthnz-rsnetwork = { version = "0.1.0", features = ["tokio"] }
+rsnetwork = "0.1.2"
+tokio = { version = "1.54.1", default-features = false, features = ["macros", "net", "rt-multi-thread", "time"] }
 ```
 
 ## What has run

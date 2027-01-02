@@ -3,11 +3,12 @@ name = "rspostgres"
 version.workspace = true
 description = "A PostgreSQL client: protocol 3 over the TLS of rsnetwork, with SCRAM-SHA-256 and channel binding."
 repository.workspace = true
+keywords = ["postgresql", "postgres", "database", "sql", "tls"]
+categories = ["database"]
 edition.workspace = true
 license.workspace = true
-rust-version.workspace = true
-# It waits for a release of rsnetwork on crates.io.
-publish = false
+rust-version = "1.103"
+include = ["/src", "/LICENSE", "/README.md"]
 
 [package.metadata.docs.rs]
 all-features = true

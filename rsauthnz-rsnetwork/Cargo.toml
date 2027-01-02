@@ -3,11 +3,12 @@ name = "rsauthnz-rsnetwork"
 version.workspace = true
 description = "The server and the HTTPS client of an rsauthnz site, and TLS session proofs for its agents, on rsnetwork."
 repository.workspace = true
+keywords = ["authentication", "authorization", "http", "tls", "quic"]
+categories = ["authentication", "web-programming"]
 edition.workspace = true
 license.workspace = true
-rust-version.workspace = true
-# It waits for a release of rsnetwork on crates.io.
-publish = false
+rust-version = "1.103"
+include = ["/src", "/LICENSE", "/README.md"]
 
 [package.metadata.docs.rs]
 all-features = true

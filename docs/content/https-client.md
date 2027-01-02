@@ -1,7 +1,7 @@
 # Send the HTTPS requests of a site
 
-`Auth` opens no connection. You give it a function for each request that it needs. `Fetch` has all of these functions, and it comes
-[from Git](crates.md#add-postgresql-or-rsnetwork):
+`Auth` opens no connection. You give it a function for each request that it needs.
+[`rsauthnz-rsnetwork`](crates.md#add-postgresql-or-rsnetwork) gives you these functions in `Fetch`.
 
 ```rust
 use rsauthnz_rsnetwork::fetch::Fetch;
