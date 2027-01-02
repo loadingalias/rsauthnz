@@ -33,6 +33,8 @@ pub(super) enum Begin {
     /// A start that takes the instance which an upgrade named.
     Upgrade,
     Restore,
+    /// The earliest trusted time in nanoseconds, above every prior allocation.
+    Replace(Instance),
     /// The cut-over of an export: an activation that ends with the store closed.
     CutOver,
     /// An activation that opens a closed store.
@@ -78,6 +80,8 @@ enum StartPhase {
     Mark,
     /// The journal after the mark.
     Journal(Refreshing),
+    /// The two counter floors of a replacement journal, before the new mark commits.
+    Seed(Writing),
     /// The anchors that the journal created, which a store state of a restore can lack, for a join.
     Anchors(Gathering),
     /// The journal intents.
@@ -149,7 +153,7 @@ impl Start {
             joining: false,
             missing: Vec::new(),
             phase: match begin {
-                Begin::Start | Begin::Join | Begin::Upgrade => StartPhase::Installed,
+                Begin::Start | Begin::Join | Begin::Upgrade | Begin::Replace(_) => StartPhase::Installed,
                 Begin::Restore | Begin::CutOver | Begin::Reopen | Begin::Import { .. } => StartPhase::Instance,
             },
             owed: Vec::new(),
@@ -157,7 +161,7 @@ impl Start {
             activation: None,
             floor: None,
             after: match begin {
-                Begin::Import { source, .. } => source,
+                Begin::Import { source, .. } | Begin::Replace(source) => source,
                 _ => Instance(0),
             },
         }
@@ -199,7 +203,7 @@ impl Start {
             StartPhase::Complete(proposals) => proposals
                 .front()
                 .map(|proposal| Effect::Commit(proposal, core.instance)),
-            StartPhase::Reconcile(writing) => writing.effect(core),
+            StartPhase::Seed(writing) | StartPhase::Reconcile(writing) => writing.effect(core),
             StartPhase::Settle(settling) => settling.effect(core),
             StartPhase::Reserve(reserving) => reserving.effect(core),
             StartPhase::Done => None,
@@ -213,8 +217,10 @@ impl Start {
                     return Err(Error::Binding);
                 };
                 core.instance = instance;
-                // No start installed an instance yet: activate the first one.
-                self.phase = if instance == Instance(0) {
+                self.phase = if matches!(self.begin, Begin::Replace(_)) {
+                    core.history = History::new(Mark::EMPTY);
+                    StartPhase::Journal(Refreshing::default())
+                } else if instance == Instance(0) {
                     StartPhase::Instance
                 } else {
                     StartPhase::Admission(Gathering::new([core.floor_key.clone()]))
@@ -228,7 +234,17 @@ impl Start {
                 };
                 core.instance = instance;
                 self.joining = false;
-                self.phase = StartPhase::Mark;
+                self.phase = if let Begin::Replace(number) = self.begin {
+                    (instance > number).ok_or(Error::Binding)?;
+                    let floor = journal::Floor {
+                        kind: super::COUNTER,
+                        value: number.0,
+                    };
+                    let counters = [(); 2].map(|()| (core.operation(), Pending::Body(Body::Floor(floor))));
+                    StartPhase::Seed(Writing::new(core, counters)?)
+                } else {
+                    StartPhase::Mark
+                };
                 Ok(())
             }
             StartPhase::Mark => {
@@ -243,6 +259,19 @@ impl Start {
                 // changes. The final mark of a reopen or an import opens the store ([`Start::close`]).
                 match (self.begin, core.record.closed) {
                     (Begin::Start | Begin::Join | Begin::Upgrade, Some(_)) => return Err(Error::Closed),
+                    (Begin::Replace(number), closed) => {
+                        core.record.version.is_some().ok_or(Error::Record)?;
+                        let previous = [
+                            Some(core.instance),
+                            self.floor.map(|f| f.instance),
+                            closed,
+                            core.record.restore,
+                        ];
+                        (previous.into_iter().flatten().all(|value| number > value) && number.0 > core.floor()?)
+                            .ok_or(Error::RecoveryTime)?;
+                        self.phase = StartPhase::Instance;
+                        return Ok(());
+                    }
                     (Begin::Import { mark, .. }, closed) => {
                         (closed.is_some() && core.record.mark == mark).ok_or(Error::Record)?;
                     }
@@ -287,7 +316,11 @@ impl Start {
                 proposals.pop_front();
                 Ok(())
             }
-            StartPhase::Reconcile(writing) => writing.give(core, output),
+            // A changed head invalidates the check that the journal holds only floors.
+            StartPhase::Seed(_) if matches!(output, Output::Appended(super::JournalWrite::Conflict)) => {
+                Err(Error::Superseded)
+            }
+            StartPhase::Seed(writing) | StartPhase::Reconcile(writing) => writing.give(core, output),
             StartPhase::Settle(settling) => settling.give(core, output),
             StartPhase::Reserve(reserving) => reserving.give(core, output),
             StartPhase::Done => Err(Error::Binding),
@@ -310,6 +343,11 @@ impl Start {
                         .get(&core.floor_key)
                         .map(|record| record::Floor::read(&record.data).ok_or(Error::Record))
                         .transpose()?;
+                    if matches!(self.begin, Begin::Replace(_)) {
+                        self.floor = floor;
+                        self.phase = StartPhase::Mark;
+                        continue;
+                    }
                     match floor.filter(|floor| floor.serves(core.instance)) {
                         Some(floor) if floor.instance == core.instance || self.begin != Begin::Upgrade => {
                             core.since = floor.since;
@@ -320,6 +358,38 @@ impl Start {
                         _ if self.begin == Begin::Join => return Err(Error::Superseded),
                         _ => StartPhase::Instance,
                     }
+                }
+                StartPhase::Journal(_) if matches!(self.begin, Begin::Replace(_)) => {
+                    core.history
+                        .entries()
+                        .iter()
+                        .all(|entry| matches!(entry.body, Body::Floor(_)))
+                        .ok_or(Error::Occupied)?;
+                    StartPhase::Admission(Gathering::new([core.floor_key.clone()]))
+                }
+                StartPhase::Seed(_) => {
+                    // The first counter binds the mark to this history. The second stays in the tail for a restart.
+                    let last = core.history.entries().len().checked_sub(1).ok_or(Error::Binding)?;
+                    core.record.mark = core.history.before(last);
+                    core.history = core.history.after(core.record.mark);
+                    self.begin = Begin::Restore;
+                    StartPhase::Intents(Scanning::all(core))
+                }
+                StartPhase::Journal(_)
+                    if core.history.entries().is_empty() && (self.joining || core.record.mark != Mark::EMPTY) =>
+                {
+                    return Err(Error::Journal(journal::Error::Missing(Sequence(
+                        core.record.mark.sequence.0.saturating_add(1),
+                    ))));
+                }
+                // The empty mark has the same link in each history. Only the original journal starts with a mark floor.
+                StartPhase::Journal(_)
+                    if core.record.mark == Mark::EMPTY
+                        && core.history.entries().first().is_some_and(
+                            |first| matches!(first.body, Body::Floor(floor) if floor.kind == super::COUNTER),
+                        ) =>
+                {
+                    return Err(Error::Journal(journal::Error::Changed(Sequence(1))));
                 }
                 StartPhase::Journal(_) if self.joining => {
                     // A crash loses no commit, so a journal that shows a commit that the store lacks shows a restore. A
@@ -437,6 +507,9 @@ impl Start {
 
     /// Reconcile, start a restore, or resume the recorded one.
     fn prepare(&mut self, core: &mut Core) -> Result<StartPhase, Error> {
+        if core.journal && self.floor.is_some() && core.history.head() == Mark::EMPTY {
+            return Err(Error::Journal(journal::Error::Missing(Sequence(1))));
+        }
         // An upgrade names the next instance before its start, so peers can serve in this one: a start joins them. Each
         // other activation works alone, so it takes the number after the floor.
         if let Some(floor) = self.floor.filter(|floor| floor.instance >= core.instance) {

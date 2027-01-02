@@ -15,7 +15,7 @@ use rsasync::clock::PhysicalClock;
 use rsauthnz::account::Name;
 use rsauthnz::auth::{self, Auth, Builder};
 use rsauthnz::custody::{FileCustody, Isolation};
-use rsauthnz::store::driver;
+use rsauthnz::store::{driver, journal};
 use rsauthnz_http::Routes;
 use rsauthnz_rsnetwork::fetch::{Egress, Fetch};
 use rsauthnz_rsnetwork::host::{self, Limits};
@@ -385,6 +385,9 @@ pub(crate) fn refused(error: auth::Error<store::Error>) -> Failure {
         auth::Error::Secret | auth::Error::Issuer => {
             "the directory \"keys\" does not have the keys of this site. Correct its path, or make new keys for lost ones: \
              rsauthnz-site replace-keys SITE HOST"
+        }
+        auth::Error::Driver(driver::Error::Journal(journal::Error::Missing(_))) => {
+            "the journal lacks entries. Check its location. Only after a permanent loss, run rsauthnz-site replace-journal SITE HOST"
         }
         auth::Error::Driver(driver::Error::Restored) => {
             "the store is an earlier one than its journal. Apply the journal: rsauthnz-site restore SITE HOST"

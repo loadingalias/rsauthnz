@@ -34,6 +34,7 @@ Use:
 
 Stop each server of the site before these ones:
   rsauthnz-site restore SITE HOST [FILE]  Put the backup FILE back, and end what ended after it
+  rsauthnz-site replace-journal SITE HOST  Replace a lost journal. A backup can lack later revocations
   rsauthnz-site replace-keys SITE HOST    Make new keys for lost ones
   rsauthnz-site move SITE HOST NEW        Move the site to the new store of the host file NEW
   rsauthnz-site recipient HOST            Make a recipient, for a move from another computer to this one
@@ -92,6 +93,12 @@ fn run(arguments: &[&str]) -> Result<bool, Failure> {
         ["proof", address, file] => proof(address, file, None)?,
         ["proof", address, file, keys] => proof(address, file, Some(keys))?,
         ["restore", site, host] => restore(&site_of(site)?, &host_of(host)?, None)?,
+        ["replace-journal", site, host] => {
+            wait(host_of(host)?.replace_journal(&site_of(site)?))?;
+            print(
+                "The site has a new journal. All sessions ended. A backup can lack later revocations. Take a new backup now.\n",
+            )?;
+        }
         ["restore", site, host, file] => restore(&site_of(site)?, &host_of(host)?, Some(Path::new(file)))?,
         ["replace-keys", site, host] => {
             let (site, host) = (site_of(site)?, host_of(host)?);

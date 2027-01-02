@@ -77,6 +77,12 @@ share the tables and the two pools, so a new tenant adds rows and no table. Keep
 3. Continue with [step 3 of the restore](restore.md#restore-the-store). It applies the journal, and it excludes each earlier
    server.
 
+## Replace a lost journal
+
+Keep the store database. Stop each server and wait 5 seconds. Create an empty journal database and give the site role
+`CREATE` on its schema. Update the journal connection. [Replace the lost journal](restore.md#replace-a-lost-journal)
+for each affected site. Never restore the journal database from a backup.
+
 ## Fail over to a standby
 
 1. Replicate both databases synchronously, or use storage that both hosts share. A standby with asynchronous replication can

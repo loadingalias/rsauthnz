@@ -7,7 +7,7 @@ outside the failure domain of the snapshots. A restore also ends every browser s
 ## Prepare for a restore
 
 1. Keep the journal in another failure domain than the store and its snapshots, such as another cluster with its own
-   backups. A loss of the journal together with the store leaves nothing to apply.
+   backups. Never restore an earlier copy of the journal.
 2. Take a snapshot often, or use point-in-time recovery. Each grant from after the snapshot is lost. A restore also
    applies at most 1,048,576 journal entries. Each revocation, grant change, and new sign-in method writes one or two. A
    sign-in, a renewal of a session, and a sign-out write none.
@@ -50,6 +50,25 @@ If step 3 stops, run it again. If it refuses, its `driver::Error` gives the caus
 | `Journal` | The journal does not reach back to the snapshot, or an entry is missing or changed. Restore another snapshot, or repair the journal |
 | `Long` | More than 1,048,576 entries follow the snapshot. Restore a newer snapshot |
 | `Unsupported` | The store keeps no journal, so it supports no restore |
+
+## Replace a lost journal
+
+**Only use this procedure after permanent loss.** Check the journal path or database first. An intact store keeps its
+accounts, passkeys, agents, grants and revocations. If you also lost the store, a backup can make a removed passkey
+or a revoked grant valid again. You cannot recover later changes from the backup.
+
+1. Stop all servers. Keep the store. If you lost it too, put the latest backup in place.
+2. Check the clock and its error bound. The earliest possible time in nanoseconds must exceed every earlier driver
+   number. After a clock error, wait until you can guarantee this. The store cannot check numbers that only the lost
+   journal held.
+3. Give the site an empty journal directory or [database](postgresql.md#replace-a-lost-journal).
+4. Run `rsauthnz-site replace-journal site.jsonc host.jsonc`. With your own server, call
+   `Auth::builder("https://app.example", "Example").replace_lost_journal(&mut store, clock()).await?`.
+5. Take a new backup immediately. Earlier backups cannot restore with the new journal.
+6. Check revocations against your own records before you restart the servers. Each person must sign in again.
+
+If the command stops, check the clock and run it again. `Occupied` means the journal holds changes.
+Keep it and check its location. `RecoveryTime` means the reading is unusable or too early. A closed store stays closed.
 
 ## What people and agents see
 

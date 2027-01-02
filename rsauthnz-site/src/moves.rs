@@ -43,6 +43,24 @@ impl Host {
         Ok(builder.restore(&mut store, clock.read()).await?)
     }
 
+    /// Replaces the lost journal of `site` and ends each session. Check the clock before this operation.
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`Builder::replace_lost_journal`](rsauthnz::auth::Builder::replace_lost_journal).
+    pub async fn replace_journal(&self, site: &Site) -> Result<(), Failure> {
+        let Parts {
+            builder,
+            mut store,
+            clock,
+            ..
+        } = self.parts(site, |_| {}).await?;
+        builder
+            .replace_lost_journal(&mut store, clock.read())
+            .await
+            .map_err(refused)
+    }
+
     /// Serves `site` again on this host, when its move to another store stopped. Never call it after the move completed,
     /// because two stores would then serve one site.
     ///

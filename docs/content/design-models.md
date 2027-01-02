@@ -6,6 +6,7 @@ check the design, not the Rust code. When you change a rule that a model checks,
 | Model | Question |
 | --- | --- |
 | [`authority-restore`](../../models/authority-restore/README.md) | Does each thing that a commit ended stay ended after any crash and restore? Does each account keep a way to sign in? |
+| [`journal-history`](../../models/journal-history/README.md) | After a journal loss, can a site restart without losing a stored revocation or repeating a driver number? |
 | [`grant-approval`](../../models/grant-approval/README.md) | Does an agent act only within its grant, its budget, and the authority of its owner? Does one approval pay for one effect? |
 | [`account-recovery`](../../models/account-recovery/README.md) | Does evidence from before a recovery refuse after it, also after a restore? |
 | [`account-directory`](../../models/account-directory/README.md) | Does each name have at most one account, across renames and restores? |

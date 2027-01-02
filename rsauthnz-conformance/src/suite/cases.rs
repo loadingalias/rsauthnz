@@ -2001,6 +2001,210 @@ pub(super) async fn restore_floors<S: Subject>(binding: S) -> Checked {
     )
 }
 
+/// Install the surviving store on a binding with an empty journal and no earlier counter.
+async fn surviving<S: Subject>(mut binding: S, snapshot: &S::Snapshot) -> Result<Run<S>, String> {
+    start(&mut binding).await?;
+    binding.restore(snapshot);
+    Run::new(binding)
+}
+
+/// Cut recovery before each write. The restored snapshot drops any append that did not reach its sync.
+async fn interrupted_replacement<S: Subject>(
+    make: &mut impl FnMut() -> S,
+    store: &S::Snapshot,
+    later: Reading,
+) -> Checked {
+    for cut in 1..EFFECTS_MAX {
+        let mut run = surviving(make(), store).await?;
+        run.driver.replace_journal(now()).map_err(failed("replace"))?;
+        let mut left = cut;
+        let mut renewed = false;
+        run.steps(|effect| {
+            if matches!(
+                effect,
+                Effect::Start(_) | Effect::Append(..) | Effect::Sync(_) | Effect::Commit(..) | Effect::Remove(..)
+            ) {
+                if left == 0 {
+                    return Next::Stop;
+                }
+                renewed |= matches!(effect, Effect::Commit(..));
+                left -= 1;
+            }
+            Next::Run(None)
+        })
+        .await?;
+        if run.driver.effect().is_none() {
+            return run.serving();
+        }
+        run.binding.restore(&run.binding.snapshot());
+        let mut next = Run::new(run.binding)?;
+        if !renewed {
+            next.driver.start(now());
+            next.settle().await?;
+            ensure(
+                matches!(next.driver.status(), Status::Refused(driver::Error::Journal(_))),
+                "a start admitted a partial replacement before the new mark",
+            )?;
+        }
+        next.driver.replace_journal(later).map_err(failed("resume"))?;
+        next.settle().await?;
+        next.serving()?;
+        ensure(
+            next.holds(&key(Kind::Credential, "a1p")).await? && !next.holds(&key(Kind::Session, "s-1")).await?,
+            "a resumed replacement lost a passkey or kept a session",
+        )?;
+    }
+    Err("the replacement did not finish within the effect limit".into())
+}
+
+/// Stop at admission. The next job can advance the mark and hide an empty one.
+async fn at_admission<S: Subject>(run: &mut Run<S>) -> Checked {
+    for _ in 0..EFFECTS_MAX {
+        if !run.step(&mut |_| Next::Run(None)).await? || run.driver.status() == Status::Serving {
+            break;
+        }
+    }
+    run.serving()
+}
+
+pub(super) async fn replace_journal<S: Subject>(make: &mut impl FnMut() -> S) -> Checked {
+    let mut source = Run::new(make())?;
+    source.driver.start(now());
+    at_admission(&mut source).await?;
+    let initial = source.binding.snapshot();
+    source.settle().await?;
+    let (seed, plan) = super::seed();
+    source.commit(seed, plan, "the seed").await?;
+    let early = source.binding.snapshot();
+    let (unlink, plan) = unlink_a1q("unlink");
+    source.commit(unlink, plan, "an unlink").await?;
+    let store = source.binding.snapshot();
+
+    // A wrong command must leave both the serving instance and the original journal intact.
+    let mut wrong = Run::new(source.binding.clone())?;
+    wrong.driver.replace_journal(now()).map_err(failed("replace"))?;
+    let mut wrote = false;
+    wrong
+        .drive(|effect| {
+            wrote |= matches!(
+                effect,
+                Effect::Start(_) | Effect::Append(..) | Effect::Commit(..) | Effect::Remove(..)
+            );
+            None
+        })
+        .await?;
+    ensure(
+        !wrote && wrong.driver.status() == Status::Refused(driver::Error::Occupied),
+        "replacement did not refuse an intact journal before its first write",
+    )?;
+
+    let mut run = surviving(make(), &store).await?;
+    run.driver.start(now());
+    run.settle().await?;
+    ensure(
+        matches!(
+            run.driver.status(),
+            Status::Refused(driver::Error::Journal(journal::Error::Missing(_)))
+        ),
+        "a start did not report the lost journal",
+    )?;
+    let uncertain = Reading::new(now().estimate(), None, ReadingSource::Caller);
+    ensure(
+        run.driver.replace_journal(uncertain) == Err(driver::Error::RecoveryTime),
+        "a recovery took a clock with no bound",
+    )?;
+    run.driver.replace_journal(now()).map_err(failed("replace"))?;
+    run.settle().await?;
+    run.serving()?;
+    let identity = run.driver.allocate().map_err(failed("stamp"))?.identity;
+    ensure(
+        identity > 999_000_000_000,
+        "the new identity did not clear the recovery time",
+    )?;
+    let new = run.binding.snapshot();
+    run.start().await?;
+    ensure(
+        run.driver.allocate().map_err(failed("stamp"))?.identity > identity,
+        "a restart repeated an identity",
+    )?;
+    run.binding.restore(&initial);
+    run.activate().await?;
+    ensure(
+        matches!(
+            run.driver.status(),
+            Status::Refused(driver::Error::Journal(journal::Error::Changed(_)))
+        ),
+        "an empty mark from an earlier backup accepted a replacement journal",
+    )?;
+    run.restore(&new).await?;
+    for (kind, name, held) in [
+        (Kind::Credential, "a1p", true),
+        (Kind::Credential, "a2p", true),
+        (Kind::Credential, "a4p", true),
+        (Kind::Recovery, "a2c", true),
+        (Kind::Grant, "g-1", true),
+        (Kind::Credential, "a1q", false),
+        (Kind::Session, "s-1", false),
+        (Kind::SignIn, "ch-1", false),
+        (Kind::AgentSecret, "as-1", false),
+    ] {
+        ensure(
+            run.holds(&key(kind, name)).await? == held,
+            &format!("wrong state of {name} after replacement"),
+        )?;
+    }
+
+    // A second loss. The first replacement raised the replay floor above this same reading.
+    let mut second = surviving(make(), &new).await?;
+    second.driver.replace_journal(now()).map_err(failed("replace"))?;
+    second.settle().await?;
+    ensure(
+        second.driver.status() == Status::Refused(driver::Error::RecoveryTime),
+        "the recovery clock did not clear the earlier replay floor",
+    )?;
+    let later = Reading::new(Duration::from_secs(1_001), now().bound(), ReadingSource::Caller);
+    second.driver.replace_journal(later).map_err(failed("replace"))?;
+    at_admission(&mut second).await?;
+    let mut second = Run::started(second.binding).await?;
+    second.binding.restore(&new);
+    second.activate().await?;
+    ensure(
+        matches!(second.driver.status(), Status::Refused(driver::Error::Journal(_))),
+        "a backup of the first replacement opened on the second journal",
+    )?;
+
+    source.driver.cut_over(now());
+    source.settle().await?;
+    ensure(
+        source.driver.status() == Status::Refused(driver::Error::Closed),
+        "the cut-over did not close the store",
+    )?;
+    let mut closed = surviving(make(), &source.binding.snapshot()).await?;
+    closed.driver.replace_journal(now()).map_err(failed("replace"))?;
+    closed.settle().await?;
+    ensure(
+        closed.driver.status() == Status::Refused(driver::Error::Closed),
+        "replacement opened a closed store",
+    )?;
+    closed.driver.start(later);
+    closed.settle().await?;
+    ensure(
+        closed.driver.status() == Status::Refused(driver::Error::Closed),
+        "a start opened a closed store",
+    )?;
+    interrupted_replacement(make, &store, later).await?;
+
+    // Loss of both disks. Only the backup remains, so the later unlink is absent.
+    let mut both = surviving(make(), &early).await?;
+    both.driver.replace_journal(now()).map_err(failed("replace"))?;
+    both.settle().await?;
+    both.serving()?;
+    ensure(
+        both.holds(&key(Kind::Credential, "a1q")).await? && !both.holds(&key(Kind::Session, "s-1")).await?,
+        "recovery from a backup changed a stored passkey or kept a session",
+    )
+}
+
 pub(super) async fn restore_refusal<S: Subject>(make: &mut impl FnMut() -> S) -> Checked {
     for (loss, gap) in [("a gap", true), ("the loss of the journal before a later entry", false)] {
         let mut run = Run::seeded(make()).await?;

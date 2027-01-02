@@ -276,6 +276,9 @@ pub enum Case {
     /// refuses, also one that a commit ended after the snapshot with no journal entry. An ordinary start finishes
     /// interrupted cleanup. Fresh challenges survive a delayed worker and the next start.
     RestoreEnds,
+    /// A lost journal needs explicit replacement. An older backup refuses, a new one restores, and no driver
+    /// identity repeats. A replacement keeps each revocation of the store and ends each session.
+    ReplaceJournal,
     /// A normal start after a restore voids no entry that the restore applied. Property: `NothingEndedValid`.
     StartAfterRestore,
     /// The local authority ([`rsauthnz::local`]) on the binding: a bootstrap value of one authority refuses at another,
@@ -295,7 +298,7 @@ pub enum Case {
 
 impl Case {
     /// Each case, in the order of [`run`].
-    pub const ALL: [Self; 34] = [
+    pub const ALL: [Self; 35] = [
         Self::Commit,
         Self::DependencyConflict,
         Self::Deadline,
@@ -327,6 +330,7 @@ impl Case {
         Self::RestoreAnchors,
         Self::RestoreCompletions,
         Self::RestoreEnds,
+        Self::ReplaceJournal,
         Self::StartAfterRestore,
         Self::Bootstrap,
         Self::Rebootstrap,
@@ -365,6 +369,7 @@ impl Case {
             | Self::RestoreRefusal
             | Self::RestoreAnchors
             | Self::RestoreEnds
+            | Self::ReplaceJournal
             | Self::StartAfterRestore
             | Self::Rebootstrap => journal,
             Self::FailedSync | Self::CrashPoints | Self::RestoreCompletions => crash && journal,
@@ -404,6 +409,7 @@ impl Case {
             Self::RestoreAnchors => cases::restore_anchors(make()).await,
             Self::RestoreCompletions => cases::restore_completions(make()).await,
             Self::RestoreEnds => cases::restore_ends(make()).await,
+            Self::ReplaceJournal => cases::replace_journal(make).await,
             Self::StartAfterRestore => cases::start_after_restore(make()).await,
             Self::Bootstrap => bootstrap::bootstrap(make).await,
             Self::Rebootstrap => bootstrap::rebootstrap(make()).await,

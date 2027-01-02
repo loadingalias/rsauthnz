@@ -320,6 +320,48 @@ fn one_command_restores_a_backup_and_keeps_each_later_account() {
     second.stop();
 }
 
+/// Contract: after a journal loss only an explicit replacement permits sign-in. Each passkey stays, each session ends,
+/// and only a new backup restores. The command warns the operator about the limits of a backup.
+#[test]
+fn a_replacement_journal_keeps_passkeys_and_refuses_an_earlier_backup() {
+    let (directory, port) = (scratch("replacement"), port());
+    site(&directory, "site.jsonc", &format!("http://localhost:{port}"));
+    host(
+        &directory,
+        "host.jsonc",
+        port,
+        "keys",
+        r#""store": "store", "journal": "journal""#,
+    );
+    let store = directory.join("store/store");
+    let first = serve(&directory, "host.jsonc", port, port);
+    let alice = Person::new(&first, "alice", 1);
+    let bob = Person::new(&first, "bob", 2);
+    let cookie = alice.sign_in(&first);
+    first.stop();
+    fs::copy(&store, directory.join("before")).expect("an early backup");
+    fs::remove_dir_all(directory.join("journal")).expect("the loss of the journal disk");
+    refuses(&directory, "host.jsonc", "rsauthnz-site replace-journal SITE HOST");
+    let replaced = run(&directory, &["replace-journal", "site.jsonc", "host.jsonc"]).expect("a new journal");
+    assert!(
+        replaced.contains("revocations") && replaced.contains("new backup"),
+        "{replaced}"
+    );
+    let second = serve(&directory, "host.jsonc", port, port);
+    assert!(account(&second, &cookie).starts_with("HTTP/1.1 403"));
+    alice.sign_in(&second);
+    bob.sign_in(&second);
+    second.stop();
+    fs::copy(&store, directory.join("after")).expect("a new backup");
+    let restore = |file: &str| run(&directory, &["restore", "site.jsonc", "host.jsonc", file]);
+    restore("before").expect_err("the backup has no link to the new journal");
+    restore("after").expect("the new backup restores");
+    let third = serve(&directory, "host.jsonc", port, port);
+    alice.sign_in(&third);
+    bob.sign_in(&third);
+    third.stop();
+}
+
 /// Contract: one command replaces the keys of a lost directory, and each passkey and each session still serves.
 #[test]
 fn one_command_replaces_lost_keys_and_each_passkey_still_signs_in() {

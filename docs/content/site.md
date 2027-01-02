@@ -195,8 +195,7 @@ A second file has the parts of the host:
   // The audit log keeps each record for this time.
   "audit": "365d",
 
-  // The restore journal. Put it on a disk that fails apart from the store and its backups, because no backup can serve
-  // without it. The default is a directory in the store.
+  // Put the journal on a disk that fails apart from the store and its backups. The default is a directory in the store.
   "journal": "/mnt/journal/rsauthnz",
 }
 ```
@@ -279,6 +278,7 @@ file in place of the two directories:
 | To do | Command |
 | --- | --- |
 | [Restore a backup](restore.md#restore-the-store) | `rsauthnz-site restore site.jsonc host.jsonc backup` |
+| [Replace a lost journal](restore.md#replace-a-lost-journal) | `rsauthnz-site replace-journal site.jsonc host.jsonc` |
 | [Upgrade the store](upgrade.md), when each server has the new release | `rsauthnz-site upgrade host.jsonc` |
 | [Move the site](export.md#use-the-site-program), such as from a directory to PostgreSQL | `rsauthnz-site move site.jsonc host.jsonc new.jsonc` |
 | [Replace lost keys](custody.md#replace-lost-keys) | `rsauthnz-site replace-keys site.jsonc host.jsonc` |

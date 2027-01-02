@@ -366,6 +366,10 @@ pub enum Status {
 pub enum Error {
     /// The binding declares no restore support, so a restore refuses.
     Unsupported,
+    /// A replacement found an entry other than a floor. Keep the journal and use [`Driver::restore`].
+    Occupied,
+    /// Recovery needs a trusted time after every earlier allocation. Check the clock and its error bound.
+    RecoveryTime,
     /// The journal refused: it does not reach back to the mark, it has a gap, or an entry changed. Restore from
     /// another snapshot, or repair the journal.
     Journal(journal::Error),
@@ -431,6 +435,8 @@ impl Recover for Error {
             Self::Transition(error) => error.recovery(),
             Self::Full | Self::Down | Self::Clock | Self::Closed | Self::Release => Recovery::Wait,
             Self::Unsupported
+            | Self::Occupied
+            | Self::RecoveryTime
             | Self::Journal(_)
             | Self::Long
             | Self::RecordBound(_)
@@ -471,6 +477,10 @@ impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Unsupported => f.write_str("the binding declares no restore support"),
+            Self::Occupied => f.write_str("the journal holds changes. Keep it and use restore"),
+            Self::RecoveryTime => {
+                f.write_str("check the clock and its bound. Recovery time must follow each earlier start")
+            }
             Self::Journal(error) => write!(f, "the journal refused: {error}"),
             Self::Long => f.write_str("the journal has too many entries after the mark"),
             Self::Full => f.write_str("too many operations wait for the driver"),
@@ -898,6 +908,27 @@ impl Driver {
     pub fn restore(&mut self, now: Reading) -> Result<(), Error> {
         self.core.journal.ok_or(Error::Unsupported)?;
         self.begin(now, Begin::Restore);
+        Ok(())
+    }
+
+    /// Replaces a lost journal at `now` and applies [`Self::restore`] to the remaining store. Stop all servers first.
+    /// A backup can lack later revocations. Each session ends. Take a new backup immediately.
+    ///
+    /// Use a trusted clock. Its earliest possible time in nanoseconds must exceed every earlier instance and driver
+    /// identity, including the numbers that only the lost journal held.
+    ///
+    /// Cost class: [`Mutate`](crate::limits::Class::Mutate). Two counter entries, then the work of a restore.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Unsupported`] without a journal, or [`Error::RecoveryTime`] for an unusable reading. The driver refuses
+    /// with [`Error::Occupied`] for a journal with changes, or [`Error::RecoveryTime`] for a known stale time.
+    pub fn replace_journal(&mut self, now: Reading) -> Result<(), Error> {
+        self.core.journal.ok_or(Error::Unsupported)?;
+        let earliest = now.earliest().map_err(|_| Error::RecoveryTime)?;
+        let number = u64::try_from(earliest.as_nanos()).map_err(|_| Error::RecoveryTime)?;
+        (number > 0 && number < u64::MAX).ok_or(Error::RecoveryTime)?;
+        self.begin(now, Begin::Replace(Instance(number)));
         Ok(())
     }
 

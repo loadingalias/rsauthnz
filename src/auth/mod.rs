@@ -705,6 +705,25 @@ impl Builder {
         self.activate(store, &mut random, |driver| driver.restore(now)).await
     }
 
+    /// Replaces a lost journal. Stop each server and check the clock first ([`Driver::replace_journal`]).
+    /// Each session ends. A backup can lack later revocations. Take a new backup immediately.
+    ///
+    /// Cost class: [`Mutate`](crate::limits::Class::Mutate). One activation and the work of a restore.
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`Builder::restore`] and [`Driver::replace_journal`].
+    pub async fn replace_lost_journal<S: Store + Journal>(
+        &self,
+        store: &mut S,
+        now: Reading,
+    ) -> Result<(), Error<<S as Store>::Error>> {
+        now.bound().ok_or(Error::Clock)?;
+        let mut random = self.draw(b"replace\0")?;
+        self.activate(store, &mut random, |driver| driver.replace_journal(now))
+            .await
+    }
+
     /// Opens `store` again at `now`, when the move of its site stops after the cut-over ([`Auth::export`]). Then
     /// [`Builder::build`] serves the site again. Never call it after an import activated the export: two deployments
     /// would then serve one site ([`Driver::reopen`]).

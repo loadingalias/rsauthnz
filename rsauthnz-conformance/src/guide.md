@@ -459,6 +459,7 @@ The documentation of the [`driver`] module gives each operation of the driver an
 [`Driver::start`]: rsauthnz::store::driver::Driver::start
 [`Driver::status`]: rsauthnz::store::driver::Driver::status
 [`Driver::restore`]: rsauthnz::store::driver::Driver::restore
+[`Driver::replace_journal`]: rsauthnz::store::driver::Driver::replace_journal
 [`Driver::upgrade`]: rsauthnz::store::driver::Driver::upgrade
 [`Driver::submit`]: rsauthnz::store::driver::Driver::submit
 [`Driver::take`]: rsauthnz::store::driver::Driver::take
@@ -586,6 +587,7 @@ step. This table gives the step that each case checks first:
 | `RestoreAnchors` | [8](#8-keep-the-restore-journal), [11](#11-implement-the-test-controls) |
 | `RestoreCompletions` | [4](#4-commit-a-proposal), [8](#8-keep-the-restore-journal), [11](#11-implement-the-test-controls) |
 | `RestoreEnds` | [8](#8-keep-the-restore-journal), [11](#11-implement-the-test-controls) |
+| `ReplaceJournal` | [8](#8-keep-the-restore-journal), [11](#11-implement-the-test-controls) |
 | `StartAfterRestore` | [8](#8-keep-the-restore-journal), [11](#11-implement-the-test-controls) |
 | `Bootstrap` | [4](#4-commit-a-proposal), [3](#3-read-one-record), [7](#7-read-one-key-prefix) |
 | `Rebootstrap` | [4](#4-commit-a-proposal), [7](#7-read-one-key-prefix), [8](#8-keep-the-restore-journal), [11](#11-implement-the-test-controls) |
@@ -617,6 +619,9 @@ The failure messages of the cases name these effects of the driver on the primit
   session, each pending sign-in challenge, and each approval ([`Kind::lapses`]). A replacement resumes recorded cleanup
   even when zero consumptions need completion.
   The driver publishes the replay floor after the final journal sync. Until then, the binding returns [`Inserted::Floor`].
+- **Loss of the journal.** [`Driver::replace_journal`] reads the journal from the first entry before it installs an
+  instance. It refuses a journal with changes. The new mark separates two counters above each earlier identity.
+  The restore keeps the state of the store. A backup can lack later revocations.
 - **The completion of in-doubt consumptions.** A consumption that pays for an anchor, such as an enrollment, is in
   doubt after a restore when the snapshot has no outcome record of it. The driver commits it again under its
   operation identity before the store serves.

@@ -291,7 +291,7 @@ impl Shared {
         *open = None;
         let (directory, journal) = (&self.directory, &self.journal);
         let locks = [lock(directory)?, lock(journal)?];
-        let instance = install(directory, journal, start)?;
+        let instance = install(journal, start)?;
         let (journal, store) = (Entries::open(journal)?, directory.join(STORE_FILE));
         let records = if store.try_exists()? {
             Records::read(&store)?
@@ -640,7 +640,7 @@ impl Store for Files {
     }
 
     async fn instance(&mut self) -> Result<Instance, Error> {
-        if !self.0.journal.join(INSTANCE_FILE).try_exists()? {
+        if !self.0.journal.join(INSTANCE_FILE).try_exists()? && !self.0.directory.join(STORE_FILE).try_exists()? {
             return Ok(Instance(0));
         }
         self.0.open(None).await
@@ -864,15 +864,13 @@ fn lock(directory: &Path) -> Result<File, Error> {
 
 /// The instance of the files, while the caller holds their locks: one above the installed one and `start`, or the
 /// installed one for `None`. New files have `Instance(0)` installed.
-fn install(directory: &Path, journal: &Path, start: Option<Instance>) -> Result<Instance, Error> {
+fn install(journal: &Path, start: Option<Instance>) -> Result<Instance, Error> {
     let path = journal.join(INSTANCE_FILE);
     let installed = match fs::read(&path) {
         Ok(number) => u64::from_le_bytes(number.as_slice().try_into().map_err(|_| Error::Instance)?),
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            // A log that lost its number could get an old number a second time.
-            for log in [directory.join(STORE_FILE), journal.join(JOURNAL_FILE)] {
-                (!log.try_exists()?).ok_or(Error::Instance)?;
-            }
+            // A surviving journal must keep its number. A store alone can recover with a new journal.
+            (!journal.join(JOURNAL_FILE).try_exists()?).ok_or(Error::Instance)?;
             0
         }
         Err(error) => return Err(at(&path)(error)),
