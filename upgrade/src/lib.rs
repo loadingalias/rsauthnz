@@ -1,7 +1,7 @@
 //! The servers of a site and its headless host, for the evidence of an upgrade. Cargo builds this file one time for this
 //! release (`upgrade`), and one time for the release before it (`earlier`). Thus a test runs both releases on one store.
 
-#[path = "../../examples/storage-binding/src/lib.rs"]
+#[path = "../../rsauthnz-site/src/files/mod.rs"]
 pub mod files;
 #[path = "../../rsauthnz-postgres/src/lib.rs"]
 pub mod postgres;
@@ -33,7 +33,6 @@ use rsauthnz::store::{Capacity, Journal, Profile, Restore, Retention, Store};
 use rsauthnz::time::{Reading, ReadingSource};
 use rsauthnz::transition::{OperationId, Outcome};
 use rsauthnz_conformance::memory::{Memory, Schedule};
-use rsauthnz_conformance::suite::Subject as _;
 use rsauthnz_http::{Problem, Routes};
 use rspostgres::tokio::Connector;
 
@@ -216,9 +215,8 @@ pub fn files(dir: &Path, seconds: &Arc<AtomicU64>) -> Files {
         location: dir.join("journal").to_string_lossy().into(),
         failure_domain: "the test restores no snapshot".into(),
     };
-    let files = Files::new(dir.join("store"), restore, RETENTION);
-    files.set_clock(clock(seconds)());
-    files
+    let (directory, signatures) = (dir.join("store"), Capacity::default());
+    Files::new(directory, restore, RETENTION, signatures, clock(seconds))
 }
 
 /// One run of a headless host on the files of `dir`: it starts, admits a call of the CLI of the administrator `name`,

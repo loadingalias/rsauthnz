@@ -21,6 +21,8 @@ rsauthnz-http = "=0.1.0"
 rscrypto = { workspace = true, features = ["crc32", "siphash"] }
 rsnetwork.workspace = true
 rspostgres = { workspace = true, features = ["tokio"] }
+# The turn of the syncs of the store in a directory.
+tokio = { version = "1.54.1", default-features = false, features = ["sync"] }
 
 [lints]
 workspace = true

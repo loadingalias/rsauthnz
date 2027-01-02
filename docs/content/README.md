@@ -1,6 +1,7 @@
 # rsauthnz documentation
 
-**Do not use in production.** Start with the [quickstart](quickstart.md). It runs a site with passkeys and sessions on your computer.
+**Do not use in production.** [Run a site with one program](site.md) shows a complete site after one command, with no database. To
+build your own server, start with the [quickstart](quickstart.md).
 [Choose the crates](crates.md) gives each crate, its toolchain, and what has run.
 
 Each guide gives the shortest path to one result. The reference gives each signature, limit, and error:
@@ -54,6 +55,7 @@ cargo doc --locked --no-deps --workspace --all-features --open
 
 ## Operate the site
 
+- [Run a site with one program](site.md)
 - [Choose a store](storage.md)
 - [Store a site in PostgreSQL](postgresql.md)
 - [Hold keys in custody](custody.md)

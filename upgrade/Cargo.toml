@@ -11,7 +11,7 @@ doctest = false
 
 [features]
 default = ["tokio"]
-# The bindings take it from the package that they are a module of.
+# The PostgreSQL binding takes it from the package that it is a module of.
 tokio = []
 
 [dependencies]
@@ -22,6 +22,8 @@ rsauthnz-http.workspace = true
 rscrypto = { workspace = true, features = ["crc32", "siphash"] }
 rsnetwork.workspace = true
 rspostgres = { workspace = true, features = ["tokio"] }
+# The turn of the syncs of the store in a directory.
+tokio = { version = "1.54.1", default-features = false, features = ["sync"] }
 
 [dev-dependencies]
 earlier = { path = "earlier" }

@@ -6,6 +6,7 @@ one commit in it.
 | Store | Use it for |
 | --- | --- |
 | [PostgreSQL](postgresql.md) 15 or later | Production, for one site or for many tenants |
+| [A directory](site.md#the-store) | The program of one site on one server, with no database |
 | [Memory](memory-binding.md) | Tests and examples. A restart loses its state |
 | [Your own binding](storage-binding.md) | Production on another database |
 

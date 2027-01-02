@@ -1,0 +1,198 @@
+# Run a site with one program
+
+`rsauthnz-site` serves a complete site from one file: passkeys, accounts, agents with budgets, approvals, and the page of each
+journey. It needs no Rust code and no database. It runs on Linux and macOS.
+
+## Try it on your computer
+
+In a checkout of this repository, run:
+
+```sh
+cargo run --locked --release -p rsauthnz-site -- dev
+```
+
+1. Open `http://localhost:8080` in Chrome or Firefox. Safari keeps no session cookie over HTTP.
+2. Enter a name, and make a passkey. Then sign in with it.
+3. Stop the program with Ctrl-C, and start it again. Your account is still there.
+
+The directory `.rsauthnz` keeps the data. Delete it to start again, and delete the passkey from its provider.
+
+`cargo install --locked --path rsauthnz-site` installs the program `rsauthnz-site`, which the next commands use.
+
+## Write the file of your site
+
+The file is JSON with comments and a last comma. Start with a small one, and look at it on your computer:
+
+```sh
+rsauthnz-site example > site.jsonc
+rsauthnz-site dev site.jsonc
+```
+
+Only `origin` and `name` are necessary. This file has each field:
+
+```jsonc
+{
+  // The address of the site, and its name on the pages.
+  "origin": "https://auth.example.com",
+  "name": "Example",
+
+  // The domain of the passkeys: the host of the origin, or a domain above it. A later change ends each passkey.
+  "domain": "example.com",
+
+  // "open", or "invitation" when only an invitation makes an account.
+  "signUp": "open",
+
+  // A session ends at its lifetime, or after this time with no use. These are the defaults.
+  "session": { "lifetime": "24h", "idle": "1h" },
+
+  // Who can do what. With no path, each person can. With a path, only a person who has this relation to the resource.
+  // A backend writes the relations.
+  "rules": [
+    { "action": "shop:order.place" },
+    { "action": "shop:article.edit", "path": "editor" },
+    // A manager of the shop that the order belongs to, with a passkey in the last 5 minutes. An agent needs an approval of its
+    // owner each time.
+    { "action": "shop:order.refund", "path": "shop/manager", "maxAge": "5m", "approval": true },
+    // An agent can also use a short secret for this action, such as in a standard client.
+    { "action": "shop:catalog.read", "secret": true },
+    // Who can invite a person on the pages: each person with the relation "staff" to `rsauthnz:site`.
+    { "action": "rsauthnz:account.invite", "path": "staff" },
+  ],
+
+  // What a person reads before an approval. A change of a label or a field needs the next version.
+  "operations": [{
+    "type": "shop:order",
+    "version": 1,
+    "title": "Order",
+    "fields": [
+      { "name": "article", "label": "Article", "kind": "text", "max": 64 },
+      { "name": "pieces", "label": "Number", "kind": "count", "unit": "shop:piece", "things": "pieces" },
+      { "name": "price", "label": "Price", "kind": "amount", "unit": "iso4217:EUR", "decimals": 2 },
+      { "name": "speed", "label": "Delivery", "kind": "choice", "choices": ["Standard", "Express"] },
+      // The other kinds have no more fields: "iban", "https", "resource", and "time".
+      { "name": "until", "label": "Deliver before", "kind": "time" },
+    ],
+    // The field that a budget counts.
+    "cost": "price",
+  }],
+
+  // The access that a person can give to an agent on the pages. This is the start, and the person can change each amount: at
+  // most 50.00 EUR in 7 days, and an approval of each order of more than 20.00 EUR.
+  "permissions": [{
+    "resource": "shop:orders",
+    "action": "shop:order.place",
+    "budget": { "unit": "iso4217:EUR", "limit": 5000, "period": "7d", "threshold": 2000 },
+  }],
+
+  // Your words for an identifier or for an English text of a page.
+  "words": { "shop:orders": "", "shop:order.place": "Order for you", "Sign out": "Log out" },
+
+  // Each program of your application that asks the site. It prints the fingerprint of its key. The list has each relation that
+  // it can write.
+  "backends": [{
+    "name": "shop:server",
+    "fingerprint": "47DEQpj8HBSa-_TImW-5JCeuQeRkm5NMpJWZG3hSuFU",
+    "relations": ["editor", "shop"],
+  }],
+
+  // Each service that gets the security events, such as the end of a grant. With no "push", it asks for them.
+  "receivers": [{
+    "audience": "https://shop.example.com",
+    "digest": "47DEQpj8HBSa-_TImW-5JCeuQeRkm5NMpJWZG3hSuFU",
+    "algorithm": "ES256",
+    "push": "https://shop.example.com/events",
+  }],
+
+  // A signed state of the audit log at most each minute, and the auditors who can ask for a receipt.
+  "receipts": { "interval": "1m", "auditors": ["47DEQpj8HBSa-_TImW-5JCeuQeRkm5NMpJWZG3hSuFU"] },
+
+  // Each service that asks for decisions in the form of OpenID AuthZEN.
+  "enforcement": ["47DEQpj8HBSa-_TImW-5JCeuQeRkm5NMpJWZG3hSuFU"],
+
+  // Each platform whose jobs are agents of a person, such as GitHub Actions. The last four fields are the defaults. The other
+  // values of "kind" and "binding" are "svid" and "bearer".
+  "platforms": [{
+    "issuer": "https://token.actions.githubusercontent.com",
+    "keys": "https://token.actions.githubusercontent.com/.well-known/jwks",
+    "audience": "https://auth.example.com/agent",
+    "algorithm": "RS256",
+    "kind": "jwt",
+    "binding": "key",
+  }],
+}
+```
+
+| Field | Guide |
+| --- | --- |
+| `domain` | [Choose the domain](passkeys.md#choose-the-domain) |
+| `rules` | [Store the policy as data](policy.md) |
+| `operations` | [Approve the operations of an agent](operation-approval.md) |
+| `permissions` | [Limit what an agent spends](budgets.md) |
+| `words` | [Show a journey with a component](components.md) |
+| `backends` | [Check and execute from a backend in another process](backend.md) |
+| `receivers` | [Send security events to other services](events.md) |
+| `receipts` | [Prove the audit log to an auditor](receipts.md) |
+| `enforcement` | [Decide for another service](authorization.md#decide-for-another-service) |
+| `platforms` | [Trust a platform](agent-enrollment.md#trust-a-platform) |
+
+- `rsauthnz-site check site.jsonc` checks the file. An error names its field, such as `permissions[0].budget.limit`.
+- The file holds no secret. `rsauthnz-site secret` makes one for a receiver, an auditor, or a service, with the digest for the
+  file.
+- A change serves after the next start. A change of `rules` also stops the access of each agent, until its owner gives it
+  again.
+
+## Serve the site
+
+A second file has the parts of the host:
+
+```jsonc
+{
+  "listen": "[::]:443",
+
+  // PEM files. With no certificate, the site serves HTTP/1.1 for a proxy on a private address.
+  "certificate": { "chain": "/etc/rsauthnz/fullchain.pem", "key": "/etc/rsauthnz/privkey.pem" },
+
+  // Two private directories. The program makes them.
+  "keys": "/var/lib/rsauthnz/keys",
+  "store": "/var/lib/rsauthnz/store",
+
+  // The audit log keeps each record for this time.
+  "audit": "365d",
+
+  // On a disk that fails apart from the store and its backups. Without it, no backup of the store can serve again.
+  "journal": { "directory": "/mnt/journal/rsauthnz", "failureDomain": "the second disk" },
+}
+```
+
+1. Point the name of the site to the host, and open the port on TCP and on UDP.
+2. Run the program as a user of its own:
+
+   ```sh
+   rsauthnz-site serve site.jsonc host.jsonc
+   ```
+
+3. Open the site, and make your account. When only an invitation makes an account, invite the first person on the host:
+
+   ```sh
+   rsauthnz-site invite host.jsonc alice@example.com
+   ```
+
+The program completes each open request before it stops. Start it again after the renewal of the certificate. Its log goes to
+the standard error. It holds no secret and no query of an address.
+
+On Linux, the clock needs a time service, such as `chrony`. The program refuses to start with an unknown error of the clock. On macOS,
+give the largest error yourself: `"clockBound": "1s"`.
+
+## The store
+
+One server writes to the directory, and each request reads from memory. An answer waits until its write is on the disk. One sync
+of the disk serves each request that waits for it, so many requests at one time cost no more than one:
+
+| Requests at one time | Commits in each second | Median time of a commit |
+| ---: | ---: | ---: |
+| 1 | 204 | 4.9 ms |
+| 64 | 8,206 | 7.8 ms |
+| 1,024 | 46,138 | 22.2 ms |
+
+This is the result of 2027-01-01 on an Apple M1 Pro, with records of 300 bytes. The memory must hold the store.
+For more than one server, use [PostgreSQL](postgresql.md) in a program of your own.

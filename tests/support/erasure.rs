@@ -1,5 +1,5 @@
 //! The erasure of an account through the short path, on a binding that supports a restore. The tests of the memory
-//! binding, the file binding, and the PostgreSQL binding run [`journey`].
+//! binding, the store in a directory, and the PostgreSQL binding run [`journey`].
 
 use core::num::NonZeroUsize;
 use std::assert_matches;

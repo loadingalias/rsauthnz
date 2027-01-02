@@ -1,0 +1,30 @@
+// The file of a site. The guide gives each field: docs/content/site.md
+{
+  "origin": "https://auth.example.com",
+  "name": "Example",
+
+  // Who can do what. With no "path", each person can. A person can let an agent do it for them.
+  "rules": [
+    { "action": "shop:order.place" },
+  ],
+
+  // What a person sees before an approval: each field of the operation, and its cost.
+  "operations": [{
+    "type": "shop:order",
+    "title": "Order",
+    "fields": [
+      { "name": "article", "label": "Article", "kind": "text", "max": 64 },
+      { "name": "price", "label": "Price", "kind": "amount", "unit": "iso4217:EUR", "decimals": 2 },
+    ],
+    "cost": "price",
+  }],
+
+  // The access that a person can give to an agent: at most 50.00 EUR each week, and an approval of each order over 20.00 EUR.
+  // The person can change the amounts.
+  "permissions": [{
+    "resource": "shop:orders",
+    "action": "shop:order.place",
+    "budget": { "unit": "iso4217:EUR", "limit": 5000, "period": "7d", "threshold": 2000 },
+  }],
+  "words": { "shop:orders": "", "shop:order.place": "Order for you" },
+}

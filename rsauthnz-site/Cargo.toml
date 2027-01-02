@@ -1,0 +1,38 @@
+[package]
+name = "rsauthnz-site"
+version.workspace = true
+description = "A complete rsauthnz site from one file: its policy, its pages, and the program that serves it."
+repository.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+# It waits for a release of rsnetwork on crates.io.
+publish = false
+
+[dependencies]
+http = "1.5"
+# The `Auth` of the site, and the file custody of its keys.
+rsauthnz = { workspace = true, features = ["native-custody"] }
+rsauthnz-http.workspace = true
+rsauthnz-policy.workspace = true
+# The server and the HTTPS client of the site.
+rsauthnz-rsnetwork = { workspace = true, features = ["tokio"] }
+rsnetwork.workspace = true
+rsnetwork-tokio.workspace = true
+# The system clock with the largest error that the kernel knows.
+rsasync = { workspace = true, features = ["std"] }
+# The reader of the two files, and the text of a digest.
+rscodec = { workspace = true, features = ["base64", "json"] }
+# The checksum of each write of the store in a directory.
+rscrypto = { workspace = true, features = ["crc32"] }
+tokio = { version = "1.54.1", default-features = false, features = ["io-util", "net", "rt", "rt-multi-thread", "signal", "sync", "time"] }
+
+[dev-dependencies]
+# The conformance suite of the store in a directory, and the memory store that a site moves from and to.
+rsauthnz-conformance.workspace = true
+# The keys and the JSON of the test authenticator.
+rscodec = { workspace = true, features = ["base64", "json"] }
+rscrypto = { workspace = true, features = ["chacha20-rng", "ecdsa-p256", "ed25519", "ml-dsa", "sha2"] }
+
+[lints]
+workspace = true

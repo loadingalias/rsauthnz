@@ -83,6 +83,7 @@ dependencies = [
  "rscrypto",
  "rsnetwork",
  "rspostgres",
+ "tokio",
 ]
 
 [[package]]
@@ -545,6 +546,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "rsauthnz-site"
+version = "0.1.0"
+dependencies = [
+ "http",
+ "rsasync",
+ "rsauthnz 0.1.0",
+ "rsauthnz-conformance 0.1.0",
+ "rsauthnz-http 0.1.0",
+ "rsauthnz-policy",
+ "rsauthnz-rsnetwork",
+ "rscodec",
+ "rscrypto",
+ "rsnetwork",
+ "rsnetwork-tokio",
+ "tokio",
+]
+
+[[package]]
 name = "rscodec"
 version = "0.4.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -716,16 +735,6 @@ checksum = "c3d1e2c7f27f8d4cb10542a02c49005dbd6e93095799d6f3be745fae9f8fedd4"
 dependencies = [
  "libc",
  "windows-sys",
-]
-
-[[package]]
-name = "storage-binding"
-version = "0.0.0"
-dependencies = [
- "rsauthnz 0.1.0",
- "rsauthnz-conformance 0.1.0",
- "rscodec",
- "rscrypto",
 ]
 
 [[package]]

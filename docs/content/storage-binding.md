@@ -52,35 +52,17 @@ A pass does not prove these properties, so give your own evidence for them:
 - **A sync that survives a loss of power.** The suite runs in one process.
 - **The crash cases**, when your binding injects no crash. The guide gives the outcomes that you must show.
 
-## Study the file binding
+## Study a complete binding
 
-`examples/storage-binding` is a complete binding that keeps its state in files. It passes each case, with a journal and
-without one, and its comments name the steps of the guide. It is an example, not a supported store.
+The [site program](site.md#the-store) keeps its store in a directory. Its binding passes each case, with a journal and without
+one:
 
 ```sh
-cargo xtask test -p storage-binding
+cargo xtask test -p rsauthnz-site --test files
 ```
 
-| File | Contents |
+| File of `rsauthnz-site` | Contents |
 | --- | --- |
-| `src/lib.rs` | The declaration, and each primitive of `Store`, `Journal`, and `Import` |
-| `src/form.rs` | The frame of each write: a length, a CRC-32C checksum, and the payload |
-| `src/subject.rs` | The controls of a test. Each fault takes a real failure path of the binding |
-
-It needs a Unix file system and one process. A start reads the whole log, and drops the frames after the first one that is
-incomplete or has a wrong checksum.
-
-Each commit and each journal entry costs one sync. This program measures them on the disk of a directory:
-
-```sh
-cargo run --locked --release -p storage-binding --example journal_cost -- "$HOME"
-```
-
-| Transition | Commits | Entries | Median time |
-| --- | ---: | ---: | ---: |
-| Sign-in, renewal or end of a session, use of an approval | 1 | 0 | 3.3 ms |
-| Revocation or change of a grant | 1 | 1 | 6.8 ms |
-| Removal of a passkey | 3 | 1 | 13.5 ms |
-| New passkey | 3 | 2 | 16.8 ms |
-
-This is the result of 2026-12-27 on an EC2 c8i.4xlarge with ext4 on EBS.
+| [`src/files/mod.rs`](../../rsauthnz-site/src/files/mod.rs) | The declaration, and each primitive of `Store`, `Journal`, and `Import` |
+| [`src/files/form.rs`](../../rsauthnz-site/src/files/form.rs) | The frame of each write: a length, a CRC-32C checksum, and the payload |
+| [`tests/files.rs`](../../rsauthnz-site/tests/files.rs) | The controls of a test. Each fault damages the files as a crash does |

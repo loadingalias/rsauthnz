@@ -10,7 +10,8 @@ rsauthnz gives Rust services passkey sign-in, sessions, account recovery, and ac
 - **An auditor can check the record.** A [receipt](docs/content/receipts.md) verifies with public keys only.
 - **Post-quantum by default.** Each credential that it issues has an [ML-DSA-65 and an ECDSA P-256 signature](docs/content/profiles.md).
 
-Start with [Passkeys and sessions](docs/content/quickstart.md) or browse the [guides](docs/content/README.md).
+[Run a complete site](docs/content/site.md) with one command and no database, or build your own server with the
+[quickstart](docs/content/quickstart.md). Browse the [guides](docs/content/README.md).
 [Choose the crates](docs/content/crates.md) gives each crate and what has run. Report a security problem [in private](SECURITY.md).
 
 The core leaves the web framework, runtime, and database to your application.

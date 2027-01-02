@@ -1,0 +1,402 @@
+//! The program serves a complete site from its file: a person makes an account, and has it after a restart. An operator
+//! invites a person. A wrong file names its field, and the log holds no secret.
+
+// `cfg(test)` marks the shared test authenticator as test code for Clippy.
+#[cfg(test)]
+#[path = "../../tests/passkey/authenticator.rs"]
+#[expect(dead_code, reason = "the journeys use a part of the test authenticator of the core")]
+mod authenticator;
+
+use core::future::pending;
+use core::mem::DropGuard;
+use core::net::Ipv4Addr;
+use core::time::Duration;
+use std::io::{BufRead as _, BufReader, Read as _, Write as _};
+use std::net::{TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStderr, Command, Stdio};
+use std::sync::mpsc;
+use std::{env, fs, process, thread};
+
+use authenticator::{Get, Passkey, Registration};
+use rsauthnz::crypto::Algorithm;
+use rsauthnz_site::Site;
+use rsauthnz_site::host::Host;
+use rscodec::base64::Profile::Url;
+use tokio::runtime::Builder;
+
+const EXAMPLE: &str = include_str!("../www/site.jsonc");
+
+const OK: &str = "HTTP/1.1 200";
+
+/// A new empty directory for the test `name`, which the guard removes.
+fn scratch(name: &str) -> DropGuard<PathBuf, impl FnOnce(PathBuf)> {
+    let dir = env::temp_dir().join(format!("rsauthnz-site-program-{}-{name}", process::id()));
+    fs::create_dir_all(&dir).expect("the test can make its directory");
+    DropGuard::new(dir, |dir| {
+        fs::remove_dir_all(dir).expect("the test can remove its directory")
+    })
+}
+
+/// A run of the program.
+struct Program {
+    child: Child,
+    log: Option<BufReader<ChildStderr>>,
+    browser: Browser,
+}
+
+impl Drop for Program {
+    fn drop(&mut self) {
+        drop(self.child.kill());
+        drop(self.child.wait());
+    }
+}
+
+impl Program {
+    /// Serves the site of the file `site` in `directory` on `port`, or the example. It returns when the program serves.
+    fn dev(directory: &Path, site: Option<&str>, port: u16) -> Self {
+        let mut child = command(directory)
+            .arg("dev")
+            .args(site)
+            .args(["--port", &port.to_string()])
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("the program runs");
+        let mut first = String::new();
+        let mut log = BufReader::new(child.stderr.take().expect("its log"));
+        log.read_line(&mut first).expect("a line");
+        assert_eq!(first, format!("Example runs at http://localhost:{port}\n"));
+        Self {
+            child,
+            log: Some(log),
+            browser: Browser { port },
+        }
+    }
+
+    /// Stops the program as a service manager does.
+    fn stop(mut self) {
+        let pid = self.child.id().to_string();
+        assert!(Command::new("kill").arg(pid).status().expect("a signal").success());
+        assert!(self.child.wait().expect("its end").success());
+    }
+}
+
+/// The browser of a person at the site on a port of this computer.
+struct Browser {
+    port: u16,
+}
+
+impl Browser {
+    fn origin(&self) -> String {
+        format!("http://localhost:{}", self.port)
+    }
+
+    /// The head and the body of the answer to a request from a page of the site.
+    fn send(&self, method: &str, path: &str, cookie: &str, body: &[u8]) -> (String, Vec<u8>) {
+        let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, self.port)).expect("a connection");
+        let (origin, length) = (self.origin(), body.len());
+        let head = format!(
+            "{method} {path} HTTP/1.1\r\nhost: localhost:{}\r\norigin: {origin}\r\nsec-fetch-site: same-origin\r\n\
+             content-type: application/json\r\ncookie: {cookie}\r\ncontent-length: {length}\r\nconnection: close\r\n\r\n",
+            self.port
+        );
+        stream.write_all(&[head.as_bytes(), body].concat()).expect("a request");
+        let mut answer = Vec::new();
+        stream.read_to_end(&mut answer).expect("an answer");
+        let end = answer
+            .array_windows()
+            .position(|end| end == b"\r\n\r\n")
+            .expect("a head");
+        let body = answer.split_off(end + 4);
+        (String::from_utf8(answer).expect("a text head"), body)
+    }
+
+    /// The head and the body of an accepted request.
+    fn post(&self, path: &str, body: &[u8]) -> (String, Vec<u8>) {
+        let (head, answer) = self.send("POST", path, "", body);
+        assert!(
+            head.starts_with(OK),
+            "{path}: {head}{}",
+            String::from_utf8_lossy(&answer)
+        );
+        (head, answer)
+    }
+
+    /// Makes the account that `wanted` asks for at `path` with `passkey`, and gives its user handle.
+    fn register(&self, path: &str, wanted: &str, passkey: &Passkey) -> [u8; 32] {
+        let (_, options) = self.post(&format!("{path}/options"), wanted.as_bytes());
+        let challenge = authenticator::challenge(&options);
+        let registration = Registration::new(passkey, "localhost", &self.origin(), challenge).json();
+        self.post(&format!("{path}/finish"), &registration);
+        let options = String::from_utf8(options).expect("a text");
+        let (_, user) = options.split_once(r#""user":{"id":""#).expect("a user");
+        let (id, _) = user.split_once('"').expect("its end");
+        let mut handle = [0; 32];
+        Url.decode(id.as_bytes(), &mut handle).expect("a user handle");
+        handle
+    }
+
+    /// The session cookie of a sign-in with `passkey`.
+    fn sign_in(&self, passkey: &Passkey, handle: [u8; 32]) -> String {
+        let (_, options) = self.post("/sign-in/options", b"{}");
+        let challenge = authenticator::challenge(&options);
+        let assertion = Get::new(passkey, "localhost", &self.origin(), challenge, handle).json();
+        let (head, _) = self.send("POST", "/sign-in/finish", "", &assertion);
+        let (_, cookie) = head.split_once("set-cookie: ").expect("a cookie");
+        cookie.split_once(';').expect("its attributes").0.into()
+    }
+}
+
+/// The program in `directory`.
+fn command(directory: &Path) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_rsauthnz-site"));
+    command.current_dir(directory);
+    command
+}
+
+/// A free port of this computer.
+fn port() -> u16 {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("a free port");
+    listener.local_addr().expect("its address").port()
+}
+
+/// Contract: `rsauthnz-site dev` needs no file, no database, and no other setup. A restart keeps each account.
+#[test]
+fn a_person_makes_an_account_with_one_command_and_has_it_after_a_restart() {
+    let directory = scratch("restart");
+    let passkey = Passkey::new(Algorithm::Ed25519, -8, 1);
+    let program = Program::dev(&directory, None, port());
+    let (_, page) = program.browser.send("GET", "/", "", b"");
+    assert!(String::from_utf8(page).expect("a text").contains("<rsauthnz-sign-in>"));
+    let handle = program.browser.register("/sign-up", r#"{"name":"alice"}"#, &passkey);
+    let port = program.browser.port;
+    program.stop();
+
+    let program = Program::dev(&directory, None, port);
+    // A challenge that the site can have given before its restart does not serve, so it gives the first one 4 seconds after
+    // its start.
+    let cookie = loop {
+        let (head, _) = program.browser.send("POST", "/sign-in/options", "", b"{}");
+        if head.starts_with(OK) {
+            break program.browser.sign_in(&passkey, handle);
+        }
+        thread::sleep(Duration::from_millis(200));
+    };
+    let (head, account) = program.browser.send("GET", "/account", &cookie, b"");
+    assert!(head.starts_with(OK), "{head}");
+    assert!(
+        String::from_utf8(account)
+            .expect("a text")
+            .contains(r#""name":"alice""#)
+    );
+    program.stop();
+}
+
+/// Contract: an operator gives the first person of a closed site a link that works one time. The log names each refused
+/// request, and no secret of it. A log that nobody reads any more stops no request.
+#[test]
+fn an_operator_invites_the_first_person_and_the_log_holds_no_secret() {
+    let directory = scratch("invite");
+    let site = EXAMPLE.replacen(
+        "\"name\": \"Example\"",
+        "\"name\": \"Example\", \"signUp\": \"invitation\"",
+        1,
+    );
+    fs::write(directory.join("site.jsonc"), site).expect("a site file");
+    let mut program = Program::dev(&directory, Some("site.jsonc"), port());
+    let (refused, _) = program
+        .browser
+        .send("POST", "/sign-up/options", "", br#"{"name":"alice"}"#);
+    assert!(refused.starts_with("HTTP/1.1 403"), "{refused}");
+
+    let invited = command(&directory)
+        .args(["invite", "alice"])
+        .output()
+        .expect("the program runs");
+    let invited = String::from_utf8(invited.stdout).expect("a text");
+    let (_, invitation) = invited
+        .split_once(&format!("\n{}/join#", program.browser.origin()))
+        .expect("a link");
+    let invitation = invitation.trim_end();
+    let wanted = format!(r#"{{"invitation":"{invitation}"}}"#);
+    program
+        .browser
+        .register("/invitation", &wanted, &Passkey::new(Algorithm::Ed25519, -8, 2));
+    let (used, _) = program
+        .browser
+        .send("POST", "/invitation/options", "", wanted.as_bytes());
+    assert!(used.starts_with("HTTP/1.1 403"), "{used}");
+
+    let account = |program: &Program| {
+        program
+            .browser
+            .send("GET", "/account?code=secret-code", "a=secret-cookie", b"")
+            .0
+    };
+    assert!(account(&program).starts_with("HTTP/1.1 403"));
+    let mut log = String::new();
+    while !log.contains("GET /account: ") {
+        let reader = program.log.as_mut().expect("its log");
+        assert_ne!(reader.read_line(&mut log).expect("a line"), 0, "{log}");
+    }
+    assert!(log.contains("POST /invitation/options: "), "{log}");
+    assert!(!log.contains(invitation) && !log.contains("secret"), "{log}");
+
+    program.log = None;
+    assert!(account(&program).starts_with("HTTP/1.1 403"));
+}
+
+/// Contract: one process serves two sites, each from its own file, and a session of one site refuses at the other.
+#[test]
+fn one_process_serves_two_sites_and_a_session_of_one_refuses_at_the_other() {
+    let directory = scratch("two");
+    let (ready, started) = mpsc::channel();
+    let [one, two] = [1, 2].map(|seed| {
+        let (browser, ready, data) = (
+            Browser { port: port() },
+            ready.clone(),
+            directory.join(seed.to_string()),
+        );
+        let site = Site::local(EXAMPLE, browser.port).expect("a site");
+        let host = Host::local(browser.port, &data);
+        thread::spawn(move || {
+            let runtime = Builder::new_current_thread().enable_all().build().expect("a runtime");
+            let ready = |_| ready.send(()).expect("the test waits");
+            let served = host.serve(site, ready, |problem| println!("{problem}"), pending());
+            runtime.block_on(served).expect("a site");
+        });
+        (browser, Passkey::new(Algorithm::Ed25519, -8, seed))
+    });
+    started.iter().take(2).for_each(drop);
+    let [first, second] = [one, two].map(|(browser, passkey)| {
+        let handle = browser.register("/sign-up", r#"{"name":"alice"}"#, &passkey);
+        let cookie = browser.sign_in(&passkey, handle);
+        (browser, cookie)
+    });
+    let account = |browser: &Browser, cookie: &str| browser.send("GET", "/account", cookie, b"").0;
+    for ((browser, cookie), (_, other)) in [(&first, &second), (&second, &first)] {
+        assert!(account(browser, cookie).starts_with(OK));
+        assert!(account(browser, other).starts_with("HTTP/1.1 403"));
+    }
+}
+
+/// Contract: each refusal of a file names the field and what it must be, so the operator finds the error with no guide.
+#[test]
+fn a_wrong_site_file_names_its_field() {
+    assert_eq!(
+        Site::read(EXAMPLE).expect("the example").origin(),
+        "https://auth.example.com"
+    );
+    let cases = [
+        (
+            "\"https://auth.example.com\"",
+            "\"auth.example.com\"",
+            "origin: it must be the address of the site",
+        ),
+        (
+            "\"origin\": \"https://auth.example.com\",",
+            "",
+            "origin: the field is missing",
+        ),
+        (
+            "\"name\": \"Example\"",
+            "\"name\": \"Example\", \"domain\": \"ample.com\"",
+            "domain: it must be the host",
+        ),
+        (
+            "\"name\": \"Example\"",
+            "\"name\": \"Example\", \"signup\": \"open\"",
+            "signup: no field has this name",
+        ),
+        (
+            "\"name\": \"Example\"",
+            "\"name\": \"Example\", \"name\": \"Two\"",
+            "line 4, column 22: the name is there two",
+        ),
+        (
+            "{ \"action\": \"shop:order.place\" }",
+            "{ \"action\": \"order\" }",
+            "rules[0].action: it must be an identifier",
+        ),
+        (
+            "\"shop:order.place\" }",
+            "\"shop:order.place\", \"path\": \"a/b/c/d/e\" }",
+            "rules[0].path: it must be at most 4",
+        ),
+        (
+            "\"shop:order.place\" }",
+            "\"shop:order.place\", \"maxAge\": \"5\" }",
+            "rules[0].maxAge: it must be a time",
+        ),
+        (
+            "\"action\": \"shop:order.place\",\n",
+            "\"action\": \"shop:order.ship\",\n",
+            "permissions[0].action: no rule has",
+        ),
+        (
+            "\"kind\": \"text\"",
+            "\"kind\": \"texts\"",
+            "operations[0].fields[0].kind: it must be \"amount\"",
+        ),
+        ("\"cost\": \"price\"", "\"cost\": \"article\"", "operations[0]: "),
+        (
+            "\"limit\": 5000",
+            "\"limit\": -1",
+            "line 27, column 49: a number must be whole",
+        ),
+        (
+            "\"limit\": 5000",
+            "\"limit\": \"5000\"",
+            "permissions[0].budget.limit: it must be a whole number",
+        ),
+        (
+            "\"words\"",
+            "\"backends\": [{ \"name\": \"acme:shop\", \"fingerprint\": \"A\" }], \"words\"",
+            "backends[0].fingerprint: it",
+        ),
+        (
+            "\"words\"",
+            "\"receivers\": [{ \"audience\": \"a\", \"digest\": \"A\" }], \"words\"",
+            "receivers[0].digest: it must be",
+        ),
+    ];
+    for (right, wrong, cause) in cases {
+        assert!(EXAMPLE.contains(right), "{right}");
+        let error = Site::read(&EXAMPLE.replacen(right, wrong, 1))
+            .expect_err(wrong)
+            .to_string();
+        assert!(error.starts_with(cause), "{wrong} gives {error:?}");
+    }
+}
+
+/// Contract: the first page has the form of an invitation only when a rule permits one. Else the form always refuses.
+#[test]
+fn the_page_offers_an_invitation_only_when_a_rule_permits_it() {
+    let page = |file: &str| {
+        let page = Site::read(file).expect("a site file").page("/").expect("a page");
+        String::from_utf8(page.into_body())
+            .expect("a text")
+            .contains("<rsauthnz-invite>")
+    };
+    assert!(!page(EXAMPLE));
+    let rule = "{ \"action\": \"rsauthnz:account.invite\" }";
+    assert!(page(&EXAMPLE.replacen(
+        "\"rules\": [",
+        &format!("\"rules\": [{rule},"),
+        1
+    )));
+}
+
+/// Contract: each file that the guide shows is a file that the program reads.
+#[test]
+fn the_program_reads_each_file_of_the_guide() {
+    let guide = include_str!("../../docs/content/site.md");
+    let mut blocks = guide
+        .split("```jsonc\n")
+        .skip(1)
+        .filter_map(|text| text.split_once("```"))
+        .map(|(block, _)| block);
+    let (site, host) = (blocks.next().expect("a site file"), blocks.next().expect("a host file"));
+    Site::read(site).expect("the site file of the guide");
+    Host::read(host).expect("the host file of the guide");
+}

@@ -12,6 +12,8 @@ release reads the store of the release before it, and you [upgrade a site](upgra
 
 They need stable Rust 1.101 or later. The [quickstart](quickstart.md) has the lines for `Cargo.toml`.
 
+`rsauthnz-site` is a program in place of your own server: it [runs a site from one file](site.md).
+
 ## Add PostgreSQL or rsnetwork
 
 `rsauthnz-postgres` is the [PostgreSQL store](postgresql.md). `rsauthnz-rsnetwork` is a [server for each HTTP version](host.md),

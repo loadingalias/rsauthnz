@@ -12,7 +12,7 @@ The site does not serve during the move. Show a page that says so.
 - Keep the domain. A passkey works only at its domain, so an import into another one refuses.
 - The source has an [issuer key](custody.md#give-a-custody-to-a-site), which signs the stream.
 - The destination has a new store, which no server opened. The memory binding, the
-  [PostgreSQL binding](postgresql.md), and the file binding of `examples/storage-binding` accept an import.
+  [PostgreSQL binding](postgresql.md), and the [directory](site.md#the-store) of the site program accept an import.
 - The destination keeps the site secret and the issuer key in one custody.
 
 ## Move the site
@@ -112,6 +112,6 @@ runs. No operation there recovers a site key that stays behind.
 
 ## Tested with
 
-The conformance suite moves a site between the memory binding and the file binding, and between the memory binding and
-PostgreSQL 19, in each direction. For another binding, run the
+The conformance suite moves a site between the memory binding and the directory of the site program, and between the memory
+binding and PostgreSQL 19, in each direction. For another binding, run the
 [move cases](storage-binding.md#run-the-conformance-suite).
