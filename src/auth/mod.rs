@@ -81,7 +81,7 @@ mod documents;
 mod events;
 mod holds;
 mod hosted;
-pub use self::hosted::call_challenge;
+pub use self::hosted::{Backend, call_challenge};
 pub mod issuer;
 mod log;
 mod manage;
@@ -272,6 +272,8 @@ struct Inner<S> {
     platforms: Vec<Fetched<crate::agent::Platform>>,
     /// The workload authority of hosted agents ([`Builder::workloads`]).
     workloads: Option<Box<Workloads>>,
+    /// The backends that prove each call with their own key ([`Builder::backend`]).
+    backends: Box<[hosted::Registered]>,
     /// The declared types of operation ([`Builder::operation`]).
     operations: Box<[crate::approval::Type]>,
     /// The address of the approval page ([`Builder::approval_page`]).
@@ -314,6 +316,8 @@ pub struct Builder {
     remote: crate::agent::Remote,
     platforms: Vec<Fetched<crate::agent::Platform>>,
     workloads: Option<Box<Workloads>>,
+    /// Each backend, with the fingerprint of its key.
+    backends: Vec<(Backend, String)>,
     operations: Vec<crate::approval::Type>,
     page: String,
     drivers: NonZeroUsize,
@@ -619,6 +623,27 @@ impl Builder {
         self
     }
 
+    /// A backend of the application in another process that proves each call with its own key ([`Auth::backend`]), such as
+    /// a service in another language. `name` is its identity in the audit, `fingerprint` is the
+    /// [fingerprint](crate::custody::Handle::fingerprint) of its composite ML-DSA-65 + ECDSA P-256 key, and `actions` has
+    /// each action that it can do with no request of a person or of an agent, such as the change of one relation of a
+    /// stored policy. Give only the actions that it needs, because a stolen key can do each of them. The key has no end:
+    /// to end its access, build the `Auth` without this line.
+    ///
+    /// Cost class: [`Parse`](crate::limits::Class::Parse).
+    #[must_use]
+    pub fn backend(
+        mut self,
+        name: Id<crate::id::Workload>,
+        fingerprint: &str,
+        actions: Vec<Id<crate::id::Action>>,
+    ) -> Self {
+        let principal = Principal::Workload(name);
+        self.backends
+            .push((Backend { principal, actions }, fingerprint.to_owned()));
+        self
+    }
+
     /// The drivers of the pool: the most commits at one time. The default is one, for a store with one writer.
     ///
     /// Cost class: [`Parse`](crate::limits::Class::Parse).
@@ -771,6 +796,8 @@ impl Builder {
     ///   a path that is not valid ([`Builder::approval_page`]).
     /// - [`Error::Event`] with [`event::Error::Receiver`](crate::event::Error::Receiver) for a receiver whose values are
     ///   not valid ([`Builder::events`]), or with a push address and no [`Builder::push_events`].
+    /// - [`Error::Workload`] for a backend whose fingerprint is not one, or that has the name or the key of another one
+    ///   ([`Builder::backend`]).
     /// - [`Error::NoIssuer`] for a bearer bridge, a receiver, or receipts with no [`Builder::issuer`].
     /// - [`Error::Provider`] for an entity that the providers cannot use ([`Builder::federation_entity`]).
     pub async fn build<S, C>(
@@ -802,6 +829,19 @@ impl Builder {
             (unique && pushed).ok_or(Error::Event(crate::event::Error::Receiver))?;
         }
         (self.receipts.is_none() || self.issuer.is_some()).ok_or(Error::NoIssuer)?;
+        let mut backends: Vec<hosted::Registered> = Vec::with_capacity(self.backends.len());
+        for (backend, fingerprint) in self.backends {
+            let thumbprint = crate::crypto::digest_from_text(&fingerprint).ok_or(Error::Workload)?;
+            let mut others = backends.iter();
+            let unique =
+                others.all(|other| other.thumbprint != thumbprint && other.backend.principal != backend.principal);
+            unique.ok_or(Error::Workload)?;
+            backends.push(hosted::Registered {
+                backend,
+                thumbprint,
+                key: std::sync::OnceLock::new(),
+            });
+        }
         let root = match self.random {
             Some(random) => random,
             None => system().ok_or(Error::Random)?,
@@ -989,6 +1029,7 @@ impl Builder {
                 site,
                 platforms: self.platforms,
                 workloads: self.workloads,
+                backends: backends.into_boxed_slice(),
                 operations: self.operations.into_boxed_slice(),
                 page: self.origin + &self.page,
                 limits: self.limits,
@@ -1305,6 +1346,7 @@ impl Auth<()> {
             remote: crate::agent::Remote::Pairing,
             platforms: Vec::new(),
             workloads: None,
+            backends: Vec::new(),
             operations: Vec::new(),
             page: APPROVAL_PAGE.into(),
             drivers: NonZeroUsize::MIN,
@@ -1945,7 +1987,8 @@ pub enum Error<E> {
     NoBridge,
     /// A request with a workload that the `Auth` does not trust: no platform has the issuer of its token or of the
     /// workload to approve ([`Builder::platform`]), the `Auth` has no workload authority ([`Builder::workloads`]), or the
-    /// snapshot of the authority does not admit the credential of a backend ([`Auth::backend`]).
+    /// snapshot of the authority does not admit the credential of a backend ([`Auth::backend`]). Also a backend whose key
+    /// the site does not know ([`Builder::backend`]).
     Workload,
     /// No fresh snapshot of the workload authority serves now. Ask again later.
     Trust(crate::trust::Error),

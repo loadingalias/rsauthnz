@@ -17,6 +17,8 @@ exclude = ["/tests"]
 http = "1.5"
 # The recovery of each outcome of a transition, and the `Auth` of the route set.
 rsauthnz.workspace = true
+# The change of a relation of a stored policy, which a backend in another process asks for.
+rsauthnz-policy.workspace = true
 # The JSON of the bodies and the answers of the route set, and the base64url of a session key.
 rscodec = { workspace = true, features = ["base64", "json"] }
 # The generator of each signature of a backend, which its custody takes, and the hash of each script for its entity tag.
@@ -28,8 +30,6 @@ rsauthnz = { workspace = true, features = ["native-custody"] }
 # The memory binding and the effect executor commit the issue of the credential of the signature tests: only the
 # receipt of an accepted transition gives its bytes.
 rsauthnz-conformance.workspace = true
-# The stored policy of the decision tests.
-rsauthnz-policy.workspace = true
 # The composite keys of the issuer and of the agent, which sign in place of custody in the signature tests, and the keys
 # of the test authenticator of the route tests.
 rscrypto = { workspace = true, features = ["ecdsa-p256", "ed25519", "ml-dsa", "mldsa65-ed25519", "sha2"] }

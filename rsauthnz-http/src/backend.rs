@@ -18,6 +18,7 @@ use rsauthnz::session::assertion::{Checked, Keys};
 use rsauthnz::store::driver::Stamp;
 use rsauthnz::time::Reading;
 use rsauthnz::transition::{OperationId, Recovery};
+use rsauthnz_policy::{Change, Tuple};
 use rscrypto::ChaCha20Rng;
 
 use crate::routes::backend::limits;
@@ -45,10 +46,11 @@ type Answer = Pin<Box<dyn Future<Output = Option<Response<Vec<u8>>>> + Send>>;
 /// - [`Self::hold`], [`Self::capture`], [`Self::void`], and [`Self::hold_outcome`] hold and settle the cost of an
 ///   operation of an agent, whose effect commits in the store of the application
 ///   ([`Auth::hold`](rsauthnz::auth::Auth::hold)).
+/// - [`Self::change`] changes a relation of a stored policy ([`change`](rsauthnz_policy::change)), such as the owner of a
+///   new document.
 ///
-/// A call goes to `POST /backend` of the route set, with the workload credential of the application and a proof of its key
-/// that serves only that call. A call for an agent carries the request of the agent, so a backend cannot use a grant with
-/// no request of its agent.
+/// A call goes to `POST /backend` of the route set, with a proof of the key of the application that serves only that call.
+/// A call for an agent carries the request of the agent, so a backend cannot use a grant with no request of its agent.
 ///
 /// Each error is the [`Problem`] of the `Auth`, so `?` in a handler gives the same response as in its process.
 /// [`ProblemKind::Backend`] is the one that the application corrects itself: its credential, its key, or its clock.
@@ -63,16 +65,16 @@ type Answer = Pin<Box<dyn Future<Output = Option<Response<Vec<u8>>>> + Send>>;
 /// use rsauthnz::{auth, random};
 /// use rsauthnz_http::{Backend, Problem, Site};
 ///
-/// /// The backend of `app.example`, with its workload credential and the key of the credential in `custody`.
+/// /// The backend of `app.example`, with its key `key` in `custody`. The site knows the fingerprint of the key.
 /// fn connect(
 ///     client: HttpClient,
 ///     custody: Arc<dyn Custody>,
-///     identity: (Vec<u8>, Handle),
+///     key: Handle,
 ///     clock: fn() -> Reading,
 /// ) -> Result<Backend, rsauthnz_http::Error> {
 ///     let site = Site::new("https://app.example")?;
 ///     let post = move |body| client.post("https://auth.example/backend", "application/cbor", body);
-///     Ok(Backend::new(site, auth::audience(), custody, identity, clock, random::system, post))
+///     Ok(Backend::new(site, auth::audience(), custody, key, clock, random::system, post))
 /// }
 ///
 /// /// A route that an agent calls with a signed request.
@@ -100,7 +102,7 @@ pub struct Backend {
 }
 
 struct State {
-    /// The workload credential, and the handle of its `cnf` key.
+    /// The public key of the backend or its workload credential, and the handle of the key.
     identity: Arc<(Vec<u8>, Handle)>,
     keys: Option<Keys>,
     /// The latest time from which the next request for the keys can start.
@@ -119,11 +121,11 @@ pub struct Caller {
 }
 
 impl Backend {
-    /// The backend of `site`. `identity` is its workload credential, and the handle of the `cnf` key of the credential in
-    /// `custody`: an ML-DSA-65 + ECDSA P-256 key. The workload authority of the `Auth`
-    /// ([`Builder::workloads`](rsauthnz::auth::Builder::workloads)) issues the credential for `audience`, the assertion
-    /// audience of the `Auth` ([`auth::audience`](rsauthnz::auth::audience) by default). `clock` is the clock of the
-    /// host, and `random` gives a new generator for each signature, such as `rsauthnz::random::system`.
+    /// The backend of `site`. `key` is its key in `custody`, an ML-DSA-65 + ECDSA P-256 key, and the `Auth` knows the
+    /// [fingerprint](Handle::fingerprint) of it ([`Builder::backend`](rsauthnz::auth::Builder::backend)). A backend with a
+    /// workload credential calls [`Self::renew`] before its first call. `audience` is the assertion audience of the `Auth`
+    /// ([`auth::audience`](rsauthnz::auth::audience) by default). `clock` is the clock of the host, and `random` gives a
+    /// new generator for each signature, such as `rsauthnz::random::system`.
     ///
     /// `post` sends a body to `POST /backend` of the `Auth` over TLS, as `application/cbor`. It gives the complete
     /// response, or `None` when none came within the time and the size that the host permits. It sends each body one time.
@@ -133,7 +135,7 @@ impl Backend {
         site: Site,
         audience: Id<Audience>,
         custody: Arc<dyn Custody>,
-        identity: (Vec<u8>, Handle),
+        key: Handle,
         clock: impl Fn() -> Reading + Send + Sync + 'static,
         random: impl Fn() -> ChaCha20Rng + Send + Sync + 'static,
         post: F,
@@ -150,15 +152,16 @@ impl Backend {
             random: Box::new(random),
             post: Box::new(move |body| Box::pin(post(body))),
             state: Mutex::new(State {
-                identity: Arc::new(identity),
+                identity: Arc::new((key.public_key(), key)),
                 keys: None,
                 retry_at: Duration::ZERO,
             }),
         }
     }
 
-    /// Takes the next workload credential, with the handle of its `cnf` key, after a renewal or a rotation of the
-    /// workload. Each later call uses it.
+    /// Takes the first or the next workload credential for the audience of the backend, with the handle of its `cnf` key,
+    /// from the workload authority of the `Auth` ([`Builder::workloads`](rsauthnz::auth::Builder::workloads)). Each later
+    /// call uses it.
     ///
     /// Cost class: [`Parse`](rsauthnz::limits::Class::Parse).
     pub fn renew(&self, credential: Vec<u8>, handle: Handle) {
@@ -347,6 +350,37 @@ impl Backend {
         self.settled(operation, call).await
     }
 
+    /// Commits `change` of a stored policy, with this backend as its actor ([`change`](rsauthnz_policy::change)). The `Auth`
+    /// refuses a relation that it does not let this backend change
+    /// ([`Builder::backend`](rsauthnz::auth::Builder::backend)), and each change of the rules.
+    ///
+    /// Cost class: [`External`](rsauthnz::limits::Class::External). One call.
+    ///
+    /// # Errors
+    ///
+    /// [`ProblemKind::Backend`] for a change that the backend cannot make, and the errors of
+    /// [`change`](rsauthnz_policy::change). [`Recovery::Lookup`] for no complete answer: make the same change again, which
+    /// commits it at most once.
+    pub async fn change(&self, change: Change<'_>) -> Result<(), Problem> {
+        let call = match change {
+            Change::Rules(_) => return Err(ProblemKind::Backend.into()),
+            Change::Tuple(tuple, end) => {
+                let mut call = related("relate", tuple);
+                call.push(end.map_or(Value::Null, |end| Value::Unsigned(end.as_secs())));
+                call
+            }
+            Change::Remove(tuple) => related("unrelate", tuple),
+            Change::Link { from, relation, to } => vec![
+                Value::Text("link"),
+                from.to_cbor(),
+                Value::Text(relation.name()),
+                Value::Array(to.iter().map(Id::to_cbor).collect()),
+            ],
+        };
+        self.call(call, UNKNOWN, |answer| matches!(answer, Value::Null).then_some(()))
+            .await
+    }
+
     /// The hold of `operation` in the answer to `call`, or `None` for no hold.
     async fn settled(&self, operation: &OperationId, call: Vec<Value<'_>>) -> Result<Option<Hold>, Problem> {
         let read = |hold: &Value<'_>| match hold {
@@ -446,6 +480,16 @@ fn forward<'a, B>(
         Value::Array(headers.collect()),
         Value::Bytes(digest),
         Value::Array(permissions.collect()),
+    ]
+}
+
+/// The first members of the call `name` for a change of `tuple`.
+fn related<'a>(name: &'a str, tuple: Tuple<'a>) -> Vec<Value<'a>> {
+    vec![
+        Value::Text(name),
+        tuple.resource.to_cbor(),
+        Value::Text(tuple.relation.name()),
+        tuple.principal.to_cbor(),
     ]
 }
 

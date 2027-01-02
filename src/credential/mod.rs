@@ -1169,6 +1169,31 @@ pub(crate) fn check_proof(
     Ok(issued)
 }
 
+/// Checks the proof `proof` of a key that the verifier registered, with no credential: `key` is the key of the bytes
+/// `public`, and the proof binds these bytes in place of a credential. Its `iat` is in the DPoP window at `now`, as for
+/// [`Verified::fresh_possession`].
+///
+/// Cost class: [`Verify`](crate::limits::Class::Verify).
+///
+/// # Errors
+///
+/// [`Error::Stale`] for an `iat` outside the window, [`cose::Error::Time`] for a clock with no bound, and the errors of
+/// [`check_proof`].
+pub(crate) fn check_registered(
+    key: &TrustedKey,
+    public: &[u8],
+    audience: &Id<Audience>,
+    proof: &[u8],
+    challenge: &[u8],
+    now: Reading,
+    limits: Limits,
+) -> Result<(), Error> {
+    let budget = &mut SignatureBudget::new(&limits);
+    let issued = check_proof(key, public, &audience.to_string(), proof, challenge, limits, budget)?;
+    let latest = now.latest().map_err(cose::Error::Time)?;
+    dpop::fresh(issued, latest).ok_or(Error::Stale)
+}
+
 /// The trusted key of `key`, the composite ML-DSA-65 + ECDSA P-256 key that a request presents, after the check of its
 /// proof `proof` ([`check_proof`]) with a budget of `limits`. A key whose COSE Key Thumbprint is not `holder` refuses
 /// before the signature check.
@@ -1188,12 +1213,7 @@ pub(crate) fn check_holder(
     challenge: &[u8],
     limits: Limits,
 ) -> Result<TrustedKey, Error> {
-    let key = CoseKey {
-        kid: None,
-        alg: None,
-        public: PublicKey::MlDsa65EcdsaP256(key),
-    };
-    let key = TrustedKey::new(Algorithm::MlDsa65EcdsaP256, &key)?;
+    let key = TrustedKey::composite(key)?;
     (key.kid() == holder).ok_or(cose::Error::KeyId)?;
     let budget = &mut SignatureBudget::new(&limits);
     check_proof(&key, artifact, audience, proof, challenge, limits, budget)?;

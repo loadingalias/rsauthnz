@@ -4,14 +4,16 @@
 use core::time::Duration;
 
 use http::Request;
+use rsauthnz::auth::Backend;
 use rsauthnz::authz::Granted;
 use rsauthnz::cbor::{self, Value};
 use rsauthnz::grant::{self, Hold};
-use rsauthnz::id::{Action, Id, Kind, Resource};
+use rsauthnz::id::{Action, Id, Kind, Principal, Resource};
 use rsauthnz::limits::Limits;
 use rsauthnz::session;
 use rsauthnz::store::{Journal, Store};
 use rsauthnz::transition::{OperationId, Recover as _, Recovery};
+use rsauthnz_policy::{By, Change, Relation, Tuple, change};
 
 use super::cli::output;
 use super::{Answer, Routes};
@@ -87,9 +89,9 @@ fn caller(scope: &Granted) -> Answer {
 }
 
 impl<S: Store + Journal + Clone> Routes<S> {
-    /// A call of a backend of the application. The body is the CBOR array `[credential, proof, call]`: the workload
-    /// credential of the backend, its proof over [`call_challenge`](rsauthnz::auth::call_challenge) of `call`, and
-    /// `call`, the CBOR form of one array:
+    /// A call of a backend of the application. The body is the CBOR array `[credential, proof, call]`: the public key or
+    /// the workload credential of the backend, its proof over [`call_challenge`](rsauthnz::auth::call_challenge) of
+    /// `call` ([`Auth::backend`](rsauthnz::auth::Auth::backend)), and `call`, the CBOR form of one array:
     ///
     /// - `["keys"]`: the assertion keys ([`Keys::to_bytes`](rsauthnz::session::assertion::Keys::to_bytes)).
     /// - `["agent", method, target, headers, digest, permissions]`: the signed request of an agent as the backend
@@ -102,17 +104,21 @@ impl<S: Store + Journal + Clone> Routes<S> {
     ///   ([`Auth::execute`](rsauthnz::auth::Auth::execute)). It gives whether this call committed it.
     /// - `["hold", …, operation, form, deadline]` after the same members: the hold of the operation until `deadline`
     ///   seconds after now ([`Auth::hold`](rsauthnz::auth::Auth::hold)).
-    /// - `["capture", operation]`, `["void", operation, refusal]`, and `["hold_outcome", operation]`.
+    /// - `["capture", operation]`, `["void", operation, refusal]`, and `["hold_outcome", operation]`. These and `hold` give
+    ///   the hold ([`Hold::to_cbor`]), or null for a void or a lookup of no hold.
+    /// - `["relate", resource, relation, principal, end]`, `["unrelate", resource, relation, principal]`, and `["link",
+    ///   resource, relation, resources]`: a change of a stored policy ([`change`]), with the end in seconds since the Unix
+    ///   epoch or null. Each one gives null.
     ///
-    /// The last four calls give the hold ([`Hold::to_cbor`]), or null for a void or a lookup of no hold.
-    /// [`Refusal::Backend`] refuses the call, the credential, or the proof of the backend.
+    /// [`Refusal::Backend`] refuses the call, the credential, or the proof of the backend, and a relation that the site
+    /// does not let it change.
     pub(super) async fn backend<B: AsRef<[u8]>>(&self, request: &Request<B>) -> Answer {
         let body = items(machine_cbor(request, BACKEND_BYTES_MAX)?)?;
         let [Value::Bytes(credential), Value::Bytes(proof), Value::Bytes(call)] = body.as_slice() else {
             return Err(refuse());
         };
         let checked = self.auth.backend(credential, proof, call).await;
-        checked.map_err(|error| {
+        let backend = checked.map_err(|error| {
             let kind = match error.recovery() {
                 Recovery::Wait => ProblemKind::Recovery(Recovery::Wait),
                 _ => ProblemKind::Refusal(Refusal::Backend),
@@ -160,8 +166,49 @@ impl<S: Store + Journal + Clone> Routes<S> {
                 self.auth.void(&operation(held)?, refusal).await?
             }
             [Value::Text("hold_outcome"), held] => self.auth.hold_outcome(&operation(held)?).await?,
+            [
+                Value::Text(name @ ("relate" | "unrelate")),
+                resource,
+                Value::Text(relation),
+                principal,
+                end @ ..,
+            ] => {
+                let (resource, relation) = (id(resource)?, writable(&backend, relation)?);
+                let principal = Principal::from_cbor(principal).map_err(|_| refuse())?;
+                let tuple = Tuple {
+                    resource: &resource,
+                    relation: &relation,
+                    principal: &principal,
+                };
+                let asked = match (*name, end) {
+                    ("relate", [Value::Null]) => Change::Tuple(tuple, None),
+                    ("relate", [Value::Unsigned(end)]) => Change::Tuple(tuple, Some(Duration::from_secs(*end))),
+                    ("unrelate", []) => Change::Remove(tuple),
+                    _ => return Err(refuse()),
+                };
+                return self.change(&backend, asked).await;
+            }
+            [Value::Text("link"), from, Value::Text(relation), Value::Array(to)] => {
+                let (from, relation) = (id(from)?, writable(&backend, relation)?);
+                let to = to.iter().map(id).collect::<Result<Vec<_>, _>>()?;
+                let (from, relation, to) = (&from, &relation, to.as_slice());
+                return self.change(&backend, Change::Link { from, relation, to }).await;
+            }
             _ => return Err(refuse()),
         };
         output(&hold.as_ref().map_or(Value::Null, Hold::to_cbor))
     }
+
+    /// Commits `asked` for `backend`, which can change its relation.
+    async fn change(&self, backend: &Backend, asked: Change<'_>) -> Answer {
+        change(&self.auth, By::Host(&backend.principal), asked).await?;
+        output(&Value::Null)
+    }
+}
+
+/// The relation `name`, if the site lets `backend` change it.
+fn writable(backend: &Backend, name: &str) -> Result<Relation, Problem> {
+    let relation = Relation::new(name).map_err(|_| refuse())?;
+    backend.actions.contains(relation.guard()).ok_or_else(refuse)?;
+    Ok(relation)
 }

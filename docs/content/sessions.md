@@ -72,7 +72,7 @@ const orders = await asserted(() => fetch("/app/orders"));
 gets a new assertion and sends the request one more time. It never repeats a request whose response is lost.
 
 - **Lifetime.** `Builder::assertions(audience, lifetime)` sets another lifetime, of at most 300 seconds.
-- **Another process.** A backend in another process [gets the keys with its own credential](backend.md#check-the-request-of-a-browser).
+- **Another process.** A backend in another process [gets the keys from your `Auth`](backend.md#check-the-request-of-a-browser).
 - **Another host.** For a backend at `api.app.example`, give `routes.with_site(…)` a site with
   `with_assertion_domain("app.example")`. Then every host under this domain receives the assertion, so you must trust each one.
   The session cookie stays on the host of the sign-in.

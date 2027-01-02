@@ -306,6 +306,17 @@ impl TrustedKey {
         })
     }
 
+    /// The trusted key of `public`, a composite ML-DSA-65 + ECDSA P-256 key that a request presents.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Malformed`] if the P-256 point is not on the curve.
+    pub(crate) fn composite(public: &[u8; 2017]) -> Result<Self, Error> {
+        let public = PublicKey::MlDsa65EcdsaP256(public);
+        let (kid, alg) = (None, None);
+        Self::new(Algorithm::MlDsa65EcdsaP256, &Key { kid, alg, public })
+    }
+
     /// The algorithm of the key.
     #[must_use]
     pub const fn algorithm(&self) -> Algorithm {

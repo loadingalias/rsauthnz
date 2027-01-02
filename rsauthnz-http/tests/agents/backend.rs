@@ -10,10 +10,12 @@ use rsauthnz::id::Audience;
 use rsauthnz::transition::{Cause, Recovery};
 use rsauthnz_http::routes::BACKEND_BYTES_MAX;
 use rsauthnz_http::{Backend, Caller, Refusal};
+use rsauthnz_policy::{Change, Rules, Tuple};
 
 use super::approvals::{PERMISSIONS, THRESHOLD, publish_type, published};
 use super::custody::{Remote, Service};
 use super::holds::{Shop, operation, refusal};
+use super::policy::relation;
 use super::*;
 
 mod authority;
@@ -102,11 +104,12 @@ impl World {
             rsauthnz_http::Site::new(ORIGIN).expect("a site"),
             auth::audience(),
             Arc::clone(&self.custody) as Arc<dyn Custody>,
-            (self.credential.clone(), self.key.clone()),
+            self.key.clone(),
             ahead,
             || ChaCha20Rng::from_seed([4; 32]),
             send,
         );
+        backend.renew(self.credential.clone(), self.key.clone());
         (backend, link)
     }
 
@@ -238,6 +241,167 @@ fn the_route_refuses_each_call_that_no_registered_backend_proves() {
     }
     let long = post(routes, vec![0; BACKEND_BYTES_MAX + 1]);
     assert_eq!(long.status(), StatusCode::PAYLOAD_TOO_LARGE);
+}
+
+/// The body of the call `call` of a backend with the key `key`, with the proof of `signer` over `proved` at `time`.
+fn keyed(key: &AgentKey, signer: &AgentKey, proved: &[u8], call: &[u8], time: Reading) -> Vec<u8> {
+    let challenge = auth::call_challenge(proved);
+    let draft = ProofDraft::new(&signer.trusted(), &key.public, &auth::audience(), &challenge, time);
+    let draft = draft.expect("a proof draft");
+    let signature = signer.sign(&draft.to_be_signed());
+    let proof = draft.finish(&signature, &mut SignatureBudget::new(&Limits::default()));
+    let proof = proof.expect("a proof");
+    form(vec![
+        Value::Bytes(&key.public),
+        Value::Bytes(&proof),
+        Value::Bytes(call),
+    ])
+}
+
+/// Contract: a site with no workload authority knows a backend by the fingerprint of its key. A proof of that key serves
+/// only the call that it covers, for 60 seconds. Another key refuses, also when it presents the key of the backend. The
+/// build refuses a text that is no fingerprint, and a second backend with the name or the key of the first one.
+#[test]
+fn a_backend_proves_each_call_with_the_key_that_its_site_knows() {
+    let (shop, other) = (AgentKey::new(9), AgentKey::new(8));
+    let [known, second] = [&shop, &other].map(|key| base64url(key.trusted().kid()));
+    let site = Site::with("backend-key", |build| {
+        build.backend(id("acme:shop"), &known, Vec::new())
+    });
+    let now = site.now();
+    let at = |time| Reading::new(time, now.bound(), ReadingSource::Caller);
+    let ago = |seconds| at(now.estimate().saturating_sub(Duration::from_secs(seconds)));
+    let [keys, outcome] = [
+        vec![Value::Text("keys")],
+        vec![Value::Text("hold_outcome"), Value::Bytes(b"release-1")],
+    ]
+    .map(form);
+    for (case, status, body) in [
+        ("the keys", StatusCode::OK, keyed(&shop, &shop, &keys, &keys, now)),
+        (
+            "the next call",
+            StatusCode::OK,
+            keyed(&shop, &shop, &outcome, &outcome, ago(59)),
+        ),
+        (
+            "a proof of another call",
+            StatusCode::BAD_REQUEST,
+            keyed(&shop, &shop, &keys, &outcome, now),
+        ),
+        (
+            "a proof of another key",
+            StatusCode::BAD_REQUEST,
+            keyed(&shop, &other, &keys, &keys, now),
+        ),
+        (
+            "a key that the site does not know",
+            StatusCode::BAD_REQUEST,
+            keyed(&other, &other, &keys, &keys, now),
+        ),
+        (
+            "a stale proof",
+            StatusCode::BAD_REQUEST,
+            keyed(&shop, &shop, &keys, &keys, ago(121)),
+        ),
+    ] {
+        assert_eq!(post(&site.routes, body).status(), status, "{case}");
+    }
+
+    for (case, name, fingerprint) in [
+        ("no fingerprint", "acme:mail", &base64url(&[7; 31])),
+        ("the key of the shop", "acme:mail", &known),
+        ("the name of the shop", "acme:shop", &second),
+    ] {
+        let custody = FileCustody::open(&site.dir, Isolation::User).expect("the custody of the site");
+        let build = Auth::builder(ORIGIN, "Example").backend(id("acme:shop"), &known, Vec::new());
+        let build = build.backend(id(name), fingerprint, Vec::new());
+        let built = ready(build.build(site.routes.auth().store(), &custody, clock(&site.seconds)));
+        assert!(matches!(built, Err(auth::Error::Workload)), "{case}");
+    }
+}
+
+/// Contract: a backend changes only the relations that its site names for it, so a stolen key makes no administrator. A
+/// person has an action from the commit of a tuple or a link to its removal or its end, and a repeated change commits
+/// nothing. No backend changes the rules, and a backend with a workload credential changes no relation.
+#[test]
+fn a_backend_changes_only_the_relations_that_its_site_names() {
+    let (mut held, name) = (None, "backend-relations");
+    let site = Site::with(name, |build| {
+        let custody = FileCustody::open(directory(name), Isolation::User).expect("the custody of the site");
+        let mut random = ChaCha20Rng::from_seed([3; 32]);
+        let key = ready(custody.key(KeyId::from_bytes([3; 16]), Algorithm::MlDsa65EcdsaP256, &mut random));
+        let key = key.expect("the key of the backend");
+        let actions = ["viewer", "parent"].map(|name| relation(name).guard().clone());
+        let build = policy::stored(build).backend(id("acme:shop"), &key.fingerprint(), actions.into());
+        held = Some((custody, key));
+        build
+    });
+    let ((custody, key), routes) = (held.expect("the key"), site.routes.clone());
+    let backend = Backend::new(
+        rsauthnz_http::Site::new(ORIGIN).expect("a site"),
+        auth::audience(),
+        Arc::new(custody),
+        key,
+        clock(&site.seconds),
+        || ChaCha20Rng::from_seed([4; 32]),
+        move |body| core::future::ready(Some(post(&routes, body))),
+    );
+    site.changed(Change::Rules(&Rules::new(policy::rules()).expect("the rules")));
+    let (browser, _) = site.signed_in("alice", &Passkey::new(Algorithm::Ed25519, -8, 1));
+    let alice = site.person(&browser);
+    let reads = || site.scope(&browser, "test:doc.read", "test:doc-1").is_ok();
+    let change = |change| kind(ready(backend.change(change)));
+
+    let (doc, folder, app) = (id("test:doc-1"), id("test:folder-1"), auth::invite_resource());
+    let (viewer, parent, admin) = (relation("viewer"), relation("parent"), relation("admin"));
+    let views = |resource| Tuple {
+        resource,
+        relation: &viewer,
+        principal: &alice,
+    };
+    let to = [folder.clone()];
+    let link = |to| Change::Link {
+        from: &doc,
+        relation: &parent,
+        to,
+    };
+    assert!(!reads());
+    for repeated in [Change::Tuple(views(&doc), None); 2] {
+        change(repeated).expect("the tuple");
+        assert!(reads());
+    }
+    change(Change::Remove(views(&doc))).expect("the removal");
+    assert!(!reads());
+
+    let end = site.now().estimate() + Duration::from_secs(30);
+    change(Change::Tuple(views(&folder), Some(end))).expect("the tuple of the folder");
+    assert!(!reads());
+    change(link(&to)).expect("the link");
+    assert!(reads());
+    change(link(&[])).expect("the removal of the link");
+    assert!(!reads());
+    change(link(&to)).expect("the link");
+    site.advance(40);
+    assert!(!reads(), "the end of the tuple");
+
+    let administrator = Tuple {
+        resource: &app,
+        relation: &admin,
+        principal: &alice,
+    };
+    let refused = Err(ProblemKind::Backend);
+    assert_eq!(change(Change::Tuple(administrator, None)), refused);
+    site.scope(&browser, "rsauthnz.policy:rules.change", "rsauthnz:site")
+        .unwrap_err();
+    let every = Rules::new(Vec::new()).expect("the rules");
+    assert_eq!(change(Change::Rules(&every)), refused);
+
+    let world = World::new("backend-credential");
+    let (credentialed, _) = world.backend();
+    assert_eq!(
+        kind(ready(credentialed.change(Change::Tuple(views(&doc), None)))),
+        refused
+    );
 }
 
 /// Contract: a backend holds, captures, voids, and looks up the cost of an operation, and gets the hold of its `Auth`.

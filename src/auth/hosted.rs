@@ -10,15 +10,17 @@ use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::fmt;
 use core::pin::Pin;
-use std::sync::{PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::sync::{OnceLock, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use super::{Auth, Error};
 use crate::agent::{self, Bootstrap, KEY_BYTES, Platform, Workload};
 use crate::authz::{self, Checked, Stated};
+use crate::cose::{self, TrustedKey};
+use crate::credential;
 use crate::evidence::Evidence;
 use crate::id::{Action, Audience, Authority, Id, Principal, Resource};
 use crate::jose;
-use crate::limits::SignatureBudget;
+use crate::limits::{Limits, SignatureBudget};
 use crate::store::{Journal, Store};
 use crate::time::Reading;
 use crate::trust::{self, Refresh, Ticket, Trust};
@@ -113,6 +115,48 @@ pub(super) struct Workloads {
     pub(super) audience: Id<Audience>,
 }
 
+/// A backend that proves each call with its own key ([`Builder::backend`](super::Builder::backend)).
+#[derive(Debug)]
+pub(super) struct Registered {
+    pub(super) backend: Backend,
+    /// The COSE Key Thumbprint of the key.
+    pub(super) thumbprint: [u8; 32],
+    /// The key of the first call. Each later call uses it, because a new one prepares its tables again.
+    pub(super) key: OnceLock<TrustedKey>,
+}
+
+impl Registered {
+    /// Checks the proof `proof` by the key `key`, which has the thumbprint of this backend, for `call` and `audience`.
+    fn check(
+        &self,
+        key: &[u8; KEY_BYTES],
+        audience: &Id<Audience>,
+        proof: &[u8],
+        call: &[u8],
+        now: Reading,
+        limits: Limits,
+    ) -> Result<(), credential::Error> {
+        let trusted = match self.key.get() {
+            Some(trusted) => trusted,
+            None => {
+                let trusted = TrustedKey::composite(key)?;
+                self.key.get_or_init(|| trusted)
+            }
+        };
+        credential::check_registered(trusted, key, audience, proof, &call_challenge(call), now, limits)
+    }
+}
+
+/// A backend of the application in another process, whose call passed its check ([`Auth::backend`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Backend {
+    /// Its identity, which the audit names as the actor of its changes.
+    pub principal: Principal,
+    /// The actions that it can do with no request of a person or of an agent, such as the change of one relation. A
+    /// backend with a workload credential has none.
+    pub actions: Vec<Id<Action>>,
+}
+
 /// The challenge of the proof of a backend for the call `call` ([`Auth::backend`]): the SHA-256 digest of
 /// `"rsauthnz.backend.call.1"` and `call`, so a proof serves only that call.
 ///
@@ -123,29 +167,47 @@ pub fn call_challenge(call: &[u8]) -> [u8; 32] {
 }
 
 impl<S: Store + Journal + Clone> Auth<S> {
-    /// Checks the call `call` of a backend of the application in another process. The backend gives its workload
-    /// credential `credential` for the assertion audience ([`Builder::assertions`](super::Builder::assertions)) from the
-    /// workload authority ([`Builder::workloads`](super::Builder::workloads)). It also gives a proof `proof` by the `cnf`
-    /// key of the credential over [`call_challenge`] of `call`, whose `iat` is in the window of a DPoP proof. So give the
-    /// exact bytes that the backend sent, with each value that the call uses. A fresh snapshot of the authority must
-    /// admit the credential, so a revocation ends the access of the backend at the next snapshot. The request that finds
-    /// the snapshot due fetches it first.
+    /// Checks the call `call` of a backend of the application in another process, and gives the backend. `credential` is
+    /// one of two:
+    ///
+    /// - The public key of a backend that the site knows by its fingerprint ([`Builder::backend`](super::Builder::backend)).
+    /// - A workload credential for the assertion audience ([`Builder::assertions`](super::Builder::assertions)) from the
+    ///   workload authority ([`Builder::workloads`](super::Builder::workloads)). A fresh snapshot of the authority must
+    ///   admit it, so a revocation ends the access of the backend at the next snapshot. The request that finds the
+    ///   snapshot due fetches it first.
+    ///
+    /// `proof` is the proof by that key, or by the `cnf` key of the credential, over [`call_challenge`] of `call`. Its `iat`
+    /// is in the window of a DPoP proof. So give the exact bytes that the backend sent, with each value that the call
+    /// uses.
     ///
     /// Cost class: [`Verify`](crate::limits::Class::Verify). The signature checks of the credential and of the proof.
     /// No store read.
     ///
     /// # Errors
     ///
-    /// [`Error::Workload`] for an `Auth` with no workload authority, for an issuer that the snapshot does not hold or
-    /// that has no assertion audience, and for a credential that the snapshot does not admit. [`Error::Trust`] while no
-    /// fresh snapshot serves. [`Error::Credential`] for each refusal of the credential or the proof, such as a
-    /// credential of another audience or a [`Stale`](crate::credential::Error::Stale) proof.
+    /// [`Error::Workload`] for a key that the site does not know, for an `Auth` with no workload authority, for an issuer
+    /// that the snapshot does not hold or that has no assertion audience, and for a credential that the snapshot does not
+    /// admit. [`Error::Trust`] while no fresh snapshot serves. [`Error::Credential`] for each refusal of the credential or
+    /// the proof, such as a credential of another audience or a [`Stale`](crate::credential::Error::Stale) proof.
     pub async fn backend(
         &self,
         credential: &[u8],
         proof: &[u8],
         call: &[u8],
-    ) -> Result<(), Error<<S as Store>::Error>> {
+    ) -> Result<Backend, Error<<S as Store>::Error>> {
+        let assertions = self.inner.sessions.assertions.as_ref();
+        let assertions = assertions.expect("the short path configures its assertion issuer");
+        let limits = self.inner.limits;
+        // A credential has a longer signature than this key.
+        if let Ok(key) = credential.try_into() {
+            let thumbprint = cose::fingerprint(key);
+            let mut known = self.inner.backends.iter();
+            let known = known
+                .find(|known| known.thumbprint == thumbprint)
+                .ok_or(Error::Workload)?;
+            known.check(key, assertions.audience(), proof, call, self.now(), limits)?;
+            return Ok(known.backend.clone());
+        }
         let workloads = self.inner.workloads.as_deref().ok_or(Error::Workload)?;
         let refreshed = workloads.trust.refresh(Trust::refresh, || self.now()).await;
         let now = self.now();
@@ -153,17 +215,17 @@ impl<S: Store + Journal + Clone> Auth<S> {
         let view = trust
             .view(now)
             .map_err(|error| Error::Trust(refreshed.err().unwrap_or(error)))?;
-        let assertions = self.inner.sessions.assertions.as_ref();
-        let assertions = assertions.expect("the short path configures its assertion issuer");
         let issuer = view.issuer(&workloads.issuer).ok_or(Error::Workload)?;
-        let limits = self.inner.limits;
         let profile = issuer.profile(assertions.audience(), limits);
         let profile = profile.map_err(|_| Error::Workload)?;
         let verified = profile.verify(credential, now, &mut SignatureBudget::new(&limits))?;
         view.admits(&verified).map_err(|_| Error::Workload)?;
         let budget = &mut SignatureBudget::new(&limits);
-        verified.fresh_possession(proof, &call_challenge(call), now, budget)?;
-        Ok(())
+        let evidence = verified.fresh_possession(proof, &call_challenge(call), now, budget)?;
+        Ok(Backend {
+            principal: evidence.subject().clone(),
+            actions: Vec::new(),
+        })
     }
 
     /// Whether `secret` is the secret of an enforcement point of the site

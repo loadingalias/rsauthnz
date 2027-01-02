@@ -108,7 +108,9 @@ guides! {
         use rsauthnz_http::Site;
         struct Http;
         impl Http { fn post(&self, _: &str, _: &str, _: Vec<u8>) -> Ready<Option<http::Response<Vec<u8>>>> { any() } }
+        const FINGERPRINT: &str = "";
         let client = Http;
+        let (document, owner, person): (Id<Resource>, Relation, Principal) = any();
     }
     #[cfg(feature = "tokio")] bearer_bridge { use rsauthnz::bridge::Format; }
     certificates {

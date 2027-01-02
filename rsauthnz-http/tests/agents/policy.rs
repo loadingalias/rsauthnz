@@ -91,7 +91,12 @@ impl Site {
     }
 
     /// The check of the session of `browser` for `action` on `resource` in this process.
-    fn scope(&self, browser: &Browser, action: &str, resource: &str) -> Result<Checked, auth::Error<memory::Error>> {
+    pub(super) fn scope(
+        &self,
+        browser: &Browser,
+        action: &str,
+        resource: &str,
+    ) -> Result<Checked, auth::Error<memory::Error>> {
         let access = access(self, browser);
         ready(
             self.routes

@@ -549,6 +549,13 @@ pub(crate) fn digest_text(digest: &[u8; 32]) -> String {
     core::str::from_utf8(text).expect("base64url is ASCII").into()
 }
 
+/// The digest of the base64url text `text` ([`digest_text`]), or `None` for another text.
+pub(crate) fn digest_from_text(text: &str) -> Option<[u8; 32]> {
+    let mut digest = [0; 32];
+    let decoded = Url.decode(text.as_bytes(), &mut digest).ok()?.len();
+    (decoded == digest.len()).then_some(digest)
+}
+
 /// A new secret from `random`, the base64url text of 32 random bytes, and the SHA-256 digest of the text. The encoding
 /// has data-independent timing.
 pub(crate) fn secret_text(random: &mut ChaCha20Rng) -> Result<(SecretString, [u8; 32]), DitUnknown> {

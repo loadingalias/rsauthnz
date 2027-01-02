@@ -9,27 +9,46 @@ client. Each method has the name and the result of its operation in the process 
 | `agent`, `agent_limited` | Check the request of an agent | One for each request |
 | `execute` | Charge the cost of an operation of an agent, and consume its approval | One for each call |
 | `hold`, `capture`, `void`, `hold_outcome` | Hold and settle that cost for an effect in your database | One for each call |
+| `change` | Change a relation of a [stored policy](policy.md), such as the owner of a new document | One for each call |
 
 A call for an agent carries the request of the agent, with its signature or its [short secret](short-secret.md). So a backend
 cannot use a grant with no request of its agent.
 
 ## Connect the backend
 
-1. At the `Auth`, trust your workload authority with `Builder::workloads(trust, issuer, audience, fetch)`
-   ([Verify with a snapshot](trust-snapshots.md#verify-with-a-snapshot)). The route set then serves `POST /backend`.
-2. Give the backend a workload credential for the audience `rsauthnz:site`, with its key in [custody](custody.md)
-   ([Issue and manage workload credentials](workload.md)).
-3. Make the client:
+1. At the backend, make its key in [custody](custody.md), and print the fingerprint of the key:
+
+   ```rust
+   let key = custody.key(KeyId::from_bytes(*b"shop.backend.key"), Algorithm::default(), &mut random).await?;
+   println!("{}", key.fingerprint());
+   ```
+
+2. At the `Auth`, name the backend and its fingerprint. The list has each relation that the backend can change:
+
+   ```rust
+   let owner = Relation::new("owner")?;
+   let builder = builder.backend(Id::new("acme", "shop")?, FINGERPRINT, vec![owner.guard().clone()]);
+   ```
+
+3. At the backend, make the client:
 
    ```rust
    let site = Site::new("https://app.example")?;
    let post = move |body| client.post("https://auth.example/backend", "application/cbor", body);
-   let backend = Backend::new(site, auth::audience(), custody, (credential, handle), clock, random::system, post);
+   let backend = Backend::new(site, auth::audience(), custody, key, clock, random::system, post);
    ```
 
    `post` is the HTTPS client of your host. It sends each body one time, and gives `None` when no complete response came. Keep
    the bodies out of your logs.
-4. Call `backend.renew(credential, handle)` after each renewal of the workload credential.
+
+To end the access of a backend, remove its line and start the `Auth` again. For a backend that gets its identity from a
+[workload authority](workload.md), use a credential in place of the fingerprint. Then a revocation ends its access with no
+restart:
+
+1. At the `Auth`, trust the authority with `Builder::workloads(trust, issuer, audience, fetch)`
+   ([Verify with a snapshot](trust-snapshots.md#verify-with-a-snapshot)).
+2. Give the backend a credential for the audience `rsauthnz:site`. Call `backend.renew(credential, key)` before its first call,
+   and after each renewal. Such a backend changes no relation.
 
 When the backend serves another host than the `Auth`:
 
@@ -47,7 +66,7 @@ let checked = backend.assertion(request.headers()).await?;
 Call it before each effect. It gives the account and its verification with no store read. The client keeps the keys of the
 assertions in memory, and asks for the next ones by itself.
 
-A revocation of the backend stops the next keys. The keys that it holds serve until the end of their day. After a
+The end of the access of a backend stops the next keys. The keys that it holds serve until the end of their day. After a
 [new site secret](export.md#keys-that-stay-behind), make a new `Backend`.
 
 ## Check the request of an agent
@@ -104,6 +123,17 @@ committed the call:
 - After a `hold`, call `backend.hold_outcome(&id).await?`. With `None`, the hold can still arrive. Ask the agent for a new
   signed request and hold the same operation again, or commit your refusal and call `void`.
 
+## Change a relation
+
+```rust
+let tuple = Tuple { resource: &document, relation: &owner, principal: &person };
+backend.change(Change::Tuple(tuple, None)).await?;
+```
+
+The person then has each action that a [rule](policy.md) gives to the path `owner`. The `Auth` refuses a relation that is not in
+the list of the backend. Give no backend the relation of an administrator: a stolen key then makes one. After a lost answer,
+make the same change again.
+
 ## Answer a problem
 
 Each method gives a `Problem`, and `problem.response(&site)` is the answer to your caller. `ProblemKind::Backend` is the one that
@@ -127,6 +157,9 @@ The body is the array `[credential, proof, call]` of three byte strings, and `ca
 | `["capture", operation]` | The hold |
 | `["void", operation, refusal]` | The hold, or `null` |
 | `["hold_outcome", operation]` | The hold, or `null` |
+| `["relate", resource, relation, principal, end]` | `null` |
+| `["unrelate", resource, relation, principal]` | `null` |
+| `["link", resource, relation, resources]` | `null` |
 
 - Each array has the [deterministic encoding](parser-limits.md). An identifier is `[kind, namespace, value]`
   ([CBOR forms](vocabulary.md#cbor-forms)).
@@ -138,9 +171,11 @@ The body is the array `[credential, proof, call]` of three byte strings, and `ca
 - `revision` is `[clock, identity]`. A hold is `[operation, agent, owner, revision, policy, approver, cost, deadline,
   settlement]`. `policy` is `[authority, coordinate]`, and `cost` is `[unit, amount]`. `approver` and `cost` can be `null`.
   `settlement` is 0 for open, 1 for captured, and 2 for voided.
+- `relation` is the name of a relation. `end` is in seconds since the Unix epoch, or `null` for no end.
 
-`proof` is the [proof of possession](credential-format.md#prove-possession) of the credential. Its challenge is the SHA-256
-digest of the text `rsauthnz.backend.call.1` and the bytes of `call`.
+`credential` is the 2,017 bytes of the public key, or the workload credential. `proof` is the
+[proof of possession](credential-format.md#prove-possession) of these bytes. Its challenge is the SHA-256 digest of the text
+`rsauthnz.backend.call.1` and the bytes of `call`.
 
 A status `400` or `415` refuses the backend itself. `413` is a body over 64 KiB, and `503` means that nothing committed. Each
 other status is the [problem](problems.md) of the agent or of its operation.
