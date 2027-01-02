@@ -9,6 +9,10 @@
 //! - The text holds no character of the general category C (control, format, surrogate, private use, and unassigned,
 //!   with the noncharacters), no line separator (U+2028), and no paragraph separator (U+2029). The format characters
 //!   hold each bidirectional control.
+//! - The text holds no character that a page shows as nothing or as a blank: each code point with the property
+//!   `Default_Ignorable_Code_Point`, such as U+3164, and the blank Braille pattern (U+2800). Two texts that look the same
+//!   can else have another meaning. The one exception is a variation selector directly after a character that is not
+//!   ASCII, because it selects the form of that character, as in "❤️" or in a kanji of a family name.
 //! - The text is in the Stream-Safe Text Format of UAX #15: its NFKD form holds no run of more than
 //!   [`NON_STARTERS_MAX`] non-starters. A non-starter is a code point with a canonical combining class other than 0,
 //!   such as a combining accent. So each later normalization of the text, also NFKC, works in a fixed buffer.
@@ -40,8 +44,8 @@ pub const NON_STARTERS_MAX: usize = 30;
 /// The cause of a refused text.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
-    /// The text holds this character, which a page does not show: a character of the general category C, U+2028, or
-    /// U+2029.
+    /// The text holds this character, which a page does not show: a character of the general category C, U+2028, U+2029,
+    /// or one that shows nothing or a blank.
     Character(char),
     /// The text is not in NFC.
     Nfc,
@@ -73,14 +77,20 @@ impl core::error::Error for Error {}
 pub fn check(text: &str) -> Result<(), Error> {
     let mut maybe = false;
     let (mut previous_ccc, mut run) = (0, 0);
+    // Whether the previous character can have a variation selector.
+    let mut selects = false;
     for c in text.chars() {
         let (class, ccc) = properties(u32::from(c));
+        let selector =
+            matches!(c, '\u{180B}'..='\u{180D}' | '\u{180F}' | '\u{FE00}'..='\u{FE0F}' | '\u{E0100}'..='\u{E01EF}');
         match class {
+            Class::Refused if selector && selects => {}
             Class::Refused => return Err(Error::Character(c)),
             Class::No => return Err(Error::Nfc),
             Class::Maybe => maybe = true,
             Class::Yes => {}
         }
+        selects = !c.is_ascii() && !selector;
         // The quick check of UAX #15: the non-starters of a run are in canonical order.
         if ccc != 0 && previous_ccc > ccc {
             return Err(Error::Nfc);

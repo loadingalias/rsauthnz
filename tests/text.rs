@@ -39,10 +39,12 @@ fn conformance() -> Vec<(String, [String; 5])> {
 }
 
 /// For each line of the conformance file, the check admits a column exactly when the column equals its NFC: c2 is the
-/// NFC of c1, c2, and c3, and c4 is the NFC of c4 and c5.
+/// NFC of c1, c2, and c3, and c4 is the NFC of c4 and c5. The lines of the Hangul fillers are out, because a page shows them
+/// as a blank.
 #[test]
 fn each_column_of_the_conformance_file_passes_exactly_when_it_equals_its_nfc() {
-    for (_, columns) in conformance() {
+    let shown = |(_, columns): &(String, [String; 5])| !columns[0].contains(['\u{3164}', '\u{FFA0}']);
+    for (_, columns) in conformance().into_iter().filter(shown) {
         for (at, column) in columns.iter().enumerate() {
             let nfc = if at < 3 { &columns[1] } else { &columns[3] };
             let expected = if column == nfc { Ok(()) } else { Err(Error::Nfc) };
@@ -89,7 +91,8 @@ fn a_bidirectional_control_refuses() {
 }
 
 /// Each other character of the general category C, U+2028, and U+2029 refuse: controls, format characters, private
-/// use, unassigned code points, and noncharacters.
+/// use, unassigned code points, and noncharacters. A letter, a mark, or a symbol that shows nothing or a blank refuses too:
+/// U+034F, the Hangul fillers, an inherent vowel of Khmer, and the blank Braille pattern.
 #[test]
 fn each_other_character_that_a_page_does_not_show_refuses() {
     for c in [
@@ -104,6 +107,13 @@ fn each_other_character_that_a_page_does_not_show_refuses() {
         '\u{FFFF}',
         '\u{2028}',
         '\u{2029}',
+        '\u{034F}',
+        '\u{115F}',
+        '\u{1160}',
+        '\u{17B4}',
+        '\u{2800}',
+        '\u{3164}',
+        '\u{FFA0}',
     ] {
         assert_eq!(
             text::check(&format!("ab{c}cd")),
@@ -111,6 +121,26 @@ fn each_other_character_that_a_page_does_not_show_refuses() {
             "U+{:04X}",
             u32::from(c)
         );
+    }
+}
+
+/// A variation selector selects the form of one character: the red heart, a kanji of a family name, or a letter of
+/// Mongolian. After a letter of ASCII, at the start, or after another selector, it shows nothing, so it refuses.
+#[test]
+fn a_variation_selector_passes_only_after_the_character_that_it_selects() {
+    for text in [
+        "I \u{2764}\u{FE0F} tea",
+        "\u{845B}\u{E0100}\u{57CE}",
+        "\u{1820}\u{180B}",
+    ] {
+        assert_eq!(text::check(text), Ok(()), "{text}");
+    }
+    for (text, refused) in [
+        ("left-pad\u{FE0F}", '\u{FE0F}'),
+        ("\u{FE0F}tea", '\u{FE0F}'),
+        ("\u{2764}\u{FE0F}\u{E0100}", '\u{E0100}'),
+    ] {
+        assert_eq!(text::check(text), Err(Error::Character(refused)), "{text:?}");
     }
 }
 

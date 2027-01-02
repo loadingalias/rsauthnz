@@ -3,9 +3,9 @@
 //! License v3 to `src/text/`.
 //!
 //! The directory holds these files of `https://www.unicode.org/Public/<version>/ucd/`: `UnicodeData.txt`,
-//! `DerivedNormalizationProps.txt`, `NormalizationTest.txt`, and `extracted/DerivedGeneralCategory.txt`. It also holds
-//! `license.txt` of `https://www.unicode.org/`. The command refuses files of two versions. It also refuses data that
-//! breaks a rule that the check relies on, and writes nothing.
+//! `DerivedNormalizationProps.txt`, `DerivedCoreProperties.txt`, `NormalizationTest.txt`, and
+//! `extracted/DerivedGeneralCategory.txt`. It also holds `license.txt` of `https://www.unicode.org/`. The command refuses
+//! files of two versions. It also refuses data that breaks a rule that the check relies on, and writes nothing.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -25,6 +25,9 @@ const CONFORMANCE: &str = "tests/unicode/NormalizationTest.txt";
 /// The license of the Unicode data, which the command copies next to the tables.
 const LICENSE: &str = "src/text/UNICODE-LICENSE.txt";
 
+/// The blank Braille pattern. A page shows it as a blank, and no property of the database tells this.
+const BLANK: usize = 0x2800;
+
 /// The value of `STREAM_SAFE` in `src/text/tables.rs` for a starter whose NFKD form is one non-starter.
 const NON_STARTER: usize = 7;
 
@@ -37,6 +40,7 @@ impl Repo {
         let dir = Path::new(dir);
         let normalization = read(&dir.join("DerivedNormalizationProps.txt"))?;
         let categories = read(&dir.join("extracted/DerivedGeneralCategory.txt"))?;
+        let core = read(&dir.join("DerivedCoreProperties.txt"))?;
         let conformance = read(&dir.join("NormalizationTest.txt"))?;
         let unicode_data = read(&dir.join("UnicodeData.txt"))?;
         let license = read(&dir.join("license.txt"))?;
@@ -46,6 +50,7 @@ impl Repo {
         let version = version_of(&normalization, "DerivedNormalizationProps")?;
         for (text, name) in [
             (&categories, "DerivedGeneralCategory"),
+            (&core, "DerivedCoreProperties"),
             (&conformance, "NormalizationTest"),
         ] {
             let other = version_of(text, name)?;
@@ -55,7 +60,7 @@ impl Repo {
                 )));
             }
         }
-        let tables = Data::read(&unicode_data, &categories, &normalization)?.tables(version)?;
+        let tables = Data::read(&unicode_data, &categories, &core, &normalization)?.tables(version)?;
         for (path, text) in [(TABLES, &tables), (CONFORMANCE, &conformance), (LICENSE, &license)] {
             let path = self.root.join(path);
             fs::write(&path, text).map_err(|error| Failure::new(format!("{}: {error}", path.display())))?;
@@ -69,6 +74,9 @@ impl Repo {
 struct Data<'a> {
     /// The general category of each code point, from `DerivedGeneralCategory.txt`.
     category: Vec<&'a str>,
+    /// Whether a page shows each code point as nothing or as a blank: the property `Default_Ignorable_Code_Point` of
+    /// `DerivedCoreProperties.txt`, and [`BLANK`].
+    hidden: Vec<bool>,
     /// The canonical combining class of each code point.
     ccc: Vec<u8>,
     /// The canonical decomposition mapping of each code point that has one, but the Hangul syllables.
@@ -82,9 +90,15 @@ struct Data<'a> {
 }
 
 impl<'a> Data<'a> {
-    fn read(unicode_data: &'a str, categories: &'a str, normalization: &'a str) -> Result<Self, Failure> {
+    fn read(
+        unicode_data: &'a str,
+        categories: &'a str,
+        core: &'a str,
+        normalization: &'a str,
+    ) -> Result<Self, Failure> {
         let mut data = Self {
             category: vec!["Cn"; CODE_POINTS],
+            hidden: vec![false; CODE_POINTS],
             ccc: vec![0; CODE_POINTS],
             decomposition: BTreeMap::new(),
             compatibility: BTreeMap::new(),
@@ -98,6 +112,12 @@ impl<'a> Data<'a> {
                 )));
             };
             data.category[first..=last].fill(category);
+        }
+        data.hidden[BLANK] = true;
+        for (first, last, fields) in ranges(core)? {
+            if fields == ["Default_Ignorable_Code_Point"] {
+                data.hidden[first..=last].fill(true);
+            }
         }
         for (first, last, fields) in ranges(normalization)? {
             match fields[..] {
@@ -215,7 +235,10 @@ impl<'a> Data<'a> {
         for cp in 0..CODE_POINTS {
             let category = self.category[cp];
             let refused = category.starts_with('C') || matches!(category, "Zl" | "Zp");
-            let property = if refused {
+            if self.hidden[cp] && self.ccc[cp] != 0 {
+                return Err(broken(cp, "a hidden character is a starter"));
+            }
+            let property = if refused || self.hidden[cp] {
                 ("R", 0)
             } else {
                 (self.quick_check[cp], self.ccc[cp])

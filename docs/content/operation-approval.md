@@ -142,6 +142,25 @@ The audit record names the owner, the operation, and the set that the passkey si
 again from the receipt: the module [`rsauthnz::approval`](../../src/approval/mod.rs) has the canonical forms. A passkey whose
 counter did not advance adds `possible-clone` to the audit action, as at a [sign-in](passkeys.md#read-the-evidence-of-a-sign-in).
 
+### Attacks of an agent on its approval
+
+[A study of agent approvals](https://arxiv.org/abs/2610.21063) names 12 attacks. These rules stop 11 of them:
+
+| Attack | What stops it |
+| --- | --- |
+| A second amount or a second payee hides in the values | A type has a fixed list of fields, and the page shows each one |
+| A text hides a part, or moves the text after it | A [text with a hidden character](parser-limits.md#text-shown-to-a-person) refuses |
+| A field of the agent looks like a label of the site | Your code declares each label, and the page marks each text of the agent |
+| Two operations look the same | Each kind of field has one exact form. A value with no such form gets no card and no button |
+| The agent changes the operation after the approval, or uses the approval again | The commit compares each value with the approved one, and consumes the approval |
+| One signature fits two requests | The passkey signs the digest of one canonical form, with the random identity of the request |
+| The agent adds a passkey of its own | Only the session of the person adds a passkey, after a recent sign-in |
+| The agent asks until the person approves | At most 8 requests of an agent wait. After a denial, it cannot ask for 5 minutes |
+| Many small operations stay under the threshold | The limit of the [budget](budgets.md) counts each one |
+
+The last attack is a foreign script in the approval page. It shows one operation, and asks the passkey for another one. Only your
+page can prevent it: serve it with `Content-Security-Policy: default-src 'self'`.
+
 ## Without `Auth`
 
 [`Approvals`](../../src/approval/mod.rs) gives each step as a proposal that you commit to your store. Its documentation has

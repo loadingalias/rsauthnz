@@ -31,6 +31,8 @@ text after it. So rsauthnz refuses these characters in each name of an account, 
 an [operation](operation-approval.md):
 
 - A control or format character, such as U+202E, and a line separator.
+- A character that a page shows as nothing or as a blank, such as U+3164. A variation selector passes only after a character that
+  is not ASCII, as in ❤️.
 - A character that is not in Unicode 18.0.0.
 - A text that is not in the normal form NFC, or that has more than 30 accents in a row.
 
@@ -47,9 +49,9 @@ does this for the names that it renames. Never repair a refused text. Show the r
 
 This procedure is for a contributor. The tables of the check are of one Unicode version.
 
-1. Make a new empty directory. Download `UnicodeData.txt`, `DerivedNormalizationProps.txt`, `NormalizationTest.txt`, and
-   `extracted/DerivedGeneralCategory.txt` from `https://www.unicode.org/Public/<version>/ucd/`. Keep the directory `extracted/`.
-   Also download `https://www.unicode.org/license.txt`.
+1. Make a new empty directory. Download `UnicodeData.txt`, `DerivedNormalizationProps.txt`, `DerivedCoreProperties.txt`,
+   `NormalizationTest.txt`, and `extracted/DerivedGeneralCategory.txt` from `https://www.unicode.org/Public/<version>/ucd/`. Keep
+   the directory `extracted/`. Also download `https://www.unicode.org/license.txt`.
 2. Run `cargo xtask unicode <directory>`. It writes the tables, the conformance file, and the license. Do not edit them.
 3. If the command names a rule that a character breaks, stop. The check itself must change first.
 4. Run the tests with `cargo xtask test -E 'binary(text)'`. They check each line of the new conformance file.
