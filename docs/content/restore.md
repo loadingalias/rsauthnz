@@ -18,6 +18,14 @@ outside the failure domain of the snapshots. A restore also ends every browser s
 
 ## Restore the store
 
+With the [site program](site.md#operate-the-site), stop each server, run this command, and start the servers:
+
+```sh
+rsauthnz-site restore site.jsonc host.jsonc backup
+```
+
+For PostgreSQL, restore the store database first, and give no file. With your own server:
+
 1. Stop each server of the store.
 2. Restore the store from the snapshot. Never set the journal back to an earlier state.
 3. Apply the journal one time, for example from a command of your server. Give the builder the `limits` of your site, if

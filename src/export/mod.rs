@@ -82,7 +82,7 @@
 //! let mut exporter = Exporter::new(authority, &rp, &key, Limits::default())?;
 //! let mut stream = Vec::new();
 //! while let Some(effect) = exporter.effect() {
-//!     let output = ready(driver::execute(&mut source, effect));
+//!     let output = ready(driver::execute(&mut source, effect))?;
 //!     stream.extend(exporter.give(output)?);
 //! }
 //! let unsigned = exporter.finish(at(1_010))?;

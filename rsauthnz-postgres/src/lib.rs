@@ -81,10 +81,10 @@ use rscrypto::SipRandomState;
 use rsnetwork::bind::Transport;
 use rsnetwork::tls;
 #[cfg(feature = "tokio")]
-pub use rspostgres::Password;
-#[cfg(feature = "tokio")]
-use rspostgres::{ChannelBinding, Entry as Start, Tls, tokio::Connector};
+use rspostgres::{ChannelBinding, Entry as Start, Tls};
 use rspostgres::{Client, Connect, Param, Pool, Row, Rows, Transaction, Type};
+#[cfg(feature = "tokio")]
+pub use rspostgres::{Password, tokio::Connector};
 
 /// The relations of the store database, each with the statement of [`migrate`] that makes it.
 const STORE_SCHEMA: [(&str, &str); 4] = [
@@ -171,8 +171,10 @@ pub struct Settings {
 /// The failure of a primitive. A handle that fails stops serving until [`Store::start`] or [`Store::instance`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Error {
-    /// The client or the server failed, or the outcome of the call is unknown.
-    Postgres(rspostgres::Error),
+    /// A call of the store database failed, or its outcome is unknown.
+    Store(rspostgres::Error),
+    /// A call of the journal database failed, or its outcome is unknown.
+    Journal(rspostgres::Error),
     /// A row holds no valid form.
     Form,
     /// The handle failed before, and serves again only after a start.
@@ -182,7 +184,8 @@ pub enum Error {
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Postgres(error) => write!(f, "PostgreSQL: {error}"),
+            Self::Store(error) => write!(f, "the store database: {error}"),
+            Self::Journal(error) => write!(f, "the journal database: {error}"),
             Self::Form => f.write_str("a row of the store holds no valid form"),
             Self::Stopped => f.write_str("the handle failed and serves again only after a start"),
         }
@@ -191,9 +194,19 @@ impl fmt::Display for Error {
 
 impl core::error::Error for Error {}
 
+/// The error of a call of the store database. `of_journal` makes it one of the journal database.
 impl From<rspostgres::Error> for Error {
     fn from(error: rspostgres::Error) -> Self {
-        Self::Postgres(error)
+        Self::Store(error)
+    }
+}
+
+impl Error {
+    fn of_journal(self) -> Self {
+        match self {
+            Self::Store(error) => Self::Journal(error),
+            error => error,
+        }
     }
 }
 
@@ -202,28 +215,31 @@ impl From<rspostgres::Error> for Error {
 ///
 /// # Errors
 ///
-/// [`Error::Postgres`] if a statement fails.
+/// [`Error::Store`] or [`Error::Journal`] if a statement fails.
 pub async fn migrate<C: Connect>(store: &Arc<Pool<C>>, journal: &Arc<Pool<C>>) -> Result<(), Error> {
-    for (pool, schema) in [(store, &STORE_SCHEMA[..]), (journal, &JOURNAL_SCHEMA[..])] {
-        let exist = schema
-            .iter()
-            .map(|(name, _)| format!("to_regclass('{name}') IS NOT NULL"));
-        let exist = format!("SELECT {}", exist.collect::<Vec<_>>().join(" AND "));
-        let mut connection = pool.get().await?;
-        if connection.query(&exist, &[]).await?.get(0).ok_or(Error::Form)?.get(0)? {
-            continue;
-        }
-        // `IF NOT EXISTS` fails when another transaction makes the relation at the same time, so the servers of a first
-        // start wait here for each other.
-        let mut t = connection.transaction(rspostgres::Isolation::ReadCommitted).await?;
-        t.execute("SELECT pg_advisory_xact_lock(hashtext('rsauthnz.schema'))", &[])
-            .await?;
-        for (_, sql) in schema {
-            t.execute(sql, &[]).await?;
-        }
-        t.commit().await?;
+    make(store, &STORE_SCHEMA).await?;
+    make(journal, &JOURNAL_SCHEMA).await.map_err(Error::of_journal)
+}
+
+/// Makes the relations of `schema` in the database of `pool`, unless it has them all.
+async fn make<C: Connect>(pool: &Arc<Pool<C>>, schema: &[(&str, &str)]) -> Result<(), Error> {
+    let exist = schema
+        .iter()
+        .map(|(name, _)| format!("to_regclass('{name}') IS NOT NULL"));
+    let exist = format!("SELECT {}", exist.collect::<Vec<_>>().join(" AND "));
+    let mut connection = pool.get().await?;
+    if connection.query(&exist, &[]).await?.get(0).ok_or(Error::Form)?.get(0)? {
+        return Ok(());
     }
-    Ok(())
+    // `IF NOT EXISTS` fails when another transaction makes the relation at the same time, so the servers of a first start
+    // wait here for each other.
+    let mut t = connection.transaction(rspostgres::Isolation::ReadCommitted).await?;
+    t.execute("SELECT pg_advisory_xact_lock(hashtext('rsauthnz.schema'))", &[])
+        .await?;
+    for (_, sql) in schema {
+        t.execute(sql, &[]).await?;
+    }
+    Ok(t.commit().await?)
 }
 
 /// One database of a store ([`Postgres::connect`]): its server, and the role that signs in.
@@ -243,20 +259,22 @@ pub struct Database {
     pub password: Password,
 }
 
-/// The most connections of each pool of [`Postgres::connect`].
+/// The most connections of each pool of [`Postgres::connect`]. A driver of an `Auth` uses one of them, so more drivers
+/// ([`Builder::drivers`](rsauthnz::auth::Builder::drivers)) commit no more at one time.
 #[cfg(feature = "tokio")]
-const CONNECTIONS_MAX: NonZeroUsize = NonZeroUsize::new(16).expect("not zero");
+pub const CONNECTIONS_MAX: NonZeroUsize = NonZeroUsize::new(16).expect("not zero");
 
 #[cfg(feature = "tokio")]
 impl Postgres<Connector> {
     /// Connects to the databases `store` and `journal`, makes their tables ([`migrate`]), and gives the handle of the
     /// store of `settings`. Each connection has TLS that trusts only `roots`, the PEM text of certificates, or the anchors
-    /// of the operating system for `None`, and SCRAM-SHA-256 that binds to it. Each database has a pool of at most 16
-    /// connections. [`Self::new`] takes pools with other settings.
+    /// of the operating system for `None`, and SCRAM-SHA-256 that binds to it. Each database has a pool of at most
+    /// [`CONNECTIONS_MAX`] connections. [`Self::new`] takes pools with other settings.
     ///
     /// # Errors
     ///
-    /// [`Error::Postgres`] for the cause of a refused root, a failed connection, or a failed statement.
+    /// [`Error::Store`] or [`Error::Journal`] for a failed connection or statement, and [`Error::Store`] for refused
+    /// `roots`.
     pub async fn connect(
         store: Database,
         journal: Database,
@@ -828,15 +846,28 @@ impl<C: Connect> Postgres<C> {
 
     /// The store instance number at the journal, or 0 before the first start.
     async fn journal_instance(&self) -> Result<Instance, Error> {
-        let mut connection = self.journal.get().await?;
-        let rows = connection
-            .query(
-                "SELECT instance FROM rsauthnz_journal_head WHERE store = $1",
-                &[Param::Text(&self.settings.store)],
-            )
-            .await?;
-        rows.get(0)
-            .map_or(Ok(Instance(0)), |row| Ok(Instance(row.get::<i64>(0)?.cast_unsigned())))
+        let sql = "SELECT instance FROM rsauthnz_journal_head WHERE store = $1";
+        let number = self.instance_of(sql, &[Param::Text(&self.settings.store)]).await;
+        Ok(number.map_err(Error::of_journal)?.unwrap_or(Instance(0)))
+    }
+
+    /// Installs the next store instance number at the journal, above the installed one and `after`.
+    async fn next_instance(&self, after: Instance) -> Result<Instance, Error> {
+        let sql = format!(
+            "INSERT INTO rsauthnz_journal_head SELECT $1, $2 + 1, 0, $3 FROM {DURABLE} ON CONFLICT (store) \
+             DO UPDATE SET instance = greatest(rsauthnz_journal_head.instance, $2) + 1 RETURNING instance"
+        );
+        let store = Param::Text(&self.settings.store);
+        let params = [store, Param::I64(int(after.0)?), Param::Bytes(&Mark::EMPTY.link.0)];
+        let number = self.instance_of(&sql, &params).await;
+        number.map_err(Error::of_journal)?.ok_or(Error::Form)
+    }
+
+    /// The store instance number that the statement `sql` of the journal database gives.
+    async fn instance_of(&self, sql: &str, params: &[Param<'_>]) -> Result<Option<Instance>, Error> {
+        let rows = self.journal.get().await?.query(sql, params).await?;
+        let number = rows.get(0).map(|row| row.get::<i64>(0)).transpose()?;
+        Ok(number.map(|number| Instance(number.cast_unsigned())))
     }
 }
 
@@ -886,19 +917,7 @@ impl<C: Connect> Store for Postgres<C> {
 
     async fn start(&mut self, after: Instance) -> Result<Instance, Error> {
         let result = async {
-            let store = Param::Text(&self.settings.store);
-            let mut connection = self.journal.get().await?;
-            let rows = connection
-                .query(
-                    &format!(
-                        "INSERT INTO rsauthnz_journal_head SELECT $1, $2 + 1, 0, $3 FROM {DURABLE} ON CONFLICT (store) \
-                         DO UPDATE SET instance = greatest(rsauthnz_journal_head.instance, $2) + 1 RETURNING instance"
-                    ),
-                    &[store, Param::I64(int(after.0)?), Param::Bytes(&Mark::EMPTY.link.0)],
-                )
-                .await?;
-            drop(connection);
-            let next = Instance(rows.get(0).ok_or(Error::Form)?.get::<i64>(0)?.cast_unsigned());
+            let next = self.next_instance(after).await?;
             // The copy in the store database, which each step compares. The exclusive lock waits for each step in flight
             // ([`lock`]). The copy never goes down.
             let mut connection = self.store.get().await?;
@@ -909,7 +928,7 @@ impl<C: Connect> Store for Postgres<C> {
                          FROM {DURABLE}, pg_advisory_xact_lock(hashtextextended($1 || ':', 0)) ON CONFLICT (store, key) \
                          DO UPDATE SET data = excluded.data WHERE rsauthnz_record.data < excluded.data"
                     ),
-                    &[store, Param::Bytes(&next.0.to_be_bytes())],
+                    &[Param::Text(&self.settings.store), Param::Bytes(&next.0.to_be_bytes())],
                 )
                 .await?;
             Ok(next)
@@ -1123,7 +1142,7 @@ impl<C: Connect> Journal for Postgres<C> {
             })
         }
         .await;
-        self.checked(result)
+        self.checked(result.map_err(Error::of_journal))
     }
 
     /// Each append commits durably before it returns, so a sync only compares the instance.
@@ -1141,7 +1160,7 @@ impl<C: Connect> Journal for Postgres<C> {
 
     async fn read(&mut self, after: Sequence, limit: NonZeroUsize) -> Result<Vec<Entry>, Error> {
         self.serving()?;
-        let result = async {
+        let result: Result<_, Error> = async {
             let mut connection = self.journal.get().await?;
             let rows = connection
                 .query(
@@ -1164,7 +1183,7 @@ impl<C: Connect> Journal for Postgres<C> {
                 .collect()
         }
         .await;
-        self.checked(result)
+        self.checked(result.map_err(Error::of_journal))
     }
 }
 
@@ -1259,5 +1278,6 @@ impl<C: Connect> Import for Postgres<C> {
             },
         )
         .await
+        .map_err(Error::of_journal)
     }
 }

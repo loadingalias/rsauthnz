@@ -555,11 +555,13 @@ dependencies = [
  "rsauthnz-conformance 0.1.0",
  "rsauthnz-http 0.1.0",
  "rsauthnz-policy",
+ "rsauthnz-postgres",
  "rsauthnz-rsnetwork",
  "rscodec",
  "rscrypto",
  "rsnetwork",
  "rsnetwork-tokio",
+ "rspostgres",
  "tokio",
 ]
 
@@ -868,6 +870,7 @@ dependencies = [
  "rsauthnz 0.1.0",
  "rsauthnz-conformance 0.1.0",
  "rsauthnz-http 0.1.0",
+ "rsauthnz-site",
  "rscodec",
  "rscrypto",
  "rsnetwork",

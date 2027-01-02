@@ -58,7 +58,7 @@ impl Node {
             if matches!(&effect, Effect::Commit(held, _) if held.operation().id == operation) {
                 return (ticket, true);
             }
-            let output = ready(rsauthnz::store::driver::execute(&mut self.memory, effect));
+            let output = ready(rsauthnz::store::driver::execute(&mut self.memory, effect)).expect("a primitive");
             self.driver.give(output).expect("the driver takes the output");
         }
         (ticket, false)

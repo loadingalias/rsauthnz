@@ -11,9 +11,9 @@ rsauthnz gives Rust services passkey sign-in, sessions, account recovery, and ac
   [receipt](docs/content/receipts.md) of each commit. Both verify with public keys only.
 - **Post-quantum by default.** Each credential that it issues has an [ML-DSA-65 and an ECDSA P-256 signature](docs/content/profiles.md).
 
-[Run a complete site](docs/content/site.md) with one command and no database. [Put it before your MCP
-server](docs/content/mcp.md), or build your own server with the [quickstart](docs/content/quickstart.md). Browse the
-[guides](docs/content/README.md).
+[Run a complete site](docs/content/site.md) with one command and no database. One more command moves it to PostgreSQL. [Put it
+before your MCP server](docs/content/mcp.md), or build your own server with the [quickstart](docs/content/quickstart.md). Browse
+the [guides](docs/content/README.md).
 [Choose the crates](docs/content/crates.md) gives each crate and what has run. Report a security problem [in private](SECURITY.md).
 
 The core leaves the web framework, runtime, and database to your application.

@@ -1,5 +1,5 @@
-//! The store in a directory keeps the storage contract: it passes the conformance suite with and without a journal, and a
-//! start after a crash serves the durable state.
+//! The store in a directory keeps the storage contract: it passes the conformance suite, and a start after a crash serves
+//! the durable state.
 #![cfg(unix)]
 
 // `cfg(test)` marks the shared test modules as test code for Clippy.
@@ -38,12 +38,12 @@ use rsauthnz::limits::Limits;
 use rsauthnz::store::journal::{Append, Body, Floor, Mark};
 use rsauthnz::store::{
     Capacity, Commit, CrashInjection, Declaration, Entry, Expiry, Import, Insert, Inserted, Installed, Instance,
-    Journal, JournalWrite, Kind, Raise, Record, Restore, Retention, Sequence, Store,
+    Journal, JournalWrite, Kind, Raise, Record, Retention, Sequence, Store,
 };
 use rsauthnz::time::{Reading, ReadingSource};
 use rsauthnz::transition::{Audit, Key, OperationId, Proposal};
 use rsauthnz_conformance::memory::{Memory, Schedule};
-use rsauthnz_conformance::suite::{self, Case, Fault, Report, Subject};
+use rsauthnz_conformance::suite::{self, Fault, Subject};
 use rsauthnz_site::files::{Error, Files, INSTANCE_FILE, JOURNAL_FILE, STORE_FILE};
 
 /// The two values differ, so the `Retention` case checks each record against its own.
@@ -86,14 +86,6 @@ fn scratch(name: &str) -> DropGuard<PathBuf, impl FnOnce(PathBuf)> {
     })
 }
 
-/// The journal of a store in `dir`.
-fn journal(dir: &Path) -> Restore {
-    Restore::Journal {
-        location: dir.join("journal").to_string_lossy().into(),
-        failure_domain: "the scratch directory of the test".into(),
-    }
-}
-
 /// The store with the controls of the suite. Each fault leaves in the files what a crash leaves there, and the next start
 /// reads them.
 #[derive(Clone)]
@@ -101,7 +93,7 @@ struct Crashing(Arc<Disk>);
 
 struct Disk {
     store: PathBuf,
-    journal: Option<PathBuf>,
+    journal: PathBuf,
     /// Gives the store of a new process.
     open: Box<dyn Fn() -> Files + Send + Sync>,
     files: Mutex<Files>,
@@ -151,25 +143,21 @@ fn cut(path: &Path, len: u64) {
 }
 
 impl Crashing {
-    fn new(dir: &Path, restore: Restore) -> Self {
-        let store = dir.join("store");
-        let journal = match &restore {
-            Restore::Journal { location, .. } => Some(Path::new(&**location).join(JOURNAL_FILE)),
-            Restore::Unsupported => None,
-        };
+    fn new(dir: &Path) -> Self {
+        let (store, journal) = (dir.join("store"), dir.join("journal"));
         let clock = Arc::new(Mutex::new(NOW));
         let open = {
-            let (store, clock) = (store.clone(), Arc::clone(&clock));
+            let (store, journal, clock) = (store.clone(), journal.clone(), Arc::clone(&clock));
             move || {
                 let clock = Arc::clone(&clock);
-                Files::new(store.clone(), restore.clone(), RETENTION, CAPACITY, move || {
+                Files::new(store.clone(), journal.clone(), RETENTION, CAPACITY, move || {
                     *lock(&clock)
                 })
             }
         };
         Self(Arc::new(Disk {
             store: store.join(STORE_FILE),
-            journal,
+            journal: journal.join(JOURNAL_FILE),
             files: Mutex::new(open()),
             open: Box::new(open),
             clock,
@@ -189,14 +177,11 @@ impl Crashing {
 
     /// Cuts the journal at its last sync.
     fn lose_appends(&self) {
-        let journal = self.0.journal.as_ref().expect("a store with a journal");
-        cut(journal, *lock(&self.0.synced));
+        cut(&self.0.journal, *lock(&self.0.synced));
     }
 
     fn note_sync(&self) {
-        if let Some(journal) = &self.0.journal {
-            *lock(&self.0.synced) = len(journal);
-        }
+        *lock(&self.0.synced) = len(&self.0.journal);
     }
 }
 
@@ -224,7 +209,7 @@ impl Subject for Crashing {
     }
 
     fn lose(&self, sequences: impl RangeBounds<Sequence>) {
-        let journal = self.0.journal.as_ref().expect("a store with a journal");
+        let journal = &self.0.journal;
         let bytes = fs::read(journal).expect("the journal");
         let (mut rest, mut kept) = (&bytes[..], Vec::new());
         // A frame is the length of its payload, a checksum, and the payload, which starts with the sequence.
@@ -361,42 +346,27 @@ impl Import for Crashing {
     }
 }
 
-/// A maker of stores in new directories under `root`. `restore` gives the restore support of a store in a directory.
-fn stores(root: &Path, restore: fn(&Path) -> Restore) -> impl FnMut() -> Crashing {
+/// A maker of stores in new directories under `root`.
+fn stores(root: &Path) -> impl FnMut() -> Crashing {
     let mut stores = 0_u32;
     move || {
         stores += 1;
-        let dir = root.join(stores.to_string());
-        Crashing::new(&dir, restore(&dir))
+        Crashing::new(&root.join(stores.to_string()))
     }
 }
 
-/// Runs the suite on a thread with the stack that it needs.
-fn run(root: &Path, restore: fn(&Path) -> Restore) -> Report {
-    ready(suite::run(stores(root, restore)))
-}
-
 #[test]
-fn the_store_with_a_journal_passes_each_case_of_the_suite() {
-    let root = scratch("journal");
-    let report = run(&root, journal);
+fn the_store_passes_each_case_of_the_suite() {
+    let root = scratch("suite");
+    let report = ready(suite::run(stores(&root)));
     assert!(report.failures.is_empty(), "{report}");
     assert!(report.skipped.is_empty(), "{report}");
 }
 
 #[test]
-fn the_store_without_a_journal_passes_each_case_that_it_selects() {
-    let root = scratch("no-journal");
-    let report = run(&root, |_| Restore::Unsupported);
-    assert!(report.failures.is_empty(), "{report}");
-    // The guide skips only the restore cases of a store without a journal, so the commit case runs.
-    assert!(!report.skipped.contains(&Case::Commit), "{report}");
-}
-
-#[test]
 fn a_move_from_the_directory_to_the_memory_store_passes_each_case() {
     let root = scratch("move-out");
-    let report = ready(suite::moves(stores(&root, journal), || Memory::new(Schedule::None)));
+    let report = ready(suite::moves(stores(&root), || Memory::new(Schedule::None)));
     assert!(report.failures.is_empty(), "{report}");
     assert!(report.skipped.is_empty(), "{report}");
 }
@@ -404,7 +374,7 @@ fn a_move_from_the_directory_to_the_memory_store_passes_each_case() {
 #[test]
 fn a_move_from_the_memory_store_to_the_directory_passes_each_case() {
     let root = scratch("move-in");
-    let report = ready(suite::moves(|| Memory::new(Schedule::None), stores(&root, journal)));
+    let report = ready(suite::moves(|| Memory::new(Schedule::None), stores(&root)));
     assert!(report.failures.is_empty(), "{report}");
     assert!(report.skipped.is_empty(), "{report}");
 }
@@ -412,12 +382,12 @@ fn a_move_from_the_memory_store_to_the_directory_passes_each_case() {
 #[test]
 fn an_erasure_deletes_the_person_from_the_files_also_after_a_restore() {
     let root = scratch("erasure");
-    ready(erasure::journey(stores(&root, journal)()));
+    ready(erasure::journey(stores(&root)()));
 }
 
-/// The store in `root` with a journal.
+/// The store in `root`.
 fn store(root: &Path) -> Files {
-    Files::new(root.join("store"), journal(root), RETENTION, CAPACITY, || NOW)
+    Files::new(root.join("store"), root.join("journal"), RETENTION, CAPACITY, || NOW)
 }
 
 fn floor(after: Mark, value: u64) -> Append {
@@ -464,6 +434,34 @@ fn a_start_after_a_torn_write_serves_the_durable_state() {
     assert_eq!(next.unwrap(), JournalWrite::Accepted);
 }
 
+/// A damaged store file, such as on a bad disk, refuses. A start that takes it for an empty store writes over each account.
+#[test]
+fn a_start_on_a_damaged_or_missing_store_file_refuses_and_changes_nothing() {
+    let root = scratch("damaged");
+    let file = root.join("store").join(STORE_FILE);
+    {
+        let mut files = store(&root);
+        let instance = ready(files.start(Instance(0))).unwrap();
+        let key = Kind::Session.key(b"s-1").unwrap();
+        let commit = ready(files.commit(&write(&key, 1, b"record"), instance));
+        assert_eq!(commit.unwrap(), Commit::Accepted);
+        assert_eq!(
+            ready(files.append(&floor(Mark::EMPTY, 1), instance)).unwrap(),
+            JournalWrite::Accepted
+        );
+    }
+    ready(store(&root).start(Instance(0))).unwrap();
+    let mut bytes = fs::read(&file).unwrap();
+    bytes[20] ^= 1;
+    fs::write(&file, &bytes).unwrap();
+    assert_matches!(ready(store(&root).start(Instance(0))), Err(Error::Form));
+    assert_eq!(fs::read(&file).unwrap(), bytes);
+
+    fs::remove_file(&file).unwrap();
+    assert_matches!(ready(store(&root).start(Instance(0))), Err(Error::Form));
+    assert!(!file.exists());
+}
+
 /// Two processes never write the files of one store.
 #[test]
 fn a_second_store_cannot_open_a_directory_in_use() {
@@ -471,7 +469,7 @@ fn a_second_store_cannot_open_a_directory_in_use() {
     let mut first = store(&root);
     ready(first.start(Instance(0))).unwrap();
     assert_matches!(ready(store(&root).start(Instance(0))), Err(Error::Locked));
-    let mut other = Files::new(root.join("other"), journal(&root), RETENTION, CAPACITY, || NOW);
+    let mut other = Files::new(root.join("other"), root.join("journal"), RETENTION, CAPACITY, || NOW);
     assert_matches!(ready(other.start(Instance(0))), Err(Error::Locked));
     drop(first);
     assert_eq!(ready(store(&root).start(Instance(0))).unwrap(), Instance(2));

@@ -120,11 +120,10 @@ impl<S: Store + Journal + Clone> Auth<S> {
         let mut slot = self.take(None, now).await?;
         let (store, driver, _) = slot.parts();
         driver.cut_over(now);
-        driver.run(store).await?;
+        let failed = driver.run(store).await?;
         match driver.status() {
             Status::Refused(driver::Error::Closed) => {}
-            Status::Refused(error) => return Err(Error::Driver(error)),
-            Status::Down | Status::Starting | Status::Serving => return Err(Error::Driver(driver::Error::Down)),
+            status => return Err(super::stopped(status, failed)),
         }
         Ok(Export {
             slot,
@@ -192,8 +191,8 @@ impl<S: Store + Journal + Clone> Export<'_, S> {
     ///
     /// # Errors
     ///
-    /// [`Error::Export`] if the export refuses, and [`Error::Custody`] if the custody of the issuer refuses the signature.
-    /// Then export again.
+    /// [`Error::Store`] if a read fails, [`Error::Export`] if the export refuses, and [`Error::Custody`] if the custody of
+    /// the issuer refuses the signature. Then export again.
     pub async fn next(&mut self) -> Result<Option<Vec<u8>>, Error<<S as Store>::Error>> {
         let Some(exporter) = self.exporter.as_mut() else {
             return Ok(None);
@@ -201,7 +200,7 @@ impl<S: Store + Journal + Clone> Export<'_, S> {
         let now = self.slot.auth.now();
         let (store, _, random) = self.slot.parts();
         if let Some(effect) = exporter.effect() {
-            let output = driver::execute(store, effect).await;
+            let output = driver::execute(store, effect).await.map_err(Error::Store)?;
             return exporter.give(output).map(Some).map_err(Error::Export);
         }
         let mut part = Vec::new();
@@ -475,11 +474,11 @@ pub(super) async fn rekey<S: Store + Journal + Clone>(
                 for (key, version) in ends {
                     proposal.end(key.clone(), version.clone())?;
                 }
-                match driven.driver.commit(&mut driven.store, proposal, plan, now).await? {
-                    Outcome::Accepted(_) => return Ok(version),
+                match driven.driver.attempt(&mut driven.store, proposal, plan, now).await? {
+                    (Outcome::Accepted(_), _) => return Ok(version),
                     // The driver now gives a version above each one that an earlier run ended.
-                    Outcome::Conflict => {}
-                    outcome => return Err(Error::Outcome(outcome.recovery().unwrap_or(Recovery::Restart))),
+                    (Outcome::Conflict, _) => {}
+                    (outcome, failed) => return Err(super::unsettled(&outcome, failed)),
                 }
             }
             Err(Error::Outcome(Recovery::Restart))

@@ -155,6 +155,9 @@ A route that verifies the message signatures of an agent itself can meet a new k
 A site that lost its site secret or its issuer key, for example with its TPM, starts again with new keys. No person enrolls
 again.
 
+With the [site program](site.md#operate-the-site), stop each server, and run `rsauthnz-site replace-keys site.jsonc host.jsonc`.
+It makes each key that the directory `keys` does not have. Then do step 4. With your own server:
+
 1. Stop each server of the store.
 2. Open the custody of the lost key on a new empty directory. No custody opens the key files of lost hardware.
 3. Call this one time, for example from a command of your server. Give the builder the settings of your site:

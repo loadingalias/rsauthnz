@@ -808,6 +808,8 @@ fn random() -> ChaCha20Rng {
 struct Run<S> {
     binding: S,
     driver: Driver,
+    /// The last error of a primitive.
+    failed: String,
     /// The audit record of the commit of each operation, as the driver gave it to the binding with the guards of its
     /// owner turns.
     audits: BTreeMap<OperationId, Vec<u8>>,
@@ -823,6 +825,7 @@ impl<S: Subject> Run<S> {
         Ok(Self {
             binding,
             driver,
+            failed: String::new(),
             audits: BTreeMap::new(),
         })
     }
@@ -858,7 +861,10 @@ impl<S: Subject> Run<S> {
             self.audits
                 .insert(proposal.operation().id.clone(), audit_record(proposal));
         }
-        let output = execute(&mut self.binding, effect).await;
+        let output = execute(&mut self.binding, effect).await.unwrap_or_else(|error| {
+            self.failed = format!(" after \"{error}\"");
+            Output::Failed
+        });
         self.driver
             .give(output)
             .map_err(|error| format!("the driver refused an output of the binding: {error}"))?;
@@ -901,7 +907,7 @@ impl<S: Subject> Run<S> {
     fn serving(&self) -> Checked {
         match self.driver.status() {
             Status::Serving => Ok(()),
-            status => Err(format!("the driver does not serve: {status:?}")),
+            status => Err(format!("the driver does not serve: {status:?}{}", self.failed)),
         }
     }
 

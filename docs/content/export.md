@@ -15,7 +15,41 @@ The site does not serve during the move. Show a page that says so.
   [PostgreSQL binding](postgresql.md), and the [directory](site.md#the-store) of the site program accept an import.
 - The destination keeps the site secret and the issuer key in one custody.
 
-## Move the site
+## Use the site program
+
+Stop each server of the site. If one computer reaches both stores, run one command there. It moves a site from its directory to
+PostgreSQL, for example:
+
+```sh
+rsauthnz-site move site.jsonc host.jsonc new.jsonc
+```
+
+Both host files can name the same directory `keys`. To move the site to another computer:
+
+1. Make a recipient there, and carry it to the source over a channel that nobody can change. An attacker who replaces it gets
+   the keys:
+
+   ```sh
+   rsauthnz-site recipient new.jsonc > recipient
+   ```
+
+2. At the source, close the store, and write the site to a file:
+
+   ```sh
+   rsauthnz-site export site.jsonc host.jsonc recipient stream
+   ```
+
+   Carry the file, and carry the printed fingerprint over a channel that nobody can change. The file holds personal data.
+3. Read the file at the destination, start its servers, and delete the file:
+
+   ```sh
+   rsauthnz-site import site.jsonc new.jsonc stream FINGERPRINT
+   ```
+
+If a move stops, delete the new store. Then run `rsauthnz-site reopen site.jsonc host.jsonc`, and start the old servers. Never do
+this after a move that completed.
+
+## Use your own server
 
 1. At the destination, make a recipient for the keys of the site:
 
@@ -113,5 +147,5 @@ runs. No operation there recovers a site key that stays behind.
 ## Tested with
 
 The conformance suite moves a site between the memory binding and the directory of the site program, and between the memory
-binding and PostgreSQL 19, in each direction. For another binding, run the
-[move cases](storage-binding.md#run-the-conformance-suite).
+binding and PostgreSQL 19, in each direction. The site program moved a site from a directory to PostgreSQL 19, and from there to
+the directory of another host. For another binding, run the [move cases](storage-binding.md#run-the-conformance-suite).

@@ -10,8 +10,10 @@ pub mod files;
 pub mod host;
 mod json;
 pub mod mcp;
+mod moves;
 mod pages;
 pub mod proof;
+mod store;
 
 use core::fmt;
 use core::time::Duration;
@@ -52,7 +54,7 @@ const PLATFORM: Freshness = Freshness::within(Duration::from_secs(60 * 60), Dura
 pub struct Site {
     origin: String,
     name: String,
-    domain: Option<String>,
+    domain: String,
     sign_up: SignUp,
     session: session::Policy,
     rules: Rules,
@@ -150,16 +152,19 @@ impl Site {
             let valid = (1..=64).contains(&name.len()) && text::check(name).is_ok();
             valid.then(|| name.to_owned())
         })?;
-        let domain = file.take("domain").map(|domain| {
-            let (_, host) = origin.split_once("://").unwrap_or_default();
-            let host = host.split_once(':').map_or(host, |(host, _)| host);
-            domain.parse("the host of the origin or a domain above it", |domain| {
-                let above = host
-                    .strip_suffix(domain)
-                    .is_some_and(|rest| rest.is_empty() || rest.ends_with('.'));
-                above.then(|| domain.to_owned())
-            })
-        });
+        let (_, host) = origin.split_once("://").unwrap_or_default();
+        let host = host.split_once(':').map_or(host, |(host, _)| host);
+        let domain = file.take("domain").map_or_else(
+            || Ok(host.to_owned()),
+            |domain| {
+                domain.parse("the host of the origin or a domain above it", |domain| {
+                    let above = host
+                        .strip_suffix(domain)
+                        .is_some_and(|rest| rest.is_empty() || rest.ends_with('.'));
+                    above.then(|| domain.to_owned())
+                })
+            },
+        )?;
         let sign_up = file.take("signUp").map_or(Ok(SignUp::Open), |sign_up| {
             sign_up.parse("\"open\" or \"invitation\"", |sign_up| match sign_up {
                 "open" => Some(SignUp::Open),
@@ -240,7 +245,7 @@ impl Site {
             receipts.done().map(|()| made)
         });
         let site = Self {
-            domain: domain.transpose()?,
+            domain,
             enforcement: digests(file.take("enforcement"))?,
             platforms: file.each("platforms", |line| platform(line, &origin))?,
             pages: Pages::read(&mut file, &name, &offers, sign_up, given(&auth::invite_action()))?,
@@ -285,19 +290,23 @@ impl Site {
         &self.name
     }
 
+    /// The domain of the passkeys: the one of the file, or the host of the origin.
+    #[must_use]
+    pub fn domain(&self) -> &str {
+        &self.domain
+    }
+
     /// The builder of the [`Auth`] of the site, with each setting of the file. `fetch` sends the HTTPS requests of the site.
     /// Give the builder the custody of the issuer key ([`Builder::issuer`]), and build it.
     #[must_use]
     pub fn builder(&self, fetch: &Fetch<Dialer>) -> Builder {
         let mut builder = Auth::builder(&self.origin, &self.name)
+            .rp_id(&self.domain)
             .policy(self.session)
             .sign_up(self.sign_up)
             .stored(Stored::load)
             .enforcement(self.enforcement.clone())
             .events(self.receivers.clone());
-        if let Some(domain) = &self.domain {
-            builder = builder.rp_id(domain);
-        }
         if let Some((interval, auditors)) = &self.receipts {
             builder = builder.receipts(*interval, auditors.clone());
         }

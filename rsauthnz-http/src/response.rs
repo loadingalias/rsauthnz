@@ -240,7 +240,7 @@ impl Refusal {
 /// let response = Problem::from(session::Failure::Store(down)).response(&site);
 /// assert_eq!(response.status(), 503);
 /// let logged = response.extensions().get::<Problem>().and_then(Error::source);
-/// assert_eq!(logged.map(ToString::to_string).as_deref(), Some("a read of the store failed: the store is down"));
+/// assert_eq!(logged.map(ToString::to_string).as_deref(), Some("the store failed: the store is down"));
 ///
 /// // A session that does not serve clears its cookie and the assertion cookie of the session.
 /// let response = Problem::from(ProblemKind::SignedOut(SESSION)).response(&site);

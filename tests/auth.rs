@@ -44,7 +44,7 @@ use rsauthnz::store::driver::TURN_PATIENCE;
 use rsauthnz::store::{Journal, Kind, Store};
 use rsauthnz::time::{Reading, ReadingSource};
 use rsauthnz::transition::Recovery;
-use rsauthnz_conformance::memory::{Memory, Schedule};
+use rsauthnz_conformance::memory::{self, Memory, Schedule};
 use rsauthnz_conformance::suite::{Fault, Subject as _};
 use rscrypto::ChaCha20Rng;
 
@@ -532,8 +532,21 @@ fn a_burst_of_one_agent_leaves_places_and_delays_another_request_by_one_operatio
     }
 }
 
-/// Contract: an operation whose reply the store loses, and then the start that looks it up, keeps its unknown outcome.
-/// The site sends it one time and charges it one time. The same request of the agent then gets the first receipt.
+/// Contract: a site that does not start because its store fails gives the error of the store, so its operator reads the
+/// cause.
+#[test]
+fn a_start_on_a_store_that_fails_gives_the_error_of_the_store() {
+    let (clock, vault) = (Clock::new(), Vault::default());
+    let store = memory(&clock);
+    store.inject(Fault::CrashBeforeCommit);
+    let refused = build(store, &vault, &clock, 1, rsauthnz::auth::ADMISSION, 1);
+    let cause = memory::Error::Crash(Fault::CrashBeforeCommit);
+    assert_eq!(refused.err(), Some(Error::Store(cause)));
+}
+
+/// Contract: an operation whose reply the store loses, and then the start that looks it up, keeps its unknown outcome and
+/// gives the error of the store. The site sends it one time and charges it one time. The same request of the agent then
+/// gets the first receipt.
 #[test]
 fn an_operation_with_a_lost_reply_stays_unknown_and_charges_one_time() {
     let site = ready(budget::Payers::new(Memory::new(Schedule::None)));
@@ -550,7 +563,8 @@ fn an_operation_with_a_lost_reply_stays_unknown_and_charges_one_time() {
     assert_eq!(poll(&mut lost), None, "the driver starts again");
     site.held.inner.inject(Fault::CrashBeforeCommit);
     site.held.open();
-    assert_eq!(poll(&mut lost), Some(Err(Error::Outcome(Recovery::Lookup))));
+    let cause = memory::Error::Crash(Fault::LostResponse);
+    assert_eq!(poll(&mut lost), Some(Err(Error::Lost(Recovery::Lookup, cause))));
     drop(lost);
     assert_eq!(site.held.sent().iter().filter(|sent| **sent == id).count(), 1);
     assert_eq!(ready(site.sums()), [1, 0]);

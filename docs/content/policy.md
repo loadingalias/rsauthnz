@@ -78,7 +78,8 @@ Commit the new rules as in the setup. An operator who changes them from a page n
 `rsauthnz:site`.
 
 New rules are a new version of the policy. Each scope of the earlier version ends, and each grant of an agent stops until its
-owner gives it again. Each server loads the new rules by itself. A changed tuple or link has none of these effects.
+owner gives it again. Each server loads the new rules by itself. A changed tuple or link has none of these effects. The first
+rules of a site that had a compiled policy have the same effect.
 
 ## Restore and move
 

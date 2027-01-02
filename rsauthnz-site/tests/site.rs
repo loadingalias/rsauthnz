@@ -7,6 +7,11 @@
 #[expect(dead_code, reason = "the journeys use a part of the test authenticator of the core")]
 mod authenticator;
 
+#[path = "../../rspostgres/tests/cluster/mod.rs"]
+#[expect(dead_code, reason = "the program makes its own connections")]
+mod cluster;
+#[path = "site/hosts.rs"]
+mod hosts;
 #[path = "site/mcp.rs"]
 mod mcp;
 
@@ -33,7 +38,7 @@ const EXAMPLE: &str = include_str!("../www/site.jsonc");
 const OK: &str = "HTTP/1.1 200";
 
 /// A new empty directory for the test `name`, which the guard removes.
-fn scratch(name: &str) -> DropGuard<PathBuf, impl FnOnce(PathBuf)> {
+fn scratch(name: &str) -> DropGuard<PathBuf, impl FnOnce(PathBuf) + use<>> {
     let dir = env::temp_dir().join(format!("rsauthnz-site-program-{}-{name}", process::id()));
     fs::create_dir_all(&dir).expect("the test can make its directory");
     DropGuard::new(dir, |dir| {
@@ -58,47 +63,65 @@ impl Drop for Program {
 impl Program {
     /// Serves the site of the file `site` in `directory` on `port`, or the example. It returns when the program serves.
     fn dev(directory: &Path, site: Option<&str>, port: u16) -> Self {
-        let mut child = command(directory)
-            .arg("dev")
-            .args(site)
-            .args(["--port", &port.to_string()])
-            .stderr(Stdio::piped())
-            .spawn()
-            .expect("the program runs");
-        let mut first = String::new();
-        let mut log = BufReader::new(child.stderr.take().expect("its log"));
-        log.read_line(&mut first).expect("a line");
-        assert_eq!(first, format!("Example runs at http://localhost:{port}\n"));
-        Self {
-            child,
-            log: Some(log),
-            browser: Browser { port },
-        }
+        let mut command = command(directory);
+        command.arg("dev").args(site).args(["--port", &port.to_string()]);
+        Self::start(command, Browser::new(port))
     }
 
-    /// Stops the program as a service manager does.
-    fn stop(mut self) {
+    /// Runs `command`. It returns when the program serves the site of `browser`.
+    fn start(mut command: Command, browser: Browser) -> Self {
+        let mut child = command.stderr(Stdio::piped()).spawn().expect("the program runs");
+        let log = child.stderr.take().map(BufReader::new);
+        let mut program = Self { child, log, browser };
+        let mut first = String::new();
+        program
+            .log
+            .as_mut()
+            .expect("its log")
+            .read_line(&mut first)
+            .expect("a line");
+        assert_eq!(first, format!("Example runs at {}\n", program.browser.origin));
+        program
+    }
+
+    /// Stops the program as a service manager does, and gives the rest of its log.
+    fn stop(mut self) -> String {
         let pid = self.child.id().to_string();
         assert!(Command::new("kill").arg(pid).status().expect("a signal").success());
         assert!(self.child.wait().expect("its end").success());
+        let mut rest = String::new();
+        let log = self.log.take().map(|mut log| log.read_to_string(&mut rest));
+        log.transpose().expect("a text");
+        rest
     }
 }
 
-/// The browser of a person at the site on a port of this computer.
+/// The browser of a person at the site `origin`, whose server has a port of this computer.
 struct Browser {
     port: u16,
+    origin: String,
 }
 
 impl Browser {
-    fn origin(&self) -> String {
-        format!("http://localhost:{}", self.port)
+    /// The browser at the site of the server on `port`.
+    fn new(port: u16) -> Self {
+        let origin = format!("http://localhost:{port}");
+        Self { port, origin }
+    }
+
+    /// Waits until the site gives a challenge. It gives none that it can have given before its restart, so the first one
+    /// comes some seconds after its start.
+    fn wait(&self) {
+        while !self.send("POST", "/sign-in/options", "", b"{}").0.starts_with(OK) {
+            thread::sleep(Duration::from_millis(200));
+        }
     }
 
     /// The head and the body of the answer to a request from a page of the site.
     fn send(&self, method: &str, path: &str, cookie: &str, body: &[u8]) -> (String, Vec<u8>) {
         let fields = format!(
             "origin: {}\r\nsec-fetch-site: same-origin\r\ncontent-type: application/json\r\ncookie: {cookie}\r\n",
-            self.origin()
+            self.origin
         );
         request(self.port, &format!("{method} {path}"), &fields, body)
     }
@@ -118,7 +141,7 @@ impl Browser {
     fn register(&self, path: &str, wanted: &str, passkey: &Passkey) -> [u8; 32] {
         let (_, options) = self.post(&format!("{path}/options"), wanted.as_bytes());
         let challenge = authenticator::challenge(&options);
-        let registration = Registration::new(passkey, "localhost", &self.origin(), challenge).json();
+        let registration = Registration::new(passkey, "localhost", &self.origin, challenge).json();
         self.post(&format!("{path}/finish"), &registration);
         let options = String::from_utf8(options).expect("a text");
         let (_, user) = options.split_once(r#""user":{"id":""#).expect("a user");
@@ -132,7 +155,7 @@ impl Browser {
     fn sign_in(&self, passkey: &Passkey, handle: [u8; 32]) -> String {
         let (_, options) = self.post("/sign-in/options", b"{}");
         let challenge = authenticator::challenge(&options);
-        let assertion = Get::new(passkey, "localhost", &self.origin(), challenge, handle).json();
+        let assertion = Get::new(passkey, "localhost", &self.origin, challenge, handle).json();
         let (head, _) = self.send("POST", "/sign-in/finish", "", &assertion);
         let (_, cookie) = head.split_once("set-cookie: ").expect("a cookie");
         cookie.split_once(';').expect("its attributes").0.into()
@@ -180,15 +203,8 @@ fn a_person_makes_an_account_with_one_command_and_has_it_after_a_restart() {
     program.stop();
 
     let program = Program::dev(&directory, None, port);
-    // A challenge that the site can have given before its restart does not serve, so it gives the first one 4 seconds after
-    // its start.
-    let cookie = loop {
-        let (head, _) = program.browser.send("POST", "/sign-in/options", "", b"{}");
-        if head.starts_with(OK) {
-            break program.browser.sign_in(&passkey, handle);
-        }
-        thread::sleep(Duration::from_millis(200));
-    };
+    program.browser.wait();
+    let cookie = program.browser.sign_in(&passkey, handle);
     let (head, account) = program.browser.send("GET", "/account", &cookie, b"");
     assert!(head.starts_with(OK), "{head}");
     assert!(
@@ -222,7 +238,7 @@ fn an_operator_invites_the_first_person_and_the_log_holds_no_secret() {
         .expect("the program runs");
     let invited = String::from_utf8(invited.stdout).expect("a text");
     let (_, invitation) = invited
-        .split_once(&format!("\n{}/join#", program.browser.origin()))
+        .split_once(&format!("\n{}/join#", program.browser.origin))
         .expect("a link");
     let invitation = invitation.trim_end();
     let wanted = format!(r#"{{"invitation":"{invitation}"}}"#);
@@ -291,7 +307,7 @@ fn a_reader_checks_a_proof_on_their_own_computer_also_after_the_end_of_the_site(
         )
     };
     let (holds, refused) = ((true, format!("{shown}\n")), (false, String::new()));
-    let (site, other) = (browser.origin(), format!("http://localhost:{}", port()));
+    let (site, other) = (browser.origin.clone(), format!("http://localhost:{}", port()));
     assert_eq!(read(&[&site, "proof.txt"]), holds);
     assert_eq!(read(&[&site, "changed.txt"]), refused);
     assert_eq!(read(&[&other, "proof.txt"]), refused);
@@ -308,11 +324,7 @@ fn one_process_serves_two_sites_and_a_session_of_one_refuses_at_the_other() {
     let directory = scratch("two");
     let (ready, started) = mpsc::channel();
     let [one, two] = [1, 2].map(|seed| {
-        let (browser, ready, data) = (
-            Browser { port: port() },
-            ready.clone(),
-            directory.join(seed.to_string()),
-        );
+        let (browser, ready, data) = (Browser::new(port()), ready.clone(), directory.join(seed.to_string()));
         let site = Site::local(EXAMPLE, browser.port).expect("a site");
         let host = Host::local(browser.port, &data);
         thread::spawn(move || {
@@ -496,10 +508,11 @@ fn the_program_reads_each_file_of_the_guide() {
     ];
     let blocks = guides.iter().flat_map(|guide| guide.split("```jsonc\n").skip(1));
     let blocks: Vec<_> = blocks.filter_map(|text| text.split_once("```")).collect();
-    let [(site, _), (host, _), (tool, _)] = *blocks else {
+    let [(site, _), (directory, _), (databases, _), (tool, _)] = *blocks else {
         panic!("the guides have {} files", blocks.len());
     };
     Site::read(site).expect("the site file of the guide");
-    Host::read(host).expect("the host file of the guide");
+    Host::read(directory).expect("the host file with a directory");
+    Host::read(databases).expect("the host file with two databases");
     Site::read(tool).expect("the site file before an MCP server");
 }

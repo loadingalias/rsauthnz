@@ -131,7 +131,7 @@ impl<R: fmt::Display, S: fmt::Display> fmt::Display for Failure<R, S> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Refused(error) => error.fmt(f),
-            Self::Store(error) => write!(f, "a read of the store failed: {error}"),
+            Self::Store(error) => write!(f, "the store failed: {error}"),
         }
     }
 }
@@ -1075,8 +1075,8 @@ pub enum JournalWrite {
 }
 
 /// The restore journal of a binding that supports restore: a durable log in its own failure domain.
-pub trait Journal {
-    /// The cause of a failed primitive.
+pub trait Journal: Store<Error = <Self as Journal>::Error> {
+    /// The cause of a failed primitive: the type that the store of the binding gives.
     type Error: core::error::Error + Send + Sync + 'static;
 
     /// In one journal write, compare `instance` and the complete current head with [`journal::Append::after`].
@@ -1086,14 +1086,18 @@ pub trait Journal {
         &mut self,
         append: &journal::Append,
         instance: Instance,
-    ) -> impl Future<Output = Result<JournalWrite, Self::Error>>;
+    ) -> impl Future<Output = Result<JournalWrite, <Self as Journal>::Error>>;
 
     /// Makes each earlier append durable in the same instance. A different instance gives [`JournalWrite::Conflict`].
     /// A failed I/O sync stops the binding. A later successful sync cannot establish the durability of the lost write.
-    fn sync(&mut self, instance: Instance) -> impl Future<Output = Result<JournalWrite, Self::Error>>;
+    fn sync(&mut self, instance: Instance) -> impl Future<Output = Result<JournalWrite, <Self as Journal>::Error>>;
 
     /// Reads at most `limit` durable entries after `after`, in the order of their sequences.
-    fn read(&mut self, after: Sequence, limit: NonZeroUsize) -> impl Future<Output = Result<Vec<Entry>, Self::Error>>;
+    fn read(
+        &mut self,
+        after: Sequence,
+        limit: NonZeroUsize,
+    ) -> impl Future<Output = Result<Vec<Entry>, <Self as Journal>::Error>>;
 }
 
 /// The result of a write of an import ([`Import`]). Each result except `Accepted` writes nothing.

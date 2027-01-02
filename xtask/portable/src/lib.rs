@@ -572,7 +572,8 @@ struct Journey {
 
 /// Gives each effect of `driver` to `memory`, until the driver has none.
 fn settle(memory: &mut Memory, driver: &mut Driver) -> Result<(), String> {
-    ready(driver.run(memory))?.map_err(|error| format!("the driver: {error}"))
+    let failed = ready(driver.run(memory))?.map_err(|error| format!("the driver: {error}"))?;
+    failed.map_or(Ok(()), |error| Err(format!("the store: {error}")))
 }
 
 /// A started commit driver on an empty memory binding.

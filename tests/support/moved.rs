@@ -58,7 +58,7 @@ pub(super) fn moved(
     let mut exporter = Exporter::new(source.authority, source.rp, key, Limits::default()).expect("an export");
     let mut stream = Vec::new();
     while let Some(effect) = exporter.effect() {
-        let output = ready(driver::execute(source.memory, effect));
+        let output = ready(driver::execute(source.memory, effect)).expect("a read");
         stream.extend(exporter.give(output).expect("the export takes the read"));
     }
     stream.extend(keys(&mut exporter));

@@ -8,47 +8,32 @@ use crate::store::{Journal, Store, read_many};
 use crate::time::Reading;
 use crate::transition::{Outcome, Proposal};
 
-/// The output of the primitive call `effect` on `binding`, for [`Driver::give`]. A failed primitive gives
-/// [`Output::Failed`]: it is a crash, and nothing retries it.
-pub async fn execute<B: Store + Journal>(binding: &mut B, effect: Effect<'_>) -> Output {
-    match effect {
-        Effect::Start(after) => binding.start(after).await.map_or(Output::Failed, Output::Started),
-        Effect::Instance => binding.instance().await.map_or(Output::Failed, Output::Instance),
-        Effect::Read(key) => Store::read(binding, key).await.map_or(Output::Failed, Output::Read),
-        Effect::ReadKeys(keys) => read_many(binding, &keys.iter().collect::<Vec<_>>())
-            .await
-            .map_or(Output::Failed, Output::Records),
-        Effect::Commit(proposal, instance) => binding
-            .commit(proposal, instance)
-            .await
-            .map_or(Output::Failed, Output::Committed),
-        Effect::Candidates(kind, before, limit) => binding
-            .candidates(kind, before, limit)
-            .await
-            .map_or(Output::Failed, Output::Candidates),
-        Effect::Remove(keys, before, instance) => binding
-            .remove(keys, before, instance)
-            .await
-            .map_or(Output::Failed, Output::Removed),
-        Effect::RaiseClock(latest) => binding.raise_clock(latest).await.map_or(Output::Failed, Output::Raised),
-        Effect::Range(prefix, after, limit) => binding
-            .range(prefix, after, limit)
-            .await
-            .map_or(Output::Failed, Output::Range),
-        Effect::Append(append, instance) => binding
-            .append(append, instance)
-            .await
-            .map_or(Output::Failed, Output::Appended),
-        Effect::Sync(instance) => binding.sync(instance).await.map_or(Output::Failed, Output::Synced),
-        Effect::ReadJournal(after, limit) => Journal::read(binding, after, limit)
-            .await
-            .map_or(Output::Failed, Output::Journal),
-    }
+/// The output of the primitive call `effect` on `binding`, for [`Driver::give`].
+///
+/// # Errors
+///
+/// The error of the primitive. It is a crash, and nothing retries it: give [`Output::Failed`].
+pub async fn execute<B: Store + Journal>(binding: &mut B, effect: Effect<'_>) -> Result<Output, <B as Store>::Error> {
+    Ok(match effect {
+        Effect::Start(after) => Output::Started(binding.start(after).await?),
+        Effect::Instance => Output::Instance(binding.instance().await?),
+        Effect::Read(key) => Output::Read(Store::read(binding, key).await?),
+        Effect::ReadKeys(keys) => Output::Records(read_many(binding, &keys.iter().collect::<Vec<_>>()).await?),
+        Effect::Commit(proposal, instance) => Output::Committed(binding.commit(proposal, instance).await?),
+        Effect::Candidates(kind, before, limit) => Output::Candidates(binding.candidates(kind, before, limit).await?),
+        Effect::Remove(keys, before, instance) => Output::Removed(binding.remove(keys, before, instance).await?),
+        Effect::RaiseClock(latest) => Output::Raised(binding.raise_clock(latest).await?),
+        Effect::Range(prefix, after, limit) => Output::Range(binding.range(prefix, after, limit).await?),
+        Effect::Append(append, instance) => Output::Appended(binding.append(append, instance).await?),
+        Effect::Sync(instance) => Output::Synced(binding.sync(instance).await?),
+        Effect::ReadJournal(after, limit) => Output::Journal(Journal::read(binding, after, limit).await?),
+    })
 }
 
 impl Driver {
     /// Gives each effect of the driver to `binding`, and each output back to the driver, until the driver waits for a
-    /// request.
+    /// request. It gives the error of the first primitive that failed, for a log: the driver stopped there, and it serves
+    /// again only after a start.
     ///
     /// A drop of the future of a run while the binding works on an effect, as when the request of the run stops, loses
     /// the output of that effect. The next run gives it as [`Output::Failed`]: a crash, so the binding never gets the
@@ -59,13 +44,20 @@ impl Driver {
     /// # Errors
     ///
     /// The errors of [`Driver::give`].
-    pub async fn run<B: Store + Journal>(&mut self, binding: &mut B) -> Result<(), Error> {
-        self.drive(binding, None).await
+    pub async fn run<B: Store + Journal>(&mut self, binding: &mut B) -> Result<Option<<B as Store>::Error>, Error> {
+        let mut failed = None;
+        self.drive(binding, None, &mut failed).await?;
+        Ok(failed)
     }
 
     /// [`Driver::run`] for the caller of `ticket`. If the run loses an output, the next run also cancels `ticket`, so
-    /// the driver keeps no answer that no caller takes.
-    async fn drive<B: Store + Journal>(&mut self, binding: &mut B, ticket: Option<Ticket>) -> Result<(), Error> {
+    /// the driver keeps no answer that no caller takes. `failed` keeps the first error of a primitive.
+    async fn drive<B: Store + Journal>(
+        &mut self,
+        binding: &mut B,
+        ticket: Option<Ticket>,
+        failed: &mut Option<<B as Store>::Error>,
+    ) -> Result<(), Error> {
         if let Some(lost) = self.out.take() {
             if let Some(ticket) = lost {
                 self.cancel(ticket);
@@ -78,7 +70,10 @@ impl Driver {
                 self.out = None;
                 return Ok(());
             };
-            let output = execute(binding, effect).await;
+            let output = execute(binding, effect).await.unwrap_or_else(|error| {
+                failed.get_or_insert(error);
+                Output::Failed
+            });
             self.give(output)?;
         }
     }
@@ -106,27 +101,41 @@ impl Driver {
         plan: Plan,
         now: Reading,
     ) -> Result<Outcome, Error> {
+        let (outcome, _) = self.attempt(binding, proposal, plan, now).await?;
+        Ok(outcome)
+    }
+
+    /// [`Driver::commit`], with the first error of a primitive.
+    pub(crate) async fn attempt<B: Store + Journal>(
+        &mut self,
+        binding: &mut B,
+        proposal: Proposal,
+        plan: Plan,
+        now: Reading,
+    ) -> Result<(Outcome, Option<<B as Store>::Error>), Error> {
         let handle = self.handle(&proposal)?;
         let operation = proposal.operation().clone();
+        let mut failed = None;
         let ticket = self.submit(proposal, plan)?;
-        self.drive(binding, Some(ticket)).await?;
+        self.drive(binding, Some(ticket), &mut failed).await?;
         match self.take(ticket) {
             Some(Answer::Outcome(Outcome::Unknown(_))) | None => {}
-            Some(Answer::Outcome(outcome)) => return Ok(outcome),
-            Some(Answer::Lookup(_) | Answer::Recovered(_)) => return Ok(Outcome::Unknown(operation)),
+            Some(Answer::Outcome(outcome)) => return Ok((outcome, failed)),
+            Some(Answer::Lookup(_) | Answer::Recovered(_)) => return Ok((Outcome::Unknown(operation), failed)),
         }
         // A lost reply stops the driver. The start settles the work that the crash cut, then the recovery decides.
         self.start(now);
-        self.run(binding).await?;
+        self.drive(binding, None, &mut failed).await?;
         let Ok(ticket) = self.recover(handle, now) else {
-            return Ok(Outcome::Unknown(operation));
+            return Ok((Outcome::Unknown(operation), failed));
         };
-        self.drive(binding, Some(ticket)).await?;
-        Ok(match self.take(ticket) {
+        self.drive(binding, Some(ticket), &mut failed).await?;
+        let outcome = match self.take(ticket) {
             Some(Answer::Recovered(Recovered::Committed(receipt))) => Outcome::Accepted(receipt),
             Some(Answer::Recovered(Recovered::Fresh)) => Outcome::Conflict,
             Some(Answer::Recovered(Recovered::Refused(error))) => Outcome::Refused(error),
             _ => Outcome::Unknown(operation),
-        })
+        };
+        Ok((outcome, failed))
     }
 }

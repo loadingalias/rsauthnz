@@ -1775,6 +1775,7 @@ pub(super) async fn crash_points<S: Subject>(binding: S) -> Checked {
         .map_err(failed("recovery output"))?;
     while let Some(effect) = old.effect() {
         let output = super::execute(&mut run.binding, effect).await;
+        let output = output.map_err(failed("recovery call"))?;
         old.give(output).map_err(failed("recovery output"))?;
     }
     ensure(

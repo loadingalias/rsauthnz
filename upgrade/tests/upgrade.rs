@@ -18,6 +18,7 @@ use std::fs;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use authenticator::{Get, Passkey, Registration, challenge};
 use cluster::{CA, Cluster, ECDSA, PASSWORD};
@@ -36,8 +37,9 @@ use rsauthnz::transition::Key;
 use rsauthnz_conformance::memory::Memory;
 use rsauthnz_conformance::suite::Subject as _;
 use rsauthnz_http::client::{Cli, Client};
+use rsauthnz_site::host::Host;
 use rscodec::base64::Profile::Url;
-use upgrade::{Answer, ORIGIN, Server};
+use upgrade::{Answer, Failure, ORIGIN, Server};
 
 const RP_ID: &str = "app.example";
 const START: u64 = 1_800_000_000;
@@ -435,7 +437,7 @@ fn a_stopped_upgrade_refuses_no_request_and_the_next_start_completes_it() {
             while done < effects
                 && let Some(effect) = operator.effect()
             {
-                let output = execute(&mut store, effect).await;
+                let output = execute(&mut store, effect).await.expect("a primitive");
                 operator.give(output).expect("the upgrade continues");
                 done += 1;
             }
@@ -507,5 +509,50 @@ fn a_headless_host_keeps_its_administrators_across_the_upgrade() {
             let run = upgrade::host(dir, seconds, name, Some(core::mem::take(credential))).await;
             run.expect("a run of this release");
         }
+    });
+}
+
+/// Contract: the operator of the program upgrades its store in a directory with one command, and the site serves. Until
+/// then, the release before this one can start again on the same files. After it, that release refuses. The site had a
+/// policy in its code before, and now has the rules of its file.
+#[test]
+fn one_command_of_the_program_upgrades_its_store() {
+    let site = Site::new("program");
+    let (dir, seconds) = (&site.keys, &site.seconds);
+    // The program reads the clock of the computer.
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).expect("a time").as_secs();
+    seconds.store(now, Ordering::SeqCst);
+    let earlier = || {
+        earlier::serve(earlier::files(dir, seconds), dir, seconds, |routes, request| {
+            Box::pin(earlier::answer(routes, request))
+        })
+    };
+    let path = dir.display();
+    let host = format!(
+        r#"{{ "listen": "127.0.0.1:0", "keys": "{path}", "store": "{path}/store", "journal": "{path}/journal",
+              "audit": "2d", "clockBound": "1s" }}"#
+    );
+    let host = Arc::new(Host::read(&host).expect("a host file"));
+    let program = async |operator: fn(&Host) -> Result<(), Failure>| {
+        let site = format!(r#"{{ "origin": "{ORIGIN}", "name": "Example" }}"#);
+        let site = rsauthnz_site::Site::read(&site).expect("a site file");
+        let command = Arc::clone(&host);
+        // The program stops after the command of its operator.
+        let stop = async move {
+            let done = tokio::task::spawn_blocking(move || operator(&command).map_err(|error| error.to_string()));
+            done.await.expect("the command ran to its end").expect("the command");
+        };
+        host.serve(site, |_| {}, |_| {}, stop)
+            .await
+            .expect("the program serves");
+    };
+    run(async || {
+        drop(earlier().await.expect("a server of the release before"));
+        program(|_| Ok(())).await;
+        drop(earlier().await.expect("the release before starts again"));
+        program(Host::upgrade).await;
+        let refused = earlier().await.err().expect("the release before does not start");
+        assert_eq!(refused.to_string(), "a storage record has an invalid form or version");
+        program(|_| Ok(())).await;
     });
 }

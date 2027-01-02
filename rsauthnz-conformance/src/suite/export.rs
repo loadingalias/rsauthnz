@@ -330,6 +330,7 @@ async fn exported<S: Subject>(binding: S) -> Result<Exported<S>, String> {
             break;
         };
         let output = execute(&mut source.binding, effect).await;
+        let output = output.map_err(failed("a read of the export"))?;
         stream.extend(exporter.give(output).map_err(refused("the export"))?);
     }
     let unsigned = exporter.finish(now()).map_err(refused("the manifest"))?;

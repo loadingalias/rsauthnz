@@ -239,7 +239,6 @@ use alloc::boxed::Box;
 use alloc::string::ToString;
 use alloc::vec;
 use alloc::vec::Vec;
-use core::cmp::Ordering;
 use core::fmt;
 use core::time::Duration;
 
@@ -250,7 +249,7 @@ use crate::credential::{self, Awaiting, Claims, Draft, Serial, Subject};
 use crate::crypto;
 use crate::event::Type;
 use crate::evidence::Evidence;
-use crate::id::{Action, Audience, Authority, AuthorityVersion, Id, Principal, Purpose, Resource, Workload};
+use crate::id::{Action, Audience, Authority, Id, Principal, Purpose, Resource, Workload};
 use crate::limits::{Limits, SignatureBudget};
 use crate::retire::{self, Retired};
 use crate::store::driver::{self, Driver, Plan, Stamp};
@@ -811,7 +810,7 @@ impl Registration {
         proposal.write(
             key,
             Some(&record.version),
-            later(&record.version, value)?,
+            value.version(record.version.owner().clone()),
             None,
             self.to_record(),
         )?;
@@ -1482,10 +1481,11 @@ impl IssuerRotation<'_> {
         };
         let store_key = Issuer::store_key(&rotated.authority);
         checked.gate(&mut proposal)?;
+        let version = driver.allocate_after(Some(&record.version))?;
         proposal.write(
             store_key.clone(),
             Some(&record.version),
-            later(&record.version, driver.allocate_after(Some(&record.version))?)?,
+            version.version(record.version.owner().clone()),
             None,
             rotated.to_record(),
         )?;
@@ -1505,15 +1505,6 @@ impl IssuerRotation<'_> {
     }
 }
 
-/// The version of a write by rsauthnz of a record that a proposal read at `read`. It is the owner of `read` and
-/// `value`, a stamp of the driver above `read`. Thus the version is later than each version that rsauthnz wrote.
-fn later(read: &AuthorityVersion, value: Stamp) -> Result<AuthorityVersion, Error> {
-    let later = value.version(read.owner().clone());
-    // A version that rsauthnz did not write can be later. The journal fact of the write would then not hold.
-    (read.compare(&later) == Ok(Ordering::Less)).ok_or(Error::Record)?;
-    Ok(later)
-}
-
 /// The cause of a refused request or release. For a refused request, the recovery is to refuse it, unless the variant
 /// names another recovery.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1525,7 +1516,7 @@ pub enum Error {
     Retired(crate::crypto::Primitive),
     /// An issuer has more than [`AUDIENCES_MAX`] audiences.
     Audiences,
-    /// A record is not the record form of its kind, or rsauthnz did not write its version.
+    /// A record is not the record form of its kind.
     Record,
     /// The audience is not an audience of the issuer.
     Audience,

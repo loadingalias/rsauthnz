@@ -114,7 +114,7 @@ struct Person {
 
 impl Person {
     fn new(port: u16) -> Self {
-        let (browser, passkey) = (Browser { port }, Passkey::new(Algorithm::Ed25519, -8, 1));
+        let (browser, passkey) = (Browser::new(port), Passkey::new(Algorithm::Ed25519, -8, 1));
         let handle = browser.register("/sign-up", r#"{"name":"alice"}"#, &passkey);
         let cookie = browser.sign_in(&passkey, handle);
         Self {
@@ -146,7 +146,7 @@ impl Person {
         let query = format!(
             "response_type=code&client_id=client&redirect_uri=http://localhost:4711/callback&code_challenge_method=S256\
              &code_challenge=E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM&resource={}/mcp&scope={scopes}",
-            self.browser.origin()
+            self.browser.origin
         );
         let redirect = self.consent(&query, permissions);
         let (_, code) = redirect.split_once("code=").expect("a code");
@@ -154,7 +154,7 @@ impl Person {
         let form = format!(
             "grant_type=authorization_code&code={code}&client_id=client&redirect_uri=http://localhost:4711/callback\
              &code_verifier=dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk&resource={}/mcp",
-            self.browser.origin()
+            self.browser.origin
         );
         let media = "content-type: application/x-www-form-urlencoded\r\n";
         let (head, issued) = request(self.browser.port, "POST /oauth/token", media, form.as_bytes());
@@ -181,8 +181,8 @@ impl Person {
         let challenge = Url
             .decode(member(&review, "challenge").as_bytes(), &mut challenge)
             .expect("a challenge");
-        let origin = self.browser.origin();
-        let assertion = Get::new(&self.passkey, "localhost", &origin, challenge.to_vec(), self.handle).json();
+        let origin = &self.browser.origin;
+        let assertion = Get::new(&self.passkey, "localhost", origin, challenge.to_vec(), self.handle).json();
         self.post(
             &format!("/approvals/approve?set={}", member(&review, "set")),
             &assertion,
@@ -699,7 +699,7 @@ fn the_official_client_and_server_work_through_the_site() {
     fs::write(directory.join("site.jsonc"), made.stdout).expect("a site file");
     let program = Program::dev(&directory, Some("site.jsonc"), port());
     let person = Person::new(program.browser.port);
-    let endpoint = format!("{}/mcp", person.browser.origin());
+    let endpoint = format!("{}/mcp", person.browser.origin);
     let (_client, mut lines) = node(&sdk, "client.mjs", include_str!("mcp_client.mjs"), Some(endpoint));
 
     let asked = lines.next().expect("a request");

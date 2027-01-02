@@ -327,7 +327,7 @@ impl<S: Store + Journal + Clone> Auth<S> {
     {
         let share = Some(scope.root().as_bytes());
         let mut slot = self.queue(share, scope.turn(), self.now()).await?;
-        let mut refused = None;
+        let mut refused: Option<(Granted, _)> = None;
         for _ in 0..PROPOSALS_MAX {
             let now = self.now();
             let checked = async {
@@ -353,11 +353,13 @@ impl<S: Store + Journal + Clone> Auth<S> {
                 }
             };
             // The budget and the approval did not change, so the conflict is on another record of the check.
-            if refused.as_ref() == Some(&*scope) {
-                break;
+            if let Some((before, error)) = refused.take()
+                && before == *scope
+            {
+                return Err(error);
             }
             match slot.commit(proposal, Plan::default(), now).await {
-                Err(Error::Outcome(Recovery::Restart)) => refused = Some(scope.clone()),
+                Err(error) if error.restarts() => refused = Some((scope.clone(), error)),
                 committed => return committed,
             }
         }
@@ -393,10 +395,11 @@ impl<S: Store + Journal + Clone> Auth<S> {
                     page: format!("{}?instance={}", self.approval_page(), instance.id.text()),
                 })
             };
-            match asked.await {
+            let asked: Result<Waiting, Error<_>> = asked.await;
+            match asked {
                 Ok(waiting) => return Error::Waiting(Box::new(waiting)),
                 // Nothing committed.
-                Err(Error::Outcome(Recovery::Restart)) => {}
+                Err(error) if error.restarts() => {}
                 Err(error) => return error,
             }
         }

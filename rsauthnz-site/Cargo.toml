@@ -15,6 +15,8 @@ http = "1.5"
 rsauthnz = { workspace = true, features = ["native-custody"] }
 rsauthnz-http.workspace = true
 rsauthnz-policy.workspace = true
+# The store of a site with more than one server.
+rsauthnz-postgres = { path = "../rsauthnz-postgres", features = ["tokio"] }
 # The server and the HTTPS client of the site.
 rsauthnz-rsnetwork = { workspace = true, features = ["tokio"] }
 rsnetwork.workspace = true
@@ -30,6 +32,8 @@ tokio = { version = "1.54.1", default-features = false, features = ["io-util", "
 [dev-dependencies]
 # The conformance suite of the store in a directory, and the memory store that a site moves from and to.
 rsauthnz-conformance.workspace = true
+# The cluster of a test on PostgreSQL.
+rspostgres.workspace = true
 # The keys and the JSON of the test authenticator.
 rscodec = { workspace = true, features = ["base64", "json"] }
 rscrypto = { workspace = true, features = ["chacha20-rng", "ecdsa-p256", "ed25519", "ml-dsa", "sha2"] }

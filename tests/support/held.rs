@@ -138,17 +138,17 @@ impl<S: Store> Store for Held<S> {
 }
 
 impl<S: Journal> Journal for Held<S> {
-    type Error = S::Error;
+    type Error = <S as Journal>::Error;
 
-    async fn append(&mut self, append: &Append, instance: Instance) -> Result<JournalWrite, S::Error> {
+    async fn append(&mut self, append: &Append, instance: Instance) -> Result<JournalWrite, <S as Journal>::Error> {
         self.inner.append(append, instance).await
     }
 
-    async fn sync(&mut self, instance: Instance) -> Result<JournalWrite, S::Error> {
+    async fn sync(&mut self, instance: Instance) -> Result<JournalWrite, <S as Journal>::Error> {
         self.inner.sync(instance).await
     }
 
-    async fn read(&mut self, after: Sequence, limit: NonZeroUsize) -> Result<Vec<Entry>, S::Error> {
-        self.inner.read(after, limit).await
+    async fn read(&mut self, after: Sequence, limit: NonZeroUsize) -> Result<Vec<Entry>, <S as Journal>::Error> {
+        Journal::read(&mut self.inner, after, limit).await
     }
 }

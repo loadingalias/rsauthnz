@@ -46,8 +46,7 @@ pub const STORE_FILE: &str = "store";
 /// The name of the journal in the journal directory.
 pub const JOURNAL_FILE: &str = "journal";
 
-/// The name of the last store instance number, in the journal directory, or in the store directory of a store with no
-/// journal.
+/// The name of the last store instance number, in the journal directory.
 pub const INSTANCE_FILE: &str = "instance";
 
 /// The name of the lock file in each directory.
@@ -59,6 +58,7 @@ pub struct Files(Arc<Shared>);
 
 struct Shared {
     directory: PathBuf,
+    journal: PathBuf,
     declaration: Declaration,
     clock: Box<dyn Fn() -> Reading + Send + Sync>,
     /// The open files: `None` before the first start, and from an error to the next one.
@@ -89,14 +89,14 @@ struct Open {
     store: Log,
     /// The length at which the store log is written again.
     len_max: u64,
-    journal: Option<Entries>,
+    journal: Entries,
     /// The number of the last write to a log, and of the last one that is durable.
     written: u64,
     synced: u64,
     /// The last write of each record that is not durable yet.
     unsynced: BTreeMap<Key, u64>,
     /// Exclusive access to the directories.
-    _locks: (File, Option<File>),
+    _locks: [File; 2],
 }
 
 #[derive(Debug)]
@@ -129,32 +129,29 @@ type Write = (Key, Option<Record>);
 /// The cause of a failed primitive. No error holds the bytes of a record.
 #[derive(Debug)]
 pub enum Error {
-    /// A file operation failed.
+    /// A file operation failed. The text of an error at a start names the file.
     Io(io::Error),
     /// The store stopped at an earlier error, or no start opened it.
     Stopped,
-    /// A file of the store has a complete frame that is not valid.
+    /// A file of the store is missing or damaged.
     Form,
     /// Another process has the directory open.
     Locked,
     /// The logs have no valid instance number beside them, or the number cannot advance.
     Instance,
-    /// The store has no journal.
-    NoJournal,
 }
 
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Io(error) => write!(f, "a file operation of the store failed: {error}"),
+            Self::Io(error) => error.fmt(f),
             Self::Stopped => f.write_str("the store stopped at an earlier error"),
-            Self::Form => f.write_str("a file of the store is not valid, so restore a backup"),
-            Self::Locked => f.write_str("another process has the store open"),
+            Self::Form => f.write_str("a file of the store is missing or damaged, so restore a backup"),
+            Self::Locked => f.write_str("another process has the store open, so stop it first"),
             Self::Instance => write!(
                 f,
                 "the store has no valid file \"{INSTANCE_FILE}\", so restore a backup"
             ),
-            Self::NoJournal => f.write_str("the store has no journal"),
         }
     }
 }
@@ -168,13 +165,13 @@ impl From<io::Error> for Error {
 }
 
 impl Files {
-    /// The store in `directory`, which its first start makes. With [`Restore::Journal`], the journal is in the directory
-    /// `location`. The store keeps each audit and each outcome record for its `retention`, and the replay records of
-    /// `signatures` in one shard. Each step with a deadline reads `clock`.
+    /// The store in `directory` with its restore journal in the directory `journal`. Its first start makes both. The store
+    /// keeps each audit and each outcome record for its `retention`, and the replay records of `signatures` in one shard.
+    /// Each step with a deadline reads `clock`.
     #[must_use]
     pub fn new(
         directory: PathBuf,
-        restore: Restore,
+        journal: PathBuf,
         retention: Retention,
         signatures: Capacity,
         clock: impl Fn() -> Reading + Send + Sync + 'static,
@@ -184,7 +181,10 @@ impl Files {
             crash_loss: CrashLoss::Unsynced,
             retention,
             crash_injection: CrashInjection::Unsupported,
-            restore,
+            restore: Restore::Journal {
+                location: journal.to_string_lossy().into(),
+                failure_domain: "the operator selects the directory".into(),
+            },
             key_bytes_max: Key::BYTES_MAX,
             clock: Clock::Step,
             signatures: Capacity {
@@ -198,6 +198,7 @@ impl Files {
         };
         Self(Arc::new(Shared {
             directory,
+            journal,
             declaration,
             clock: Box::new(clock),
             open: Mutex::default(),
@@ -205,16 +206,23 @@ impl Files {
             turn: tokio::sync::Mutex::default(),
         }))
     }
+
+    /// Puts the file `backup`, a copy of the file [`STORE_FILE`] of this store, in the place of that file. Then apply the
+    /// journal with [`Builder::restore`](rsauthnz::auth::Builder::restore), before a server starts.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Locked`] while a server runs, and [`Error::Io`] or [`Error::Form`] for a file that is no backup. The file of
+    /// the store then stays as it is.
+    pub fn put_back(&self, backup: &Path) -> Result<(), Error> {
+        let directory = &self.0.directory;
+        let _lock = lock(directory)?;
+        Records::read(backup)?.log(directory)?;
+        Ok(())
+    }
 }
 
 impl Shared {
-    fn journal(&self) -> Option<&Path> {
-        match &self.declaration.restore {
-            Restore::Journal { location, .. } => Some(Path::new(&**location)),
-            Restore::Unsupported => None,
-        }
-    }
-
     fn lock(&self) -> MutexGuard<'_, Option<Open>> {
         self.open.lock().unwrap_or_else(|poison: PoisonError<_>| {
             // A panic left the records unknown, so the next start reads them again.
@@ -257,9 +265,8 @@ impl Shared {
             if open.synced >= number {
                 return Ok(());
             }
-            let journal = open.journal.as_mut().map(|journal| &mut journal.log);
-            let logs = [Some(&mut open.store), journal];
-            let dirty = logs.map(|log| log.and_then(|log| mem::take(&mut log.dirty).then(|| Arc::clone(&log.file))));
+            let logs = [&mut open.store, &mut open.journal.log];
+            let dirty = logs.map(|log| mem::take(&mut log.dirty).then(|| Arc::clone(&log.file)));
             (dirty, open.written)
         };
         // The lock is free in this wait for the disk, so each other caller reads and appends.
@@ -282,15 +289,17 @@ impl Shared {
             return Ok(open.instance);
         }
         *open = None;
-        let (directory, journal) = (&self.directory, self.journal());
-        let locks = (lock(directory)?, journal.map(lock).transpose()?);
+        let (directory, journal) = (&self.directory, &self.journal);
+        let locks = [lock(directory)?, lock(journal)?];
         let instance = install(directory, journal, start)?;
-        let mut records = Records::default();
-        for (_, payload) in form::frames(&read(&directory.join(STORE_FILE))?).0 {
-            for (key, record) in form::read_writes(payload).ok_or(Error::Form)? {
-                records.apply(key, record);
-            }
-        }
+        let (journal, store) = (Entries::open(journal)?, directory.join(STORE_FILE));
+        let records = if store.try_exists()? {
+            Records::read(&store)?
+        } else {
+            // The first start makes the store log before the journal has an entry.
+            journal.offsets.is_empty().ok_or(Error::Form)?;
+            Records::default()
+        };
         let store = records.log(directory)?;
         *open = Some(Open {
             directory: directory.clone(),
@@ -299,7 +308,7 @@ impl Shared {
             records,
             len_max: len_max(&store),
             store,
-            journal: journal.map(Entries::open).transpose()?,
+            journal,
             written: 0,
             synced: 0,
             unsynced: BTreeMap::new(),
@@ -326,10 +335,6 @@ const fn len_max(compact: &Log) -> u64 {
 }
 
 impl Open {
-    fn journal(&mut self) -> Result<&mut Entries, Error> {
-        self.journal.as_mut().ok_or(Error::NoJournal)
-    }
-
     /// The number of the last write of a record of `keys` that is not durable, or 0.
     fn unsynced<'a>(&self, keys: impl IntoIterator<Item = &'a Key>) -> u64 {
         let numbers = keys.into_iter().filter_map(|key| self.unsynced.get(key));
@@ -446,6 +451,21 @@ fn groups(key: &Key) -> impl Iterator<Item = &[u8]> {
 }
 
 impl Records {
+    /// The records of the store log `path`. Its first frame is durable before the log has its name, so a log with no valid
+    /// first frame is damaged.
+    fn read(path: &Path) -> Result<Self, Error> {
+        let bytes = fs::read(path).map_err(at(path))?;
+        let (frames, _) = form::frames(&bytes);
+        (!frames.is_empty()).ok_or(Error::Form)?;
+        let mut records = Self::default();
+        for (_, payload) in frames {
+            for (key, record) in form::read_writes(payload).ok_or(Error::Form)? {
+                records.apply(key, record);
+            }
+        }
+        Ok(records)
+    }
+
     /// The last key of the audit log. No instance number reaches the end of the range.
     fn last_audit(&self) -> Option<&Key> {
         let [first, end] =
@@ -555,7 +575,8 @@ impl Entries {
     /// Opens the journal in `directory`, and makes its entries durable. It drops a torn last frame.
     fn open(directory: &Path) -> Result<Self, Error> {
         let path = directory.join(JOURNAL_FILE);
-        let mut file = private().read(true).append(true).create(true).open(path)?;
+        let file = private().read(true).append(true).create(true).open(&path);
+        let mut file = file.map_err(at(&path))?;
         let mut bytes = Vec::new();
         file.read_to_end(&mut bytes)?;
         let (frames, end) = form::frames(&bytes);
@@ -619,8 +640,7 @@ impl Store for Files {
     }
 
     async fn instance(&mut self) -> Result<Instance, Error> {
-        let home = self.0.journal().unwrap_or(&self.0.directory);
-        if !home.join(INSTANCE_FILE).try_exists()? {
+        if !self.0.journal.join(INSTANCE_FILE).try_exists()? {
             return Ok(Instance(0));
         }
         self.0.open(None).await
@@ -729,12 +749,10 @@ impl Journal for Files {
 
     async fn append(&mut self, append: &Append, instance: Instance) -> Result<JournalWrite, Error> {
         self.0.step(|open| {
-            let current = open.instance;
-            let journal = open.journal()?;
-            if current != instance || append.after() != journal.head {
+            if open.instance != instance || append.after() != open.journal.head {
                 return Ok(JournalWrite::Conflict);
             }
-            journal.push(append.entry())?;
+            open.journal.push(append.entry())?;
             open.written += 1;
             Ok(JournalWrite::Accepted)
         })
@@ -752,10 +770,8 @@ impl Journal for Files {
 
     async fn read(&mut self, after: Sequence, limit: NonZeroUsize) -> Result<Vec<Entry>, Error> {
         let step = |open: &mut Open| {
-            let written = open.written;
-            let journal = open.journal()?;
-            let number = if journal.log.dirty { written } else { 0 };
-            Ok((journal.read(after, limit)?, number))
+            let number = if open.journal.log.dirty { open.written } else { 0 };
+            Ok((open.journal.read(after, limit)?, number))
         };
         self.0.answer(step).await
     }
@@ -780,7 +796,7 @@ impl Import for Files {
 
     async fn install_journal(&mut self, after: Mark, entries: &[Entry]) -> Result<Installed, Error> {
         let step = |open: &mut Open| {
-            let journal = open.journal()?;
+            let journal = &mut open.journal;
             if journal.offsets.is_empty() {
                 journal.head = after;
             }
@@ -795,12 +811,9 @@ impl Import for Files {
     }
 }
 
-/// The bytes of the file `path`, or no bytes when it does not exist.
-fn read(path: &Path) -> Result<Vec<u8>, Error> {
-    match fs::read(path) {
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
-        bytes => Ok(bytes?),
-    }
+/// Puts `path` before the text of an error of its file.
+fn at(path: &Path) -> impl FnOnce(io::Error) -> Error {
+    move |error| Error::Io(io::Error::new(error.kind(), format!("{}: {error}", path.display())))
 }
 
 /// The options of a file that only the user of the program can open.
@@ -816,13 +829,14 @@ pub(crate) fn make(path: &Path) -> Result<(), Error> {
     let mut builder = DirBuilder::new();
     #[cfg(unix)]
     std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
-    Ok(builder.recursive(true).create(path)?)
+    builder.recursive(true).create(path).map_err(at(path))
 }
 
 /// Replaces the file `name` in `directory` with `bytes` durably, and gives the new file, open at its end.
 fn replace(directory: &Path, name: &str, bytes: &[u8]) -> Result<File, Error> {
     let new = directory.join(format!("{name}.new"));
-    let mut file = private().write(true).create(true).truncate(true).open(&new)?;
+    let file = private().write(true).create(true).truncate(true).open(&new);
+    let mut file = file.map_err(at(&new))?;
     file.write_all(bytes)?;
     file.sync_data()?;
     fs::rename(&new, directory.join(name))?;
@@ -838,11 +852,9 @@ fn sync_directory(directory: &Path) -> Result<(), Error> {
 /// Makes `directory`, and holds exclusive access to it until the returned file closes.
 fn lock(directory: &Path) -> Result<File, Error> {
     make(directory)?;
-    let file = private()
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(directory.join(LOCK_FILE))?;
+    let path = directory.join(LOCK_FILE);
+    let file = private().write(true).create(true).truncate(false).open(&path);
+    let file = file.map_err(at(&path))?;
     file.try_lock().map_err(|error| match error {
         TryLockError::WouldBlock => Error::Locked,
         TryLockError::Error(error) => Error::Io(error),
@@ -852,24 +864,23 @@ fn lock(directory: &Path) -> Result<File, Error> {
 
 /// The instance of the files, while the caller holds their locks: one above the installed one and `start`, or the
 /// installed one for `None`. New files have `Instance(0)` installed.
-fn install(directory: &Path, journal: Option<&Path>, start: Option<Instance>) -> Result<Instance, Error> {
-    let home = journal.unwrap_or(directory);
-    let installed = match fs::read(home.join(INSTANCE_FILE)) {
+fn install(directory: &Path, journal: &Path, start: Option<Instance>) -> Result<Instance, Error> {
+    let path = journal.join(INSTANCE_FILE);
+    let installed = match fs::read(&path) {
         Ok(number) => u64::from_le_bytes(number.as_slice().try_into().map_err(|_| Error::Instance)?),
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
             // A log that lost its number could get an old number a second time.
-            let journal = journal.map(|journal| journal.join(JOURNAL_FILE));
-            for log in [Some(directory.join(STORE_FILE)), journal].iter().flatten() {
+            for log in [directory.join(STORE_FILE), journal.join(JOURNAL_FILE)] {
                 (!log.try_exists()?).ok_or(Error::Instance)?;
             }
             0
         }
-        Err(error) => return Err(error.into()),
+        Err(error) => return Err(at(&path)(error)),
     };
     let instance = match start {
         Some(after) => installed.max(after.0).checked_add(1).ok_or(Error::Instance)?,
         None => installed,
     };
-    replace(home, INSTANCE_FILE, &instance.to_le_bytes())?;
+    replace(journal, INSTANCE_FILE, &instance.to_le_bytes())?;
     Ok(Instance(instance))
 }

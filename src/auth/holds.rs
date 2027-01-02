@@ -168,7 +168,7 @@ impl<S: Store + Journal + Clone> Auth<S> {
             };
             match slot.commit(proposal, Plan::default(), now).await {
                 // Another settlement or a charge of the window committed first, so the next pass reads them again.
-                Err(Error::Outcome(Recovery::Restart)) => {}
+                Err(error) if error.restarts() => {}
                 committed => return committed.map(|_| hold),
             }
         }

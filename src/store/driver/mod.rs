@@ -130,8 +130,7 @@ const TURN_ROUNDS: u32 = 4;
 /// each start refuses.
 const JOINS_MAX: u32 = 64;
 
-/// The kind that the floor entries of the identities of the driver name. An earlier journal can have a floor for each
-/// kind, and an identity is above the highest of them.
+/// The kind that the floor entries of the identities of the driver name.
 const COUNTER: Kind = Kind::Credential;
 
 /// The least record bound ([`Declaration::record_bytes_max`](super::Declaration::record_bytes_max)) of a binding for
@@ -706,9 +705,11 @@ impl fmt::Display for Stamp {
     }
 }
 
-/// The clock of a version: its count, as a stamp begins, or 0 for a shorter coordinate.
+/// The clock of a version: its first 8 bytes, as a stamp begins. An application can give a shorter coordinate, such as the
+/// version of its policy. Zero bytes then follow it, so each stamp with a later clock is later than the version.
 fn clock(version: &AuthorityVersion) -> u64 {
-    version.count().unwrap_or(0)
+    let start = version.coordinate().iter().chain(&[0; 8]).take(8);
+    start.fold(0, |clock, byte| clock << 8 | u64::from(*byte))
 }
 
 /// One operation of the driver.

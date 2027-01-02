@@ -195,8 +195,9 @@ A second file has the parts of the host:
   // The audit log keeps each record for this time.
   "audit": "365d",
 
-  // On a disk that fails apart from the store and its backups. Without it, no backup of the store can serve again.
-  "journal": { "directory": "/mnt/journal/rsauthnz", "failureDomain": "the second disk" },
+  // The restore journal. Put it on a disk that fails apart from the store and its backups, because no backup can serve
+  // without it. The default is a directory in the store.
+  "journal": "/mnt/journal/rsauthnz",
 }
 ```
 
@@ -231,4 +232,62 @@ of the disk serves each request that waits for it, so many requests at one time 
 | 1,024 | 46,138 | 22.2 ms |
 
 This is the result of 2027-01-01 on an Apple M1 Pro, with records of 300 bytes. The memory must hold the store.
-For more than one server, use [PostgreSQL](postgresql.md) in a program of your own.
+
+## Use PostgreSQL
+
+Use it for more than one server. Make [the role and the two databases](postgresql.md#connect-a-site), and name them in the host
+file in place of the two directories:
+
+```jsonc
+{
+  "listen": "[::]:443",
+  "certificate": { "chain": "/etc/rsauthnz/fullchain.pem", "key": "/etc/rsauthnz/privkey.pem" },
+  "keys": "/var/lib/rsauthnz/keys",
+  "audit": "365d",
+
+  "store": {
+    "host": "db.example.com",
+    "database": "auth",
+    "user": "auth",
+    // A private file that holds only the password.
+    "passwordFile": "/etc/rsauthnz/store-password",
+    // The largest error of the clock of this database, with a margin.
+    "clockBound": "50ms",
+  },
+
+  // Another cluster with its own backups. The default of "port" is 5432.
+  "journal": {
+    "host": "journal.example.com",
+    "port": 5432,
+    "database": "auth_journal",
+    "user": "auth",
+    "passwordFile": "/etc/rsauthnz/journal-password",
+  },
+
+  // The certificate authorities of both, in PEM. The default is the list of the operating system.
+  "databaseRoots": "/etc/rsauthnz/databases.pem",
+}
+```
+
+- Give each server the same two files, and a copy of the directory `keys` of the first one. After a
+  [new issuer key](custody.md#rotate-the-issuer-key), copy it again: within one day after a routine rotation, and at once after
+  an emergency.
+- Sites with different domains can share the two databases.
+
+## Operate the site
+
+| To do | Command |
+| --- | --- |
+| [Restore a backup](restore.md#restore-the-store) | `rsauthnz-site restore site.jsonc host.jsonc backup` |
+| [Upgrade the store](upgrade.md), when each server has the new release | `rsauthnz-site upgrade host.jsonc` |
+| [Move the site](export.md#use-the-site-program), such as from a directory to PostgreSQL | `rsauthnz-site move site.jsonc host.jsonc new.jsonc` |
+| [Replace lost keys](custody.md#replace-lost-keys) | `rsauthnz-site replace-keys site.jsonc host.jsonc` |
+
+The site serves during an upgrade. Stop each server before the other commands.
+
+Back up two things:
+
+- **The store.** Copy the file `store` from the directory of the store, also while the site serves. This one file is a complete
+  backup. For PostgreSQL, use the backups of the store database.
+- **The keys.** Copy the directory `keys` after the first start and after each new issuer key. Keep this copy as a secret, apart
+  from the backups of the store.

@@ -769,8 +769,7 @@ impl Builder {
         let profile = Profile::new(store.declaration()).map_err(Error::Profile)?;
         let mut driver = Driver::new(profile, self.limits, random)?;
         begin(&mut driver)?;
-        driver.run(store).await?;
-        serving(driver.status())
+        serve(&mut driver, store).await
     }
 
     /// Builds the `Auth` of the site on `store`, with the site secret of `custody` and the time of `clock`. It reads the
@@ -911,8 +910,7 @@ impl Builder {
             if index == 0 {
                 // One driver completes an upgrade that stopped.
                 driven.driver.convert(false);
-                driven.driver.run(&mut driven.store).await?;
-                serving(driven.driver.status())?;
+                serve(&mut driven.driver, &mut driven.store).await?;
             }
             if index == 0 && self.moved.lost && self.moved.names.is_none() {
                 // Before the other drivers start, because each running driver reads each journal entry of the pages.
@@ -1162,16 +1160,23 @@ fn nanos(time: Duration) -> u64 {
 /// Starts the driver of `driven` at `now`.
 async fn start<S: Store + Journal>(driven: &mut Driven<S>, now: Reading) -> Result<(), Error<<S as Store>::Error>> {
     driven.driver.start(now);
-    driven.driver.run(&mut driven.store).await?;
-    serving(driven.driver.status())
+    serve(&mut driven.driver, &mut driven.store).await
 }
 
-/// Refuses a driver that does not serve after its start or activation.
-fn serving<E>(status: Status) -> Result<(), Error<E>> {
-    match status {
+/// Completes the start or the activation of `driver` on `store`, and refuses a driver that does not serve then.
+async fn serve<S: Store + Journal>(driver: &mut Driver, store: &mut S) -> Result<(), Error<<S as Store>::Error>> {
+    let failed = driver.run(store).await?;
+    match driver.status() {
         Status::Serving => Ok(()),
-        Status::Refused(error) => Err(Error::Driver(error)),
-        Status::Down | Status::Starting => Err(Error::Driver(driver::Error::Down)),
+        status => Err(stopped(status, failed)),
+    }
+}
+
+/// The error of a driver that stopped with `status`, after the store failed with `failed`.
+fn stopped<E>(status: Status, failed: Option<E>) -> Error<E> {
+    match status {
+        Status::Refused(error) => Error::Driver(error),
+        _ => failed.map_or(Error::Driver(driver::Error::Down), Error::Store),
     }
 }
 
@@ -1277,11 +1282,11 @@ async fn site<S: Store + Journal>(
         if proposal.changes().is_empty() {
             return Ok(keys);
         }
-        let outcome = driven.driver.commit(&mut driven.store, proposal, plan, now).await?;
+        let (outcome, failed) = driven.driver.attempt(&mut driven.store, proposal, plan, now).await?;
         match outcome {
             Outcome::Accepted(_) => return Ok(keys),
             Outcome::Conflict => {}
-            outcome => return Err(Error::Outcome(outcome.recovery().unwrap_or(Recovery::Restart))),
+            outcome => return Err(unsettled(&outcome, failed)),
         }
     }
     Err(Error::Outcome(Recovery::Restart))
@@ -1309,10 +1314,10 @@ async fn policy<S: Store + Journal>(
     let operation = OperationId::random(&mut driven.random);
     let mut proposal = Proposal::new(operation, audit, &Value::Bytes(key.as_bytes()), limits)?;
     proposal.write(key, None, version.clone(), None, Box::from(*b"rsauthnz.policy.1"))?;
-    let commit = driven.driver.commit(&mut driven.store, proposal, Plan::default(), now);
+    let commit = driven.driver.attempt(&mut driven.store, proposal, Plan::default(), now);
     match commit.await? {
-        Outcome::Accepted(_) | Outcome::Conflict => Ok(()),
-        outcome => Err(Error::Outcome(outcome.recovery().unwrap_or(Recovery::Restart))),
+        (Outcome::Accepted(_) | Outcome::Conflict, _) => Ok(()),
+        (outcome, failed) => Err(unsettled(&outcome, failed)),
     }
 }
 
@@ -1611,11 +1616,8 @@ impl<S: Store + Journal + Clone> Auth<S> {
             };
             match self.consume(&used, now).await {
                 // Another request changed the family first, so the next check reads it again.
-                Ok(())
-                | Err(
-                    Error::Outcome(Recovery::Restart)
-                    | Error::Session(session::Error::Replaced | session::Error::Ended),
-                ) => {}
+                Ok(()) | Err(Error::Session(session::Error::Replaced | session::Error::Ended)) => {}
+                Err(error) if error.restarts() => {}
                 Err(error) => return Err(error),
             }
         }
@@ -1839,9 +1841,9 @@ impl<S: Store + Journal + Clone> Slot<'_, S> {
             if matches!(expired, Ok(Progress::More)) || matches!(purged, Ok(true)) {
                 inner.expiry_next.store(0, Ordering::Release);
             }
-            self.serve(now).await?;
         }
-        Ok(())
+        // The raise or the pass can stop the driver.
+        self.serve(now).await
     }
 
     /// One commit of a pending deletion of the site, or of the account with the user handle `of`
@@ -1872,21 +1874,22 @@ impl<S: Store + Journal + Clone> Slot<'_, S> {
         Ok(())
     }
 
-    /// Commits `proposal` with `plan` at `now` through the driver of the slot ([`Driver::commit`]).
+    /// Commits `proposal` with `plan` at `now` through the driver of the slot ([`Driver::commit`]). It also gives the error
+    /// of a store that lost the reply.
     async fn submit(
         &mut self,
         proposal: Proposal,
         plan: Plan,
         now: Reading,
-    ) -> Result<Outcome, Error<<S as Store>::Error>> {
+    ) -> Result<(Outcome, Option<<S as Store>::Error>), Error<<S as Store>::Error>> {
         let auth = self.auth;
         let driven = self.driven();
         let instance = driven.driver.instance().ok();
-        let outcome = driven.driver.commit(&mut driven.store, proposal, plan, now).await?;
+        let committed = driven.driver.attempt(&mut driven.store, proposal, plan, now).await?;
         if driven.driver.instance().ok() != instance {
             auth.refresh().await?;
         }
-        Ok(outcome)
+        Ok(committed)
     }
 
     /// Commits `proposal` with `plan` at `now` through the driver of the slot ([`Driver::commit`]), and gives its receipt.
@@ -1917,7 +1920,8 @@ impl<S: Store + Journal + Clone> Slot<'_, S> {
         pool.charge(now.estimate()).map_err(|_| Error::Overload)?;
         account::note(&mut proposal)?;
         let owner = narrowed(&proposal);
-        match self.submit(proposal, plan, now).await? {
+        let (outcome, failed) = self.submit(proposal, plan, now).await?;
+        match outcome {
             Outcome::Accepted(receipt) => {
                 if let Some(owner) = owner {
                     // The commit already took the access, so a failure here changes no answer.
@@ -1927,9 +1931,15 @@ impl<S: Store + Journal + Clone> Slot<'_, S> {
             }
             Outcome::Refused(transition::Error::Full) => Err(Error::Overload),
             Outcome::Refused(error) => Err(Error::Transition(error)),
-            outcome => Err(Error::Outcome(outcome.recovery().unwrap_or(Recovery::Restart))),
+            outcome => Err(unsettled(&outcome, failed)),
         }
     }
+}
+
+/// The error of a commit with `outcome`, which is no receipt, after the store failed with `failed`.
+fn unsettled<E>(outcome: &Outcome, failed: Option<E>) -> Error<E> {
+    let recovery = outcome.recovery().unwrap_or(Recovery::Restart);
+    failed.map_or(Error::Outcome(recovery), |error| Error::Lost(recovery, error))
 }
 
 /// The owner of the agents that `proposal` ends, or of the agent whose grant it changes or ends.
@@ -2043,7 +2053,10 @@ pub enum Error<E> {
     Transition(transition::Error),
     /// The commit did not accept the proposal: the recovery of its conflict, its refusal, or its unknown outcome.
     Outcome(Recovery),
-    /// A read of the store failed. Nothing committed.
+    /// The store failed during the commit, and the recovery of its outcome: [`Recovery::Restart`] when nothing committed,
+    /// and [`Recovery::Lookup`] when the outcome stays unknown.
+    Lost(Recovery, E),
+    /// The store failed before a commit, such as at a read or at a start. Nothing committed.
     Store(E),
 }
 
@@ -2068,8 +2081,19 @@ crate::store::converts! {
         Transition(transition::Error),
 }
 
+impl<E> Error<E> {
+    /// Whether a commit wrote nothing, because another one came first or because the store failed. So the same request can
+    /// read its records again.
+    const fn restarts(&self) -> bool {
+        matches!(
+            self,
+            Self::Outcome(Recovery::Restart) | Self::Lost(Recovery::Restart, _)
+        )
+    }
+}
+
 impl<E> Recover for Error<E> {
-    /// [`Recovery::Wait`] for an overload, an early sign-in, and a failed read, [`Recovery::SignIn`] for a session that
+    /// [`Recovery::Wait`] for an overload, an early sign-in, and a failed store, [`Recovery::SignIn`] for a session that
     /// does not serve, the recovery of the cause of each refusal of an operation, and [`Recovery::Refuse`] for a value
     /// of the host.
     fn recovery(&self) -> Recovery {
@@ -2109,7 +2133,7 @@ impl<E> Recover for Error<E> {
             Self::Signature(error) => error.recovery(),
             Self::Native(error) => error.recovery(),
             Self::Transition(error) => error.recovery(),
-            Self::Outcome(recovery) => *recovery,
+            Self::Outcome(recovery) | Self::Lost(recovery, _) => *recovery,
         }
     }
 
@@ -2193,7 +2217,8 @@ impl<E: fmt::Display> fmt::Display for Error<E> {
             Self::Credential(error) => write!(f, "the issuer key gives no verifier: {error}"),
             Self::Transition(error) => error.fmt(f),
             Self::Outcome(recovery) => write!(f, "the commit did not accept the proposal: {recovery:?}"),
-            Self::Store(error) => write!(f, "a read of the store failed: {error}"),
+            Self::Lost(_, error) => write!(f, "the store failed during the commit: {error}"),
+            Self::Store(error) => write!(f, "the store failed: {error}"),
         }
     }
 }

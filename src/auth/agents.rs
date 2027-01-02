@@ -34,7 +34,7 @@ use rscrypto::SecretString;
 /// The answer of `checked`, the check of a user code, after its commit. `None` after a conflict: another page of the person
 /// checked the code first, so check it again. Each answer costs one commit.
 pub(super) fn answer<T, E>(checked: Checked<T>, committed: Result<Receipt, Error<E>>) -> Option<Result<T, Error<E>>> {
-    if let Err(Error::Outcome(Recovery::Restart)) = committed {
+    if committed.as_ref().is_err_and(Error::restarts) {
         return None;
     }
     Some(committed.and_then(|receipt| {

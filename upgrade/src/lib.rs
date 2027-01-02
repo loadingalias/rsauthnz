@@ -29,7 +29,7 @@ use rsauthnz::limits::Limits;
 use rsauthnz::local::{Authority, Bootstrap, HostGrant, Offer};
 use rsauthnz::random::system;
 use rsauthnz::store::driver::{Driver, Plan, Status};
-use rsauthnz::store::{Capacity, Journal, Profile, Restore, Retention, Store};
+use rsauthnz::store::{Capacity, Journal, Profile, Retention, Store};
 use rsauthnz::time::{Reading, ReadingSource};
 use rsauthnz::transition::{OperationId, Outcome};
 use rsauthnz_conformance::memory::{Memory, Schedule};
@@ -211,12 +211,8 @@ pub async fn export<S: Store + Journal + Clone>(
 /// The file store of a headless host in `dir`.
 #[must_use]
 pub fn files(dir: &Path, seconds: &Arc<AtomicU64>) -> Files {
-    let restore = Restore::Journal {
-        location: dir.join("journal").to_string_lossy().into(),
-        failure_domain: "the test restores no snapshot".into(),
-    };
-    let (directory, signatures) = (dir.join("store"), Capacity::default());
-    Files::new(directory, restore, RETENTION, signatures, clock(seconds))
+    let (store, journal) = (dir.join("store"), dir.join("journal"));
+    Files::new(store, journal, RETENTION, Capacity::default(), clock(seconds))
 }
 
 /// One run of a headless host on the files of `dir`: it starts, admits a call of the CLI of the administrator `name`,

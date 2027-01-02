@@ -2,7 +2,6 @@
 
 use core::fmt;
 use core::net::{Ipv4Addr, SocketAddr};
-use core::num::NonZeroUsize;
 use core::time::Duration;
 use std::fs;
 use std::io::{ErrorKind, Read as _, Write as _};
@@ -14,9 +13,9 @@ use std::sync::{Arc, Mutex, PoisonError};
 use http::{Method, Request, Response};
 use rsasync::clock::PhysicalClock;
 use rsauthnz::account::Name;
-use rsauthnz::auth::Auth;
+use rsauthnz::auth::{self, Auth, Builder};
 use rsauthnz::custody::{FileCustody, Isolation};
-use rsauthnz::store::{Capacity, Restore, Retention};
+use rsauthnz::store::driver;
 use rsauthnz_http::Routes;
 use rsauthnz_rsnetwork::fetch::{Egress, Fetch};
 use rsauthnz_rsnetwork::host::{self, Limits};
@@ -27,10 +26,10 @@ use tokio::net::UnixListener;
 use tokio::time::{sleep, timeout};
 
 use crate::config::{Field, Object};
-use crate::files::{self, Files};
 use crate::mcp::{self, Credential, Endpoint, Servers};
 use crate::pages::JOIN;
-use crate::{Error, Site, draft};
+use crate::store::{self, Place, SiteStore};
+use crate::{Error, Site, draft, files};
 
 /// The cause of a server that does not start. It names the part of the host.
 pub type Failure = Box<dyn core::error::Error + Send + Sync>;
@@ -38,14 +37,8 @@ pub type Failure = Box<dyn core::error::Error + Send + Sync>;
 /// The requests that the server completes at its stop have this time.
 const STOP: Duration = Duration::from_secs(10);
 
-/// The time in which a lost response can look up its outcome.
-const OUTCOME: Duration = Duration::from_secs(24 * 60 * 60);
-
-/// The socket of [`Host::invite`], in the directory of the keys. Only the user of the server can open that directory.
+/// The socket for the operators, in the directory of the keys. Only the user of the server can open that directory.
 const CONTROL: &str = "control";
-
-/// The commits at one time. They share the syncs of the store, so more of them cost no more time.
-const DRIVERS: NonZeroUsize = NonZeroUsize::new(64).expect("not zero");
 
 /// Where a site runs, as the file of its host describes it.
 #[derive(Debug)]
@@ -55,8 +48,7 @@ pub struct Host {
     keys: PathBuf,
     /// The directory with one file for each credential, which has the name of its MCP server.
     credentials: Option<PathBuf>,
-    store: PathBuf,
-    restore: Restore,
+    store: Place,
     audit: Duration,
     clock_bound: Option<Duration>,
 }
@@ -88,21 +80,12 @@ impl Host {
             };
             files.done().map(|()| certificate)
         });
-        let journal = file.take("journal").map(|journal| {
-            let mut journal = journal.object()?;
-            let restore = Restore::Journal {
-                location: journal.need("directory")?.text()?.into(),
-                failure_domain: journal.need("failureDomain")?.text()?.into(),
-            };
-            journal.done().map(|()| restore)
-        });
         let host = Self {
             listen,
             certificate: certificate.transpose()?,
             keys: path(file.need("keys")?)?,
             credentials: file.take("credentials").map(path).transpose()?,
-            store: path(file.need("store")?)?,
-            restore: journal.transpose()?.unwrap_or(Restore::Unsupported),
+            store: Place::read(&mut file)?,
             audit: file.need("audit")?.duration()?,
             clock_bound: file.take("clockBound").map(Field::duration).transpose()?,
         };
@@ -112,13 +95,13 @@ impl Host {
     /// The host of a developer: it serves this computer alone, with no TLS, and keeps its data in `directory`.
     #[must_use]
     pub fn local(port: u16, directory: &Path) -> Self {
+        let store = directory.join("store");
         Self {
             listen: (Ipv4Addr::LOCALHOST, port).into(),
             certificate: None,
             keys: directory.join("keys"),
             credentials: Some(directory.join("credentials")),
-            store: directory.join("store"),
-            restore: Restore::Unsupported,
+            store: Place::Directories(store.clone(), store.join("journal")),
             audit: Duration::from_secs(30 * 24 * 60 * 60),
             clock_bound: Some(Duration::from_secs(1)),
         }
@@ -130,13 +113,29 @@ impl Host {
     ///
     /// No server runs on this host, or it refuses the name.
     pub fn invite(&self, name: &str) -> Result<String, Failure> {
-        let mut server = UnixStream::connect(self.keys.join(CONTROL)).map_err(|_| "no server runs on this host")?;
-        server.write_all(name.as_bytes())?;
+        self.ask(&format!("invite {name}"))
+    }
+
+    /// Gives the store the record forms of this release, from the server that runs on this host. Call it when each server
+    /// of the site has this release. No earlier release can then serve the store.
+    ///
+    /// # Errors
+    ///
+    /// No server runs on this host, or the upgrade stops. Then call it again.
+    pub fn upgrade(&self) -> Result<(), Failure> {
+        self.ask("upgrade").map(drop)
+    }
+
+    /// The answer of the server on this host to the `request` of an operator.
+    fn ask(&self, request: &str) -> Result<String, Failure> {
+        let mut server = UnixStream::connect(self.keys.join(CONTROL))
+            .map_err(|_| "no server runs on this host, so start it first")?;
+        server.write_all(request.as_bytes())?;
         server.shutdown(Shutdown::Write)?;
         let mut answer = String::new();
         server.read_to_string(&mut answer)?;
         match answer.split_at_checked(1) {
-            Some(("+", link)) => Ok(link.into()),
+            Some(("+", answer)) => Ok(answer.into()),
             Some(("-", error)) => Err(error.into()),
             _ => Err("the server stopped before its answer".into()),
         }
@@ -182,6 +181,35 @@ impl Host {
         )
     }
 
+    /// The custody of the keys in their directory, which the first call makes.
+    pub(crate) fn custody(&self) -> Result<Arc<FileCustody>, Failure> {
+        files::make(&self.keys).map_err(in_part("the directory of the keys"))?;
+        let custody = FileCustody::open(&self.keys, Isolation::User).map_err(in_part("the directory of the keys"))?;
+        Ok(Arc::new(custody))
+    }
+
+    /// The parts of this host that `site` starts with. `problems` gets the cause of each failed connection to another
+    /// service.
+    pub(crate) async fn parts(
+        &self,
+        site: &Site,
+        problems: impl Fn(fmt::Arguments<'_>) + Send + Sync + 'static,
+    ) -> Result<Parts, Failure> {
+        let clock = PhysicalClock::new()?;
+        let clock = self.clock_bound.map_or(clock, |bound| clock.with_bound(bound));
+        let bound = clock.read().bound();
+        bound.ok_or("the clock of this host is not synchronized: start its time service, or set \"clockBound\"")?;
+        let store = self.store.open(site.domain(), self.audit, move || clock.read());
+        let ((store, drivers), custody) = (store.await?, self.custody()?);
+        let builder = site.builder(&fetch(problems)?);
+        Ok(Parts {
+            builder: builder.issuer(Arc::clone(&custody)).drivers(drivers),
+            store,
+            custody,
+            clock,
+        })
+    }
+
     /// Serves `site` on the Tokio runtime of the caller until `stop` completes, and then completes each request that it
     /// took. It calls `ready` with its address when it serves, and gives each problem of a response and each failure of a
     /// background loop to `problems`.
@@ -196,50 +224,35 @@ impl Host {
         problems: impl Fn(fmt::Arguments<'_>) + Clone + Send + Sync + 'static,
         stop: impl Future<Output = ()>,
     ) -> Result<(), Failure> {
-        let clock = PhysicalClock::new()?;
-        let clock = self.clock_bound.map_or(clock, |bound| clock.with_bound(bound));
-        let bound = clock.read().bound();
-        bound.ok_or("the clock of this host is not synchronized: start its time service, or set \"clockBound\"")?;
-        let retention = Retention {
-            audit: self.audit,
-            outcome: OUTCOME,
-        };
-        let restore = self.restore.clone();
-        let store = Files::new(self.store.clone(), restore, retention, Capacity::default(), move || {
-            clock.read()
-        });
-
-        files::make(&self.keys).map_err(in_part("the directory of the keys"))?;
-        let custody = FileCustody::open(&self.keys, Isolation::User).map_err(in_part("the directory of the keys"))?;
-        let custody = Arc::new(custody);
-        let builder = site.builder(&fetch(problems.clone())?);
-        let builder = builder.issuer(Arc::clone(&custody)).drivers(DRIVERS);
-        let auth = builder.build(store, &*custody, move || clock.read()).await;
-        let auth = auth.map_err(in_part("the site"))?;
+        let Parts {
+            builder,
+            store,
+            custody,
+            clock,
+        } = self.parts(&site, problems.clone()).await?;
+        let auth = builder.build(store.clone(), &*custody, move || clock.read()).await;
+        let auth = auth.map_err(refused)?;
         site.commit_rules(&auth).await.map_err(in_part("the rules"))?;
 
         let socket = self.keys.join(CONTROL);
         // The last server left its socket.
         drop(fs::remove_file(&socket));
-        let operators = UnixListener::bind(&socket).map_err(in_part("the socket in the directory of the keys"))?;
-        let operators = invitations(operators, format!("{}{JOIN}", site.origin()), auth.clone());
-        let work = site.work().map(|work| {
-            let (auth, problems) = (auth.clone(), problems.clone());
-            tokio::spawn(async move {
-                let failed = |error: &dyn fmt::Display| problems(format_args!("{work}: {error}"));
-                work.run(&auth, sleep, failed).await;
-            })
-        });
-        let mut work: Vec<_> = work.chain([tokio::spawn(operators)]).collect();
+        let socket = UnixListener::bind(&socket).map_err(in_part("the socket in the directory of the keys"))?;
+        let operators = Operators {
+            socket,
+            join: format!("{}{JOIN}", site.origin()),
+            auth: auth.clone(),
+            builder: Auth::builder(site.origin(), site.name()),
+            store,
+            clock,
+        };
         let mut servers = fetch(problems.clone())?;
         servers.egress = Egress::Any;
         let endpoint = site
             .endpoint(servers, self.credential(), problems.clone())
             .map(Arc::new);
-        if let Some(endpoint) = endpoint.clone() {
-            work.push(tokio::spawn(async move { endpoint.check().await }));
-        }
 
+        let log = problems.clone();
         let problems = move |method: &Method, path: &str, problem: &rsauthnz_http::Problem| {
             let cause = core::error::Error::source(problem);
             match cause {
@@ -254,13 +267,28 @@ impl Host {
             }
             None => host::Host::plain(Limits::DEFAULT, problems),
         };
-        let routes = Routes::new(auth).map_err(in_part("the routes"))?.with_timer(sleep);
-        let app = Arc::new((site, endpoint, routes));
+        let routes = Routes::new(auth.clone()).map_err(in_part("the routes"))?;
+        let app = Arc::new((site, endpoint, routes.with_timer(sleep)));
+        let served = Arc::clone(&app);
         let server = host
-            .tokio(self.listen, move |request| answer(Arc::clone(&app), request))
+            .tokio(self.listen, move |request| answer(Arc::clone(&served), request))
             .await;
         let server = server.map_err(|error| format!("the address {}: {error}", self.listen))?;
         ready(server.local_addr());
+
+        // No problem of this work comes before the address, and none of it runs after a start that fails.
+        let (site, endpoint, _) = &*app;
+        let work = site.work().map(|work| {
+            let (auth, problems) = (auth.clone(), log.clone());
+            tokio::spawn(async move {
+                let failed = |error: &dyn fmt::Display| problems(format_args!("{work}: {error}"));
+                work.run(&auth, sleep, failed).await;
+            })
+        });
+        let mut work: Vec<_> = work.chain([tokio::spawn(operators.serve())]).collect();
+        if let Some(endpoint) = endpoint.clone() {
+            work.push(tokio::spawn(async move { endpoint.check().await }));
+        }
         stop.await;
         work.iter().for_each(tokio::task::JoinHandle::abort);
         server.close(STOP).await;
@@ -277,8 +305,16 @@ impl Certificate {
     }
 }
 
+/// What a site needs of its host to start.
+pub(crate) struct Parts {
+    pub(crate) builder: Builder,
+    pub(crate) store: SiteStore,
+    pub(crate) custody: Arc<FileCustody>,
+    pub(crate) clock: PhysicalClock,
+}
+
 /// A site, its MCP endpoint, and its route set.
-type App = (Site, Option<Arc<Endpoint>>, Routes<Files>);
+type App = (Site, Option<Arc<Endpoint>>, Routes<SiteStore>);
 
 /// The answer of a page of the site, of its MCP endpoint, or else of its route set.
 async fn answer(app: Arc<App>, request: Request<Vec<u8>>) -> Response<Vec<u8>> {
@@ -291,28 +327,44 @@ async fn answer(app: Arc<App>, request: Request<Vec<u8>>) -> Response<Vec<u8>> {
     }
 }
 
-/// Answers each operator who sends the name of a person with the link of an invitation at the page `join`.
-async fn invitations(operators: UnixListener, join: String, auth: Auth<Files>) {
-    loop {
-        let Ok((mut operator, _)) = operators.accept().await else {
-            sleep(Duration::from_secs(1)).await;
-            continue;
-        };
-        let served = async {
-            let mut name = String::new();
-            (&mut operator).take(1024).read_to_string(&mut name).await?;
-            let invitation = match Name::new(&name) {
-                Ok(name) => auth.operator_invite(&name).await.map_err(|error| error.to_string()),
-                Err(error) => Err(error.to_string()),
+/// The server of the operators on this host ([`Host::ask`]).
+struct Operators {
+    socket: UnixListener,
+    /// The address of the page of an invitation.
+    join: String,
+    auth: Auth<SiteStore>,
+    /// The builder of an upgrade.
+    builder: Builder,
+    store: SiteStore,
+    clock: PhysicalClock,
+}
+
+impl Operators {
+    async fn serve(mut self) {
+        loop {
+            let Ok((mut operator, _)) = self.socket.accept().await else {
+                sleep(Duration::from_secs(1)).await;
+                continue;
             };
-            let answer = match invitation {
-                Ok(invitation) => format!("+{join}#{}", invitation.as_str()),
-                Err(error) => format!("-{error}"),
-            };
-            operator.write_all(answer.as_bytes()).await
-        };
-        // An operator who stops before the answer asks again.
-        drop(timeout(STOP, served).await);
+            let (mut request, mut bytes) = (String::new(), (&mut operator).take(1024));
+            // An operator who stops before the answer asks again.
+            if let Ok(Ok(_)) = timeout(STOP, bytes.read_to_string(&mut request)).await {
+                let answer = self.answer(&request).await;
+                let answer = answer.map_or_else(|error| format!("-{error}"), |answer| format!("+{answer}"));
+                drop(timeout(STOP, operator.write_all(answer.as_bytes())).await);
+            }
+        }
+    }
+
+    /// The link of an invitation for `invite` with the name of a person, and no text for `upgrade`.
+    async fn answer(&mut self, request: &str) -> Result<String, Failure> {
+        if let Some(name) = request.strip_prefix("invite ") {
+            let invitation = self.auth.operator_invite(&Name::new(name)?).await?;
+            return Ok(format!("{}#{}", self.join, invitation.as_str()));
+        }
+        (request == "upgrade").ok_or("the server has another release than this command")?;
+        self.builder.upgrade(&mut self.store, self.clock.read()).await?;
+        Ok(String::new())
     }
 }
 
@@ -323,11 +375,32 @@ pub(crate) fn fetch(problems: impl Fn(fmt::Arguments<'_>) + Send + Sync + 'stati
 }
 
 /// Puts the name of a part of the host before its error.
-fn in_part<E: fmt::Display>(part: &str) -> impl Fn(E) -> Failure {
+pub(crate) fn in_part<E: fmt::Display>(part: &str) -> impl Fn(E) -> Failure {
     move |error| format!("{part}: {error}").into()
 }
 
-fn path(field: Field) -> Result<PathBuf, Error> {
+/// The cause of a site that does not start. It names the command for a cause that an operator corrects with one.
+pub(crate) fn refused(error: auth::Error<store::Error>) -> Failure {
+    let cause = match error {
+        auth::Error::Secret | auth::Error::Issuer => {
+            "the directory \"keys\" does not have the keys of this site. Correct its path, or make new keys for lost ones: \
+             rsauthnz-site replace-keys SITE HOST"
+        }
+        auth::Error::Driver(driver::Error::Restored) => {
+            "the store is an earlier one than its journal. Apply the journal: rsauthnz-site restore SITE HOST"
+        }
+        auth::Error::Store(store::Error::Directory(files::Error::Form)) => {
+            "a file of the store is missing or damaged. Put a backup back: rsauthnz-site restore SITE HOST FILE"
+        }
+        auth::Error::Driver(driver::Error::Closed) => {
+            "the site moved to another store. Only when that move stopped, open this one: rsauthnz-site reopen SITE HOST"
+        }
+        error => return in_part("the site")(error),
+    };
+    cause.into()
+}
+
+pub(crate) fn path(field: Field) -> Result<PathBuf, Error> {
     field.parse("the path of a file or a directory", |path| {
         (!path.is_empty()).then(|| path.into())
     })

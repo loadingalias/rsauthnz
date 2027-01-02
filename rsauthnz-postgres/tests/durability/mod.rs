@@ -142,7 +142,7 @@ async fn writer(address: SocketAddr, cut: Cut) {
             Effect::Sync(_) => Some(if committed { Cut::CreationSync } else { Cut::EndSync }),
             _ => None,
         };
-        let output = execute(&mut pg.binding, effect).await;
+        let output = execute(&mut pg.binding, effect).await.expect("a primitive");
         if let Some(here) = point {
             assert_matches!(
                 output,

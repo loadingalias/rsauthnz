@@ -27,6 +27,8 @@ tokio = { version = "1.54.1", default-features = false, features = ["sync"] }
 
 [dev-dependencies]
 earlier = { path = "earlier" }
+# The program of one site, whose operator upgrades its store with a command.
+rsauthnz-site = { path = "../rsauthnz-site" }
 # The JSON of the test authenticator, and its keys.
 rscodec = { workspace = true, features = ["base64", "json"] }
 rscrypto = { workspace = true, features = ["ecdsa-p256", "ed25519", "ml-dsa", "sha2"] }

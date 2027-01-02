@@ -27,7 +27,7 @@ use rsauthnz::limits::{Limit, Limits};
 use rsauthnz::local::{self, Admission, Admitted, Authority, Bootstrap, Error, Failure, HostGrant, Offer, Unlink};
 use rsauthnz::passkey::{Keys, RelyingParty};
 use rsauthnz::store::driver::Stamp;
-use rsauthnz::store::driver::{Answer, Driver, Plan};
+use rsauthnz::store::driver::{Answer, Driver, Output, Plan};
 use rsauthnz::store::{self, Profile, Store};
 use rsauthnz::time::{Reading, ReadingSource};
 use rsauthnz::transition::{self, Change, OperationId, Outcome, Proposal};
@@ -158,7 +158,7 @@ impl<'c> World<'c> {
     fn run(&mut self) {
         while let Some(effect) = self.driver.effect() {
             self.log.push_str(&format!("{effect:?}\n"));
-            let output = ready(rsauthnz::store::driver::execute(&mut self.memory, effect));
+            let output = ready(rsauthnz::store::driver::execute(&mut self.memory, effect)).unwrap_or(Output::Failed);
             self.log.push_str(&format!("{output:?}\n"));
             self.driver.give(output).unwrap();
         }

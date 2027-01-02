@@ -6,12 +6,12 @@ A release reads the store of the release before it, and of no earlier one. So ta
 
 ## Upgrade the servers and the store
 
-1. Build your server with the next release of the rsauthnz crates.
+1. Take the next release of the [site program](site.md), or build your server with the next release of the rsauthnz crates.
 2. Replace the servers of the site one at a time. The old and the new servers use the same store, so you can go back to the
-   old release until step 4.
+   old release until step 4. A site with one server stops for the time of a restart.
 3. When each server runs the new release, make sure that no old server runs or starts again.
-4. Upgrade the store one time, for example from a command of your server. Give the builder the `limits` of your site, if you
-   changed them:
+4. Upgrade the store one time. With the site program, run `rsauthnz-site upgrade host.jsonc` on one host. With your own server,
+   make this call, for example from a command of it. Give the builder the `limits` of your site, if you changed them:
 
    ```rust
    Auth::builder("https://app.example", "Example").upgrade(&mut store, clock()).await?;

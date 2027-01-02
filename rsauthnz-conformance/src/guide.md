@@ -383,8 +383,8 @@ length that `prefix_bytes` gives.
 
 ## 8. Keep the restore journal
 
-A binding that supports restore implements [`Journal`]. The driver writes the record format, checks the hash chain,
-and applies the rules ([`journal`]). The binding stores bytes.
+A binding that supports restore implements [`Journal`], with the error type of its [`Store`](rsauthnz::store::Store). The driver
+writes the record format, checks the hash chain, and applies the rules ([`journal`]). The binding stores bytes.
 
 1. Keep the journal outside the failure domain of the snapshots, and declare it in [`Restore::Journal`].
 2. Implement [`Journal::append`]. Compare the request instance and `append.after()` at the journal in the same atomic write.
@@ -435,9 +435,9 @@ A failed sync stops commits too. A confirmed transaction conflict returns [`Comm
 
 The application drives the binding with [`Driver`]. [`Driver::run`] gives each primitive call of the driver, an
 [`Effect`], to the binding, and each [`Output`] back to [`Driver::give`], until the driver waits for a request. An error
-of a primitive gives [`Output::Failed`], and nothing retries the primitive. [`Driver::commit`] submits a proposal, runs
-the driver, and recovers a lost reply. [`execute`] makes the call of one effect, for a host that does work between two
-effects, such as a count of the journal appends. These functions are the same for each binding.
+of a primitive gives [`Output::Failed`], and nothing retries the primitive. `run` then gives you the first error, for your log.
+[`Driver::commit`] submits a proposal, runs the driver, and recovers a lost reply. [`execute`] makes the call of one effect, for
+a host that does work between two effects, such as a count of the journal appends. These functions are the same for each binding.
 
 1. Make the driver with [`Driver::new`], from the [`Profile`] of the declaration of the binding and the [`Limits`].
    It refuses a record bound below [`record_bytes_min`] ([step 1](#1-declare-the-guarantees)).

@@ -6,6 +6,8 @@
 - **The journal database** holds the [restore journal](restore.md) and the number that excludes old servers. Put it on
   another host or cluster with its own backups, so that no failure loses both databases.
 
+The [site program](site.md#use-postgresql) needs only step 1 below. Its host file names both databases.
+
 ## Connect a site
 
 1. Make a role for the site in each database, with a SCRAM-SHA-256 password. It needs `CREATE` on the schema for the first
