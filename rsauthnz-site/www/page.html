@@ -1,13 +1,18 @@
 <!doctype html>
-<html lang="en">
+<html lang="{language}">
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width">
 <title>{title}</title>
+<link rel="icon" href="/icon.svg">
 <link rel="stylesheet" href="/site.css">
+<link rel="modulepreload" href="/rsauthnz.js">
+<link rel="modulepreload" href="/rsauthnz-components.js">
 <script type="module" src="/site.js"></script>
-<header><a href="/">{name}</a></header>
+<header>
+{site}
+<nav>{places}</nav>
+</header>
 <main>
-<h1>{title}</h1>
-{components}{invite}
+{heading}{components}{invite}
 </main>
 </html>

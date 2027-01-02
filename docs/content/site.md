@@ -36,6 +36,12 @@ Only `origin` and `name` are necessary. This file has each field:
   "origin": "https://auth.example.com",
   "name": "Example",
 
+  // The language of the pages, with the form of their numbers and times. "words" has the texts.
+  "language": "en",
+
+  // The color of the buttons, the links, and the icon. The pages correct it so that each person can read it.
+  "color": "#1f3f9e",
+
   // The domain of the passkeys: the host of the origin, or a domain above it. A later change ends each passkey.
   "domain": "example.com",
 
@@ -140,6 +146,9 @@ Only `origin` and `name` are necessary. This file has each field:
   file.
 - A change serves after the next start. A change of `rules` also stops the access of each agent, until its owner gives it
   again.
+
+A person has two pages. `/` shows what waits for a decision, and what each agent can do alone. `/settings` has the account. A
+link opens each other page: `/join`, `/recover`, `/cli`, `/agent`, `/approve`, or `/oauth/authorize`.
 
 ## Serve the site
 

@@ -182,6 +182,7 @@ your own, show each session of `sessions()` and each agent of `agents()`. For ea
 - Mark an agent whose `grant` is `null`. It has no access, and the owner can find an agent that they did not add.
 - `grant.lastUse` is the start of the 5-minute window of the last use, in Unix seconds. It is `null` before the first use.
 - `grant.spent` has the sum of the current window of each budget.
+- `grant.alone` has the most that the agent [can do with no approval](budgets.md#show-what-an-agent-can-do-alone).
 - Offer `revokeGrant(agent)`, and `revokeAgent(agent)`, which also ends the identity of the agent.
 
 A [recovery](recovery.md) of the account keeps its agents. Ask the owner to review this page after it.
@@ -206,7 +207,8 @@ let live = history.grants(at); // `None`: the history does not know this time.
 ```
 
 This history starts with an empty store at `start`. After a page with a `gap`, call `history.gap()`, because records are
-lost. [Read the audit log](storage.md#read-the-audit-log) has the cursor and the retention.
+lost. [Read the audit log](storage.md#read-the-audit-log) has the cursor and the retention. `grant::alone` of these grants gives
+the most that all agents of the site [can do with no approval](budgets.md#show-what-an-agent-can-do-alone).
 
 ## Lost answers and restore
 

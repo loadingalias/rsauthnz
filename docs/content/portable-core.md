@@ -58,7 +58,7 @@ Quit Safari before each run, and keep the Mac unlocked. Safari shows one window 
 
 | Failure | Cause |
 | --- | --- |
-| `gave another report` | A case has another result in that browser. The command prints each line that differs from `xtask/portable/report.txt` and `examples/web/examples/journeys/report.txt` |
+| `gave another report` | A case has another result in that browser. The command prints each line that differs from `xtask/portable/report.txt` and `rsauthnz-site/examples/journeys/report.txt` |
 | `closure:` | The core got another crate, or native custody. Review the crate, and add it to `CLOSURE` in `xtask/src/portable.rs` |
 | `module:` | The module has an import, shared memory, or another export |
 | `trap:` in a report | The module panicked |

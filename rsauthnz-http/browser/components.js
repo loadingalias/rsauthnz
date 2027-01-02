@@ -31,49 +31,114 @@ const STYLE = new CSSStyleSheet();
 STYLE.replaceSync(`
 :host {
   display: block;
-  margin-block: 2em;
-  --accent: var(--rsauthnz-accent, light-dark(#0b57d0, #a8c7fa));
-  --accent-text: var(--rsauthnz-accent-text, light-dark(#fff, #062e6f));
-  --danger: var(--rsauthnz-danger, light-dark(#b3261e, #f2b8b5));
+  container-type: inline-size;
+  margin-block: 2.5em;
+  --accent: var(--rsauthnz-accent, light-dark(#1f3f9e, #b3c5ff));
+  --accent-text: var(--rsauthnz-accent-text, light-dark(#fff, #0b1b4d));
+  --danger: var(--rsauthnz-danger, light-dark(#a3201a, #ffb4ab));
   --line: var(--rsauthnz-line, light-dark(#767676, #8e8e8e));
   --radius: var(--rsauthnz-radius, 0.5em);
+  /* The second text, and a line or a surface that no person must see to use the page. */
+  --quiet: color-mix(in srgb, currentColor 72%, transparent);
+  --rule: color-mix(in srgb, currentColor 16%, transparent);
+  --surface: color-mix(in srgb, currentColor 5%, transparent);
 }
-h2 { font-size: 1.25em; margin: 0 0 0.5em }
-section + section { margin-block-start: 2em }
-ul { list-style: none; margin: 0 0 0.75em; padding: 0 }
-li { padding-block: 0.75em; border-block-end: 1px solid var(--line) }
-li li { padding-block: 0.25em; border: 0 }
-li ul, li details { margin: 0 }
-li div { font-size: 0.9em }
-p, dl, form, details, fieldset, label { margin: 0.75em 0 }
-dt { font-weight: bold }
-dd { margin: 0 0 0.75em }
-dd q { display: block; border-inline-start: 0.25em solid var(--line); padding-inline-start: 0.5em }
-h2, strong, dd, code, legend, [role=status] { overflow-wrap: anywhere }
+h2, h3 { line-height: 1.3; margin: 0 0 0.75em }
+h2 { font-size: 1.25em }
+h3 { font-size: 1.1em; margin: 0 }
+h2, h3, p { text-wrap: pretty }
+section + section { margin-block-start: 2.5em }
+ul { list-style: none; margin: 0 0 1em; padding: 0 }
+p, dl, form, details, fieldset, label { margin: 1em 0 }
+li {
+  display: flex; flex-wrap: wrap; gap: 0.25em 1.5em; align-items: center;
+  padding-block: 1em; border-block-end: 1px solid var(--rule);
+}
+li > * { flex: 1 0 100%; min-inline-size: 0; margin: 0 }
+li > :first-child { flex: 1 1 12em }
+li > .actions { flex: none; margin: 0 }
+dt, .quiet { color: var(--quiet) }
+dd { margin: 0 }
+dl > div + div { margin-block-start: 0.75em }
+.quiet { font-size: 0.9em }
+/* Each fact is a short text of its own. */
+.facts { display: flex; flex-wrap: wrap; gap: 0 1.25em }
+/* An open part takes the line, and its summary stays in its place. */
+.part { display: flex; flex-wrap: wrap; gap: 0.5em 1.5em; align-items: center }
+.part > * { margin: 0 }
+.part > details[open] { flex: 1 0 100% }
+/* The words of an agent are in pencil, with each space. What the person does is in ink, the accent. */
+q {
+  display: block; color: var(--quiet); border-inline-start: 0.2em solid var(--line); padding-inline-start: 0.75em;
+  white-space: pre-wrap;
+}
+/* Only what waits for a decision is a card. */
+.card { display: block; padding: 1.25em; border: 0; border-radius: var(--radius); background: var(--surface) }
+.card > * { margin-block: 1em }
+.card > :first-child { margin-block-start: 0 }
+.card + .card { margin-block-start: 1em }
+.card > :last-child { margin-block-end: 0 }
+/* The most that an agent can do with no question to the person, and each amount that the person approves. */
+.most, .amount { line-height: 1.35; font-weight: 600; text-wrap: balance }
+.most { font-size: 1.25em }
+.all, .amount { font-size: 1.5em }
+/* The controls below the sentence keep their place while the person writes an amount. */
+.live:has(+ .actions) { min-block-size: 3.4em }
+.most, .amount, .facts { font-variant-numeric: tabular-nums }
+.spent { block-size: 0.375em; margin-block: 0.5em; border-radius: 1em; background: var(--rule); overflow: hidden }
+.spent > div { block-size: 100%; background: var(--accent) }
+.rights > li > :first-child { font-weight: 500 }
+h2, h3, strong, p, dd, code, legend, .facts, .rights, [role=status] { overflow-wrap: anywhere }
 dd code, li code { word-break: break-all }
-fieldset { min-inline-size: 0; border: 1px solid var(--line); border-radius: var(--radius) }
+fieldset { min-inline-size: 0; padding: 0; border: 0 }
+legend { padding: 0; font-weight: 600 }
 label { display: block }
-input, select {
-  display: block; box-sizing: border-box; inline-size: 100%; max-inline-size: 24em; margin-block-start: 0.25em;
-}
+input, select { display: block; box-sizing: border-box; inline-size: 100%; max-inline-size: 24em; margin-block-start: 0.25em }
 input, select, button {
-  font: inherit; color: inherit; background: transparent; padding: 0.5em 0.75em; min-block-size: 2.5em;
+  font: inherit; color: inherit; background: transparent; padding: 0.5em 0.9em; min-block-size: 2.75em;
   border: 1px solid var(--line); border-radius: var(--radius);
 }
-/* Safari gives a select no padding and no minimum size. */
-select { block-size: 2.5em }
-button { margin-block: 0.25em; margin-inline: 0 0.5em; cursor: pointer }
+/* The browsers draw three forms of a select, so this one has its own arrow. */
+select { appearance: none; padding-inline-end: 2.5em; text-overflow: ellipsis }
+label:has(> select) { position: relative; max-inline-size: 24em }
+label:has(> select)::after {
+  content: ""; position: absolute; inset-block-end: 1.25em; inset-inline-end: 1.1em; inline-size: 0.45em;
+  block-size: 0.45em; border: solid; border-width: 0 0.12em 0.12em 0; rotate: 45deg; pointer-events: none;
+}
+option { color: CanvasText; background: Canvas }
+button { cursor: pointer }
+.actions { display: flex; flex-wrap: wrap; gap: 0.5em; margin-block: 1em }
 button.main { background: var(--accent); color: var(--accent-text); border-color: var(--accent) }
 button.danger { color: var(--danger); border-color: var(--danger) }
 [aria-busy=true] button { cursor: progress }
 summary { inline-size: fit-content; padding-block: 0.5em; cursor: pointer }
+summary h2 { display: inline; margin: 0 }
 a { color: var(--accent) }
 :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px }
+/* A text that has the focus, because no control is there. */
+div:focus-visible { outline: none }
 [hidden] { display: none }
+.door { max-inline-size: 24em }
+.door > :first-child { margin-block-start: 0 }
+.door button { inline-size: 100% }
+@container (max-width: 28em) {
+  .actions > button, .part > button { flex: 1 1 auto }
+}
+@container (min-width: 28em) {
+  dl > div, .rights > li { display: grid; grid-template-columns: minmax(7em, 1fr) 3fr; gap: 1.5em; align-items: baseline }
+  .rights > li { grid-template-columns: 2fr 3fr }
+}
+/* What it is, and what it means. */
+@container (min-width: 38em) {
+  .agent, :host(:is(rsauthnz-account, rsauthnz-invite)) section {
+    display: grid; grid-template-columns: 1fr 3fr; gap: 1.5em; align-items: baseline;
+  }
+  .agent > div > :first-child, section > div > :first-child { margin-block-start: 0 }
+}
 /* The status line stays in view, and \`say\` keeps the control with the focus above it. */
 [role=status] { position: sticky; inset-block-end: 0; margin: 0 }
 [role=status]:not(:empty) {
-  padding: 0.75em; color: CanvasText; background: Canvas; border: 1px solid var(--line); border-radius: var(--radius);
+  padding: 0.75em 1em; color: CanvasText; background: Canvas; border: 1px solid var(--line); border-radius: var(--radius);
 }
 [role=status] code { display: block; margin-block: 0.5em; user-select: all }
 a, button, input, select, summary { scroll-margin-block: 1em calc(1em + var(--covered, 0px)) }
@@ -93,6 +158,8 @@ const MINUTE = {
   year: "numeric", month: "short", day: "numeric", hour: "numeric", minute: "2-digit", timeZoneName: "short",
 };
 const time = (seconds) => when(seconds, MINUTE);
+// The time of a sentence: its day, and its minute when it is near.
+const near = (seconds) => seconds * 1000 - Date.now() > 2 * 86400000 ? when(seconds, { dateStyle: "long" }) : time(seconds);
 // The server keeps the last use of a passkey as the start of its day in UTC.
 const day = (seconds) => when(seconds, { dateStyle: "medium", timeZone: "UTC" });
 // The number and the unit of a length in seconds, in the largest unit with no rest.
@@ -114,19 +181,24 @@ function el(tag, properties, ...children) {
 }
 
 const note = (...text) => el("p", {}, ...text);
-const section = (title, ...nodes) => el("section", {}, el("h2", {}, title), ...nodes);
+const quiet = (...text) => el("p", { className: "quiet" }, ...text);
+const section = (title, ...nodes) => el("section", {}, el("h2", {}, title), el("div", {}, ...nodes));
 const more = (title, ...nodes) => el("details", {}, el("summary", {}, title), ...nodes);
-const list = (items) => items.length > 0 && el("ul", { role: "list" }, ...items);
-const key = (fingerprint) => fingerprint && el("div", {}, t("Key"), " ", el("code", {}, fingerprint));
+const list = (items, className = "") => items.length > 0 && el("ul", { role: "list", className }, ...items);
+const actions = (...buttons) => el("div", { className: "actions" }, ...buttons);
+const digest = (fingerprint) => fingerprint && el("code", {}, fingerprint);
 const field = (label, properties) => el("label", {}, label, el("input", properties));
+// Each row has a name, a value, and for a value that needs one, its style.
 const facts = (...rows) => el("dl", {}, rows.filter(([, value]) => value)
-  .map(([name, value]) => el("div", {}, el("dt", {}, name), el("dd", {}, value))));
+  .map(([name, value, className = ""]) => el("div", {}, el("dt", {}, name), el("dd", { className }, value))));
 
-const line = (facts) => el("div", {}, facts.filter(Boolean).flatMap((fact) => [" · ", fact]).slice(1));
+// The short texts of `facts` in one line.
+const line = (facts) => el("div", { className: "quiet facts" },
+  facts.filter(Boolean).flatMap((fact) => [" ", el("span", {}, fact)]));
 
-// An item of a list: its name, its facts in one line, and its controls. Each control names the item to a screen reader.
+// An item of a list: its name with its facts, and its nodes. Each control names the item to a screen reader.
 function item(name, facts, ...nodes) {
-  const node = el("li", {}, el("strong", {}, name), line(facts), ...nodes);
+  const node = el("li", {}, el("div", {}, el("h3", {}, name), facts.some(Boolean) && line(facts)), ...nodes);
   for (const control of node.querySelectorAll("button, summary")) {
     control.ariaLabel = `${control.textContent}: ${name}`;
   }
@@ -198,16 +270,18 @@ addEventListener("pageshow", ({ persisted }) => persisted && shown.size && locat
 
 /** The base of each component. `show(me)` gives the nodes of the current state, and `run` makes one change. React and Vue
  * set a member in place of an attribute with its name, so no member has the name of an attribute.
- * Events: `failed` (`detail`: the error), and `signedin` and `signedout` after a change of the session. */
+ * Events: `failed` (`detail`: the error), and `signedin` and `signedout` after a change of the session.
+ * States for a style sheet: `:state(signed-in)` or `:state(signed-out)`. */
 class Component extends HTMLElement {
   static observedAttributes = ["query"];
 
   /** The query of the request that a review shows. */
   search;
-  #body = el("div");
+  #body = el("div", { tabIndex: -1 });
   #status = el("div", { tabIndex: -1 });
   // The height of the status line.
   #height = new CSSStyleSheet();
+  #states = this.attachInternals().states;
   #turn;
   #owner;
   #busy = false;
@@ -261,6 +335,8 @@ class Component extends HTMLElement {
       // A secret of the status line is for one person.
       if (me?.userId !== this.#owner) this.say();
       this.#owner = me?.userId;
+      this.#states.clear();
+      this.#states.add(me ? "signed-in" : "signed-out");
       nodes = me || this.open ? await this.show(me) : this.#door();
     } catch (error) {
       failure = error;
@@ -278,7 +354,8 @@ class Component extends HTMLElement {
     if (next) this.#status.append(" ", next);
   }
 
-  // Shows `nodes`. The focus stays at the control in the same place, and never goes back to the start of the page.
+  // Shows `nodes`. The focus stays at the control in the same place, or at the nodes when they have none. It never goes back
+  // to the start of the page.
   #put(nodes) {
     const controls = () => [...this.#body.querySelectorAll("a, button, input, select, summary")];
     const { activeElement } = this.shadowRoot;
@@ -286,7 +363,10 @@ class Component extends HTMLElement {
     this.#body.replaceChildren(...nodes.filter(Boolean));
     if (activeElement) {
       const next = controls()[Math.min(at, controls().length - 1)];
-      (next?.closest("details:not([open])")?.firstElementChild ?? next ?? this.#status).focus();
+      const rest = this.#body.firstChild ? this.#body : this.#status;
+      (next?.closest("details:not([open])")?.firstElementChild ?? next ?? rest).focus();
+      // Safari moves the page while the nodes change.
+      this.#reveal();
     }
     this.#offer();
   }
@@ -392,7 +472,7 @@ class Component extends HTMLElement {
       const [values, button] = [Object.fromEntries(new FormData(form)), event.submitter?.value];
       this.run(() => action(values, button), refusal);
     };
-    const form = el("form", { onsubmit }, ...nodes, el("button", { className: kind }, text), ...others);
+    const form = el("form", { onsubmit }, nodes, actions(el("button", { className: kind }, text), ...others));
     return form;
   }
 
@@ -412,11 +492,10 @@ class Component extends HTMLElement {
       await signUp(name);
       return this.first();
     };
-    return [
-      this.button(t("Sign in with a passkey"), entry, {
+    return [el("div", { className: "door" },
+      actions(this.button(t("Sign in with a passkey"), entry, {
         kind: "main", refusal: "This passkey opens no account here. Use another passkey, or recover the account.",
-      }),
-      ...this.#providers(this.#next),
+      }), ...this.#providers(this.#next)),
       site.signUp && this.form(t("Make an account"), [
         field(t("Name of a new account"), { ...NAME, autocomplete: "username webauthn" }),
       ], create, {
@@ -425,7 +504,7 @@ class Component extends HTMLElement {
           el("button", { value: issuer }, t("Make an account with {name}", { name }))),
       }),
       more(t("I lost my passkeys"), this.recovery()),
-    ];
+    )];
   }
 
   // The sign-in at each provider. The browser then opens `next`, or this page again.
@@ -500,7 +579,7 @@ class Component extends HTMLElement {
 
   /** The person who is signed in, and the end of the session. */
   present({ displayName }) {
-    return [note(t("Signed in as {name}.", { name: displayName })), this.leave()];
+    return [el("div", { className: "part" }, note(t("Signed in as {name}.", { name: displayName })), this.leave())];
   }
 
   leave() {
@@ -603,20 +682,21 @@ class Account extends Component {
         open.current && t("This browser"),
         t("Signed in {time}", { time: time(open.started) }),
         t("Last use {time}", { time: time(open.used) }),
-      ], open.current ? this.leave() : this.button(t("End"), () => revoke(open.key)))))),
+      ], actions(open.current ? this.leave() : this.button(t("End"), () => revoke(open.key))))))),
       section(t("Recovery code"),
         note(t("The code opens your account after you lose your passkeys. A new code ends the earlier one.")),
         this.button(t("Make a new code"), async () => [
           t("Keep this code apart from your devices. The page shows it one time:"), secret(await recoveryCode()),
         ])),
       clis?.clis.length > 0 && section(t("CLIs"), list(clis.clis.map(({ serial, name, fingerprint, expires }) =>
-        item(name, [t("Until {time}", { time: time(expires) })], key(fingerprint),
-          this.button(t("Disconnect"), () => change("/clis/disconnect", { serial })))))),
+        item(name, [t("Until {time}", { time: time(expires) })],
+          actions(this.button(t("Disconnect"), () => change("/clis/disconnect", { serial }))),
+          more(t("Key"), digest(fingerprint)))))),
       providers.length > 0 && section(t("Sign-in providers"),
         list(links.map((link) => item(site.providers[link.issuer] ?? link.issuer, [],
-          this.button(t("Unlink"), () => unlinkProvider(link), { refusal: LAST })))),
-        providers.filter((issuer) => !links.some((link) => link.issuer === issuer)).map((issuer) =>
-          this.button(t("Link {name}", { name: site.providers[issuer] }), () => away(linkProvider(issuer))))),
+          actions(this.button(t("Unlink"), () => unlinkProvider(link), { refusal: LAST }))))),
+        actions(providers.filter((issuer) => !links.some((link) => link.issuer === issuer)).map((issuer) =>
+          this.button(t("Link {name}", { name: site.providers[issuer] }), () => away(linkProvider(issuer)))))),
       section(t("Your data"),
         this.button(t("Export"), async () => {
           const data = JSON.stringify(await exportAccount(), null, 2);
@@ -646,25 +726,68 @@ const currency = (unit) => unit.startsWith("iso4217:") && unit.slice("iso4217:".
 const places = (unit) => currency(unit) && new Intl.NumberFormat("en", { style: "currency", currency: currency(unit) })
   .resolvedOptions().maximumFractionDigits || 0;
 const unitName = (unit) => word(unit) === unit && currency(unit) || word(unit);
-const amount = (steps, unit) => `${decimal(String(steps), places(unit))} ${unitName(unit)}`;
+// The number and its unit stay in one line.
+const amount = (steps, unit) => `${decimal(String(steps), places(unit))}\u00a0${unitName(unit)}`;
 
 const same = (one, other) => one.resource === other.resource && one.action === other.action;
 // The words of an action and of its resource. An empty word leaves one out.
-const named = ({ action, resource }) => [word(action), word(resource)].filter(Boolean).join(" · ");
+const named = ({ action, resource }) => [word(action), word(resource)].filter(Boolean).join(", ");
 // The permission `wanted` of a request, with the budget that the page has for it when the request has none.
 const capped = (wanted) =>
   ({ ...wanted, budget: wanted.budget ?? site.permissions.find((other) => same(other, wanted))?.budget });
 // The one permission of `offered`, which starts as given. The person selects each of more.
-const alone = (offered) => offered.length === 1 ? offered : [];
+const single = (offered) => offered.length === 1 ? offered : [];
+// A threshold of zero is below each cost, so it asks for each operation too.
+const asks = ({ approval, budget }) => approval || budget?.threshold === 0;
+const now = () => Math.floor(Date.now() / 1000);
 
-// The controls that give access: a choice for each permission of `offered`, with its budget, and the end. `given` has
-// the permissions that start as given. `until` is the end that the request names or that the grant has. `latest` is the
-// latest end. With `needed`, the person must give something. `read()` gives the terms of the grant.
-function access(offered, given, { until, latest = Infinity, needed = true } = {}) {
+// The most that `permissions` give until `deadline` with no question to the person: the calculation of `grant::alone` in
+// the server, for values that the person edits. A budget with the unit and the period of the grant `held` keeps its
+// window. A sum can be above the numbers of JavaScript. An amount that is not complete gives nothing.
+function alone(permissions, deadline, held) {
+  const [most, unlimited] = [{}, []];
+  for (const permission of permissions) {
+    const { budget } = permission;
+    if (asks(permission)) continue;
+    if (!budget) {
+      unlimited.push(permission);
+      continue;
+    }
+    const { limit, unit, period } = budget;
+    if (!(limit > 0)) return undefined;
+    const earlier = held?.permissions.find((one) => same(one, permission))?.budget;
+    const kept = earlier?.unit === unit && (earlier.period ?? 0) === (period ?? 0);
+    const { start, sum } = kept ? held.spent.find((one) => same(one, permission)) : { start: now(), sum: 0 };
+    // A rest of less than a minute before the deadline is a part of the last window.
+    const later = period ? Math.max(Math.floor((deadline - 60 - start) / period), 0) : 0;
+    most[unit] = (most[unit] ?? 0n) + BigInt(Math.max(limit - sum, 0)) + BigInt(limit) * BigInt(later);
+  }
+  return { most, unlimited };
+}
+
+// The sentences of what an agent can do with no question to the person, from `alone` of a grant.
+function said({ most, unlimited }, deadline) {
+  const time = near(deadline);
+  const texts = Object.entries(most).map(([unit, steps]) => t(currency(unit)
+    ? "Without asking you, it can spend at most {amount} until {time}."
+    : "Without asking you, it can use at most {amount} until {time}.", { amount: amount(steps, unit), time }));
+  if (unlimited.length) {
+    texts.push(t("Without asking you and with no limit, until {time}: {access}.",
+      { access: unlimited.map(named).join("; "), time }));
+  }
+  return texts.length ? texts : [t("It can do nothing without asking you.")];
+}
+const largest = (texts, className = "most") => texts.map((text) => el("p", { className }, text));
+
+// The controls that give access: a choice for each permission of `offered`, with its budget, the end, and the sentence of
+// what they give. `given` has the permissions that start as given. `until` is the end that the request names or that the
+// grant has. `latest` is the latest end. With `needed`, the person must give something. `held` is the grant that the new
+// one replaces. `read()` gives the terms of the grant.
+function access(offered, given, { until, latest = Infinity, needed = true, held } = {}) {
   if (!offered.length) return { nodes: [], read: () => ({ permissions: [] }) };
   const rows = offered.map((permission) => {
-    const held = given.find((other) => same(permission, other));
-    const { unit, limit, period, threshold } = (held ?? permission).budget ?? {};
+    const start = given.find((other) => same(permission, other));
+    const { unit, limit, period, threshold } = (start ?? permission).budget ?? {};
     const digits = unit && places(unit);
     // A number field changes its value when the person scrolls, so an amount is a text in the form of the language. Its
     // pattern refuses zero, and more digits than a number holds.
@@ -678,13 +801,13 @@ function access(offered, given, { until, latest = Infinity, needed = true } = {}
     const name = named(permission);
     const mode = choice(unit ? t("Access") : name,
       [["", t("Do not allow")], ["allow", t("Allow")], ["ask", t("Ask me each time")]],
-      held ? held.approval ? "ask" : "allow" : "");
+      start ? asks(start) ? "ask" : "allow" : "");
     const values = unit && { unit: unitName(unit), time: period && lasting(period) };
     const most = unit && steps(t(period ? "Limit for {time}, in {unit}" : "Limit, in {unit}", values), limit, true);
     const over = unit && steps(t("Ask me for more than this, in {unit}", values), threshold, false);
-    const number = ({ control: { value } }) => {
+    const number = ({ control: { validity, value } }) => {
       const [whole, part = ""] = value.split(point);
-      return value ? Number(whole + part.padEnd(digits, "0")) : undefined;
+      return value && validity.valid ? Number(whole + part.padEnd(digits, "0")) : undefined;
     };
     const { control } = mode;
     return {
@@ -702,27 +825,26 @@ function access(offered, given, { until, latest = Infinity, needed = true } = {}
       }] : [],
     };
   });
-  const adjust = () => {
-    for (const row of rows) row.adjust();
-    const none = needed && rows.every((row) => !row.control.value);
-    rows[0].control.setCustomValidity(none ? t("Select the access that you give.") : "");
-  };
-  for (const row of rows) row.control.onchange = adjust;
-  adjust();
-  const now = () => Math.floor(Date.now() / 1000);
   const ends = [1 / 24, 0.5, 1, 7, 30, 90, 365].map((days) => days * 86400)
     .filter((seconds) => now() + seconds < latest);
   const relative = new Intl.RelativeTimeFormat(lang());
   const end = choice(t("End of the access"), [
     ...until ? [["", time(until)]] : [], ...ends.map((seconds) => [seconds, relative.format(...span(seconds))]),
   ], until ? "" : 30 * 86400);
-  return {
-    nodes: [...rows.map((row) => row.node), end],
-    read: () => ({
-      permissions: rows.flatMap((row) => row.read()),
-      deadline: end.control.value ? now() + Number(end.control.value) : until,
-    }),
+  const read = () => ({
+    permissions: rows.flatMap((row) => row.read()),
+    deadline: end.control.value ? now() + Number(end.control.value) : until,
+  });
+  const sentence = el("div", { className: "live", ariaLive: "polite" });
+  const adjust = () => {
+    for (const row of rows) row.adjust();
+    const { permissions, deadline } = read();
+    rows[0].control.setCustomValidity(needed && !permissions.length ? t("Select the access that you give.") : "");
+    const given = alone(permissions, deadline, held);
+    sentence.replaceChildren(...given ? largest(said(given, deadline)) : []);
   };
+  adjust();
+  return { nodes: [el("div", { oninput: adjust }, rows.map((row) => row.node), end), sentence], read };
 }
 
 // The terms of an optional first grant: none when the person gives nothing.
@@ -737,62 +859,104 @@ const ROUTES = {
   child: "Enrolled by another agent",
 };
 
-/** `<rsauthnz-agents>`: the agents of the person with their access, the change and the end of each one, and one stop
- * for all of them. */
+// The rule of `permission` in the grant `held`, and what its current window spent.
+function right(permission, held) {
+  const { budget } = permission;
+  const rules = [asks(permission) ? t("Asks you each time") : !budget && t("No limit")];
+  const state = [];
+  if (budget) {
+    const { limit, period, threshold } = budget;
+    const { sum, end } = held.spent.find((spent) => same(spent, permission));
+    const steps = (count) => amount(count, budget.unit);
+    const bar = el("div");
+    bar.style.inlineSize = `${100 * sum / limit}%`;
+    rules.push(period ? t("At most {limit} for {time}", { limit: steps(limit), time: lasting(period) })
+      : t("At most {limit}", { limit: steps(limit) }),
+    threshold && t("Asks you for more than {limit}", { limit: steps(threshold) }));
+    state.push(el("div", { className: "spent" }, bar), line([
+      t("{amount} spent", { amount: steps(sum) }), end < held.deadline && t("Starts again {time}", { time: near(end) }),
+    ]));
+  }
+  return el("li", {}, el("div", {}, named(permission)),
+    el("div", {}, rules.filter(Boolean).map((rule) => el("div", {}, rule)), state));
+}
+
+/** `<rsauthnz-agents>`: the agents of the person, what each one can do with no question to the person, the change and the
+ * end of its access, and one stop for all of them. */
 class Agents extends Component {
   async show() {
     const all = await agents();
     if (!all.length) return [section(t("Agents"), note(t("You have no agents.")))];
     const danger = { kind: "danger" };
-    return [section(t("Agents"),
-      list(all.map((agent) => {
-        const { grant: held } = agent;
-        const now = held?.permissions ?? [];
-        // The grant of a child never changes.
-        const offered = held?.parent ? []
-          : now.concat(site.permissions.filter((other) => !now.some((one) => same(one, other))));
-        const terms = access(offered, now, { until: held?.deadline });
-        return item(agent.name, [
-          agent.workload && t("{subject} from {issuer}", agent.workload),
-          held ? t("Access until {time}", { time: time(held.deadline) }) : t("No access"),
-          // The server keeps the start of the five minutes of the use, which can be before the grant.
-          held?.lastUse && t("Last use {time}", { time: time(Math.max(held.lastUse, held.issued)) }),
-          held?.parent ? t("Enrolled by {name}", { name: nameOf(held.parent, all) })
-            : t(ROUTES[agent.route] ?? agent.route),
-          t("Added {time}", { time: time(agent.created) }),
-          held?.allowance && t("Can enroll {count} agents", { count: held.allowance.children }),
-        ],
-        key(agent.fingerprint),
-        list(now.map((permission) => {
-          const { approval, budget } = permission;
-          const sum = held.spent.find((spent) => same(spent, permission))?.sum ?? 0;
-          const steps = (count) => amount(count, budget.unit);
-          return el("li", {}, named(permission), line([
-            approval && t("Asks you each time"),
-            budget && t("{spent} of {limit} spent", { spent: steps(sum), limit: steps(budget.limit) }),
-            budget?.period && t("For {time}", { time: lasting(budget.period) }),
-            budget?.threshold && t("Asks you for more than {limit}", { limit: steps(budget.threshold) }),
-          ]));
-        })),
-        more(t("Change"),
-          offered.length > 0 && this.form(t("Give this access"), terms.nodes,
-            () => grant(agent.agent, { ...terms.read(), allowance: held?.allowance }),
-            { refusal: "You cannot give this access." }),
-          held && this.button(t("End the access"), async () => pending(await revokeGrant(agent.agent)), danger),
-          this.button(t("Remove the agent"), async () => pending(await revokeAgent(agent.agent)), danger)));
-      })),
-      more(t("Stop all agents"),
-        note(t("This ends each agent and its access at once. Use it when you do not know which agent is safe.")),
-        this.button(t("Stop all agents"), async () => pending(await change("/agents/stop")), danger)),
-    )];
+    return [section(t("Agents"), all.length > 1 && together(all), list(all.map((agent) => {
+      const { grant: held } = agent;
+      const given = held?.permissions ?? [];
+      // The grant of a child never changes.
+      const offered = held?.parent ? []
+        : given.concat(site.permissions.filter((other) => !given.some((one) => same(one, other))));
+      const terms = access(offered, given, { until: held?.deadline, held });
+      const parent = held?.parent && nameOf(held.parent, all);
+      const entry = item(agent.name, [
+        agent.workload && t("{subject} from {issuer}", agent.workload),
+        // The server keeps the start of the five minutes of the use, which can be before the grant.
+        held && (held.lastUse ? t("Last use {time}", { time: time(Math.max(held.lastUse, held.issued)) })
+          : t("Not used yet")),
+      ], el("div", {},
+        largest(parent ? [t("It acts within the access of {name} until {time}.", { name: parent, time: near(held.deadline) })]
+          : held ? said(held.alone, held.deadline) : [t("It has no access.")]),
+        list(given.map((permission) => right(permission, held)), "rights"),
+        el("div", { className: "part" },
+          more(t("Change"),
+            offered.length > 0 && this.form(t("Give this access"), terms.nodes,
+              () => grant(agent.agent, { ...terms.read(), allowance: held?.allowance }),
+              { refusal: "You cannot give this access." }),
+            facts(
+              [t("Key"), digest(agent.fingerprint)],
+              [t("Connection"), t(ROUTES[agent.route] ?? agent.route)],
+              [t("Added"), time(agent.created)],
+              [t("Agents that it can enroll"), held?.allowance && String(held.allowance.children)],
+            ),
+            actions(this.button(t("Remove the agent"), async () => pending(await revokeAgent(agent.agent)), danger))),
+          held && this.button(t("End the access"), async () => pending(await revokeGrant(agent.agent)))),
+      ));
+      entry.className = "agent";
+      return entry;
+    })),
+    more(t("Stop all agents"),
+      note(t("This ends each agent and its access at once. Use it when you do not know which agent is safe.")),
+      actions(this.button(t("Stop all agents"), async () => pending(await change("/agents/stop")), danger))))];
   }
+}
+
+// What the agents of `all` can do together. A child charges the budgets of its parent.
+function together(all) {
+  const own = all.filter(({ grant }) => grant?.alone);
+  const most = {};
+  for (const { grant: { alone } } of own) {
+    for (const [unit, steps] of Object.entries(alone.most)) most[unit] = (most[unit] ?? 0n) + BigInt(steps);
+  }
+  const until = near(Math.max(...own.map(({ grant }) => grant.deadline)));
+  const free = own.filter(({ grant }) => grant.alone.unlimited.length).map(({ name }) => name);
+  return largest([
+    ...Object.entries(most).map(([unit, steps]) => t("Your agents together: at most {amount} until {time}.",
+      { amount: amount(steps, unit), time: until })),
+    free.length > 0 && t("With no limit: {names}.", { names: free.join(", ") }),
+  ].filter(Boolean), "most all");
 }
 
 /** `<rsauthnz-pairing>`: makes the code that pairs one agent, with its first access. */
 class Pairing extends Component {
   show() {
-    const terms = access(site.permissions, alone(site.permissions), { needed: false });
-    return [section(t("Pair an agent"), this.form(t("Make a pairing code"), terms.nodes, async () => [
+    const terms = access(site.permissions, single(site.permissions), { needed: false });
+    const [controls, sentence] = terms.nodes;
+    const part = controls && more(t("Change its first access"), controls);
+    // The browser shows a wrong amount only in an open part, and Safari only in one that was open before.
+    part?.addEventListener("invalid", ({ target }) => {
+      if (part.open) return;
+      part.open = true;
+      setTimeout(() => target.reportValidity());
+    }, true);
+    return [section(t("Pair an agent"), this.form(t("Make a pairing code"), [sentence, part], async () => [
       t("Give this code only to your own agent. It works one time, for 10 minutes:"),
       secret(await pairingCode(optional(terms.read()))),
     ], { refusal: "You cannot give this access." }))];
@@ -876,7 +1040,7 @@ class Consent extends Component {
     // A scope of OAuth names no resource, so the person selects one that the page offers.
     const choices = requested.map((wanted) =>
       wanted.resource ? [capped(wanted)] : site.permissions.filter(({ action }) => action === wanted.action));
-    const terms = access(choices.flat(), choices.flatMap(alone));
+    const terms = access(choices.flat(), choices.flatMap(single));
     // The browser goes back to the client with each decision.
     const deny = this.button(t("Deny"), () => away(denyClient(this.search).then(() => this.emit("denied"))));
     return Object.assign([
@@ -887,7 +1051,7 @@ class Consent extends Component {
       ),
       ...terms.nodes.length ? [this.form(t("Allow"), terms.nodes,
         () => away(approveClient(terms.read(), this.search).then(() => this.emit("approved"))), { others: [deny] })]
-        : [note(t("You have no access that this client can use.")), deny],
+        : [note(t("You have no access that this client can use.")), actions(deny)],
     ], { asked: { client, resource, requested } });
   }
 }
@@ -900,7 +1064,8 @@ const EXACT = { ...MINUTE, month: "long", second: "2-digit" };
 
 /** `<rsauthnz-approval>`: the operations of `?instance=` with one approval by a passkey, or the grant request of
  * `?request=`. With neither, the list of what waits. A card shows each field with its label and its exact value. With a
- * value that its kind cannot show, there is no card and no button. It has the same events. */
+ * value that its kind cannot show, there is no card and no button. The attribute `page` is the path of the page of a
+ * review, for a list on another page, which shows nothing when nothing waits. It has the same events. */
 class Approval extends Component {
   refusal = "This request ended, or it is for another account.";
 
@@ -915,9 +1080,11 @@ class Approval extends Component {
       ...requests.map(({ request, name, reason, expires }) => [`?request=${request}`,
         t("{name} asks for access", { name }), [[t("Reason"), el("q", {}, reason)]], expires]),
     ];
-    return [list(waiting.map(([href, title, fields, expires]) => el("li", {},
-      el("a", { href }, title), facts(...fields), el("div", {}, t("Until {time}", { time: time(expires) })),
-    ))) || note(t("Nothing waits for you."))];
+    const page = this.getAttribute("page");
+    if (!waiting.length) return page ? [] : [note(t("Nothing waits for you."))];
+    return [section(t("Waiting for you"), list(waiting.map(([query, title, fields, expires]) =>
+      el("li", { className: "card" }, el("h3", {}, el("a", { href: (page ?? "") + query }, title)), facts(...fields),
+        quiet(t("Until {time}", { time: time(expires) }))))))];
   }
 
   #decided(event, text) {
@@ -931,31 +1098,33 @@ class Approval extends Component {
     const ends = t("This request ends at {time}.", { time: when(review.expires, EXACT) });
     const name = nameOf(review.agent, all);
     return Object.assign([
-      note(t("Your agent {name} asks for this:", { name })), ...cards, note(ends),
-      this.button(t("Approve with a passkey"), async () => {
+      note(t("Your agent {name} asks for this:", { name })), ...cards, quiet(ends),
+      actions(this.button(t("Approve with a passkey"), async () => {
         // An instance that ended before the approval gets none.
         const [count, total] = [(await approvalApprove(review)).instances.length, cards.length];
         return this.#decided("approved", count === total ? t("Approved.")
           : t("Approved {count} of {total}. The others ended.", { count, total }));
-      }),
-      this.button(t("Deny"), async () => {
+      }), this.button(t("Deny"), async () => {
         await approvalDeny(review);
         return this.#decided("denied", t("Denied."));
-      }),
+      })),
     ], { asked: review });
   }
 
   async #request(request) {
-    const asked = await change("/grant-requests/review", { request });
+    const [asked, all] = await Promise.all([change("/grant-requests/review", { request }), agents()]);
     const { name, reason, deadline, allowance, permissions } = asked;
-    const held = asked.held.map(capped);
-    const terms = access(held, held, { until: deadline, latest: deadline });
-    const missing = permissions.filter((wanted) => !held.some((one) => same(one, wanted))).map(named);
+    // The new grant replaces the current one.
+    const { grant: held } = all.find(({ agent }) => agent === asked.agent) ?? {};
+    const given = asked.held.map(capped);
+    const terms = access(given, given, { until: deadline, latest: deadline, held });
+    const missing = permissions.filter((wanted) => !given.some((one) => same(one, wanted))).map(named);
     return Object.assign([
       el("h2", {}, t("{name} asks for access", { name })),
       facts(
         [t("Reason"), el("q", {}, reason)],
-        [t("You do not have this access, so you cannot give it"), missing.join(", ")],
+        [t("Access now"), held?.alone && said(held.alone, held.deadline).map((text) => el("div", {}, text))],
+        [t("You do not have this access, so you cannot give it"), missing.join("; ")],
       ),
       allowance
         && note(t("The agent can give this access to {count} agents of its own.", { count: allowance.children })),
@@ -982,12 +1151,13 @@ const HTTPS = /^https:\/\/([^/?#]+)([/?][^#]*)?$/;
 // a value that its kind cannot show, before any node of it reaches the page.
 function card(operation, id) {
   const title = el("h2", { id }, exact(operation.title, ANY));
-  const node = el("section", {}, title, facts(...rows(operation)));
+  const node = el("section", { className: "card" }, title, facts(...rows(operation)));
   node.setAttribute("aria-labelledby", id);
   return node;
 }
 
-const rows = ({ fields }) => fields.map((field) => [exact(field.label, ANY), value(field)]);
+const rows = ({ fields }) => fields.map((field) =>
+  [exact(field.label, ANY), value(field), field.kind === "amount" ? "amount" : ""]);
 
 // The nodes of the value of `field`: the one form of its kind.
 function value(field) {

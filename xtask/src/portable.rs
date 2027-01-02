@@ -4,8 +4,8 @@
 //! The command builds the consumer `xtask/portable` for `wasm32-unknown-unknown` and checks the module: no import,
 //! no shared memory, and its two exports. It checks the crates and the features of the closure, runs the native test,
 //! and builds the consumer for each mobile target. Then each browser opens the page of its own server, the example
-//! `journeys` of the package `web`, with a temporary profile. The page starts the Worker, does each journey of the
-//! components, and checks them with axe-core. The command compares the report of the page with the expected one. Chrome
+//! `journeys` of `rsauthnz-site`, with a temporary profile. The page starts the Worker, does each journey on the pages of
+//! the site, and checks them with axe-core. The command compares the report of the page with the expected one. Chrome
 //! and Firefox run headless with no driver. Safari has no headless mode, so the command opens one session of the system
 //! `safaridriver`, which needs `safaridriver --enable` once.
 
@@ -26,7 +26,7 @@ use super::{Failure, Repo, hex, step};
 /// The expected report of each browser: the cases of the Worker, which the native test runs too, then the journeys.
 const EXPECTED: &str = concat!(
     include_str!("../portable/report.txt"),
-    include_str!("../../examples/web/examples/journeys/report.txt")
+    include_str!("../../rsauthnz-site/examples/journeys/report.txt")
 );
 
 /// The npm release of axe-core, which checks WCAG 2.2 AA, and its SHA-512. Only this command uses it.
@@ -113,7 +113,15 @@ impl Repo {
         )?;
         step(
             "journeys",
-            &mut self.cargo(&["build", "--locked", "--quiet", "-p", "web", "--example", "journeys"]),
+            &mut self.cargo(&[
+                "build",
+                "--locked",
+                "--quiet",
+                "-p",
+                "rsauthnz-site",
+                "--example",
+                "journeys",
+            ]),
         )?;
         self.browsers(&module, &self.axe()?)
     }

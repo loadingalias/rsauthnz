@@ -3,16 +3,19 @@
 //! pass the limit, also with concurrent operations and after a restore.
 
 use core::num::NonZeroU64;
+use std::collections::{BTreeMap, BTreeSet};
 
-use rsauthnz::grant::{Budget, Spent, Window};
+use rsauthnz::grant::{Alone, Budget, Spent, Window, alone};
 use rsauthnz::id::Unit;
 use rsauthnz::store::driver::{Answer, Lookup};
 use rsauthnz::transition::{Recover as _, Recovery};
 use rsauthnz_conformance::suite::Fault;
 
+use super::child::allowance;
 use super::*;
 
 const HOUR: Duration = Duration::from_secs(3600);
+const TEN_MINUTES: Window = Window::Period(Duration::from_secs(600));
 
 fn eur() -> Id<Unit> {
     Id::new("iso4217", "EUR").expect("an identifier")
@@ -177,6 +180,91 @@ fn a_change_of_the_limit_keeps_the_spent_sum_and_a_new_unit_or_grant_starts_a_ne
     assert_eq!(grantor.charged(1, 71).err(), Some(Error::NoGrant));
     grantor.issue(&fresh, &[pay(200, Window::Period(HOUR))], time(7200), 80);
     assert_eq!(grantor.spent(&access, 81).0, window(time(79), time(79) + HOUR, 0));
+}
+
+/// Contract: a change of the deadline keeps what the current window spent, until the end of the window under the new
+/// deadline. So expiry keeps the record of a window that the change makes the last one, and of one that was the last.
+#[test]
+fn a_change_of_the_deadline_keeps_what_the_current_window_spent_until_its_new_end() {
+    // The first window starts at 29. Its end moves from 629 to 680, and from 300 to 629.
+    for (before, after, end) in [(7_200, 680, 680), (300, 7_200, 629)] {
+        let mut grantor = Grantor::payer(pay(100, TEN_MINUTES), time(before));
+        let (access, fresh) = grantor.world.session();
+        let scope = grantor.charged(100, 40).expect("a charge");
+        assert!(matches!(grantor.paid(&scope, "pay-1", 40), Outcome::Accepted(_)));
+
+        grantor.issue(&fresh, &[pay(100, TEN_MINUTES)], time(after), 50);
+        grantor.expire(end - 10);
+        assert_eq!(grantor.spent(&access, end - 10).0, window(time(29), time(end), 100));
+        assert_eq!(grantor.charged(1, end - 10).err(), Some(Error::Spent));
+    }
+}
+
+/// Contract: an agent that takes all that it can with no approval, from any time to the deadline, gets exactly the
+/// amount of [`alone`] at that time. A rest of less than a minute before the deadline is a part of the last window.
+#[test]
+fn an_agent_that_takes_all_that_it_can_gets_exactly_the_stated_amount() {
+    // The windows start at 29, and the first one spent 60. Five windows and 59 s are five windows, and with 60 s there
+    // are six.
+    for (rest, from, most) in [(59, 40, 440), (60, 700, 500)] {
+        let deadline = 29 + 5 * 600 + rest;
+        let mut grantor = Grantor::payer(pay(100, TEN_MINUTES), time(deadline));
+        let (access, _) = grantor.world.session();
+        let scope = grantor.charged(60, 35).expect("a charge");
+        assert!(matches!(grantor.paid(&scope, "pay-1", 35), Outcome::Accepted(_)));
+
+        let stated = grantor.listed(&access, from).pop().expect("the agent").alone;
+        let most = BTreeMap::from([(eur(), most)]);
+        assert_eq!(stated.expect("a grant of the owner").most, most);
+        let mut taken = 0;
+        for seconds in (from..deadline - 2).step_by(150).chain([deadline - 2]) {
+            grantor.world.site.node.memory.set_clock(at(seconds));
+            for cost in [100, 40, 1] {
+                let Ok(scope) = grantor.charged(cost, seconds) else {
+                    continue;
+                };
+                let paid = grantor.paid(&scope, &format!("pay-{seconds}-{cost}"), seconds);
+                assert!(matches!(paid, Outcome::Accepted(_)));
+                taken += u128::from(cost);
+            }
+        }
+        assert_eq!(BTreeMap::from([(eur(), taken)]), most);
+    }
+}
+
+/// Contract: the amount of all agents of an owner has each budget one time, also with a threshold, because many small
+/// operations reach its limit. It names a permission with no limit, and not one whose operations each need an approval.
+/// A child charges the budget of its parent, so it adds nothing and has no amount of its own.
+#[test]
+fn the_amount_of_all_agents_has_each_budget_one_time_and_names_each_permission_with_no_limit() {
+    let mut grantor = Grantor::bank();
+    grantor.policy.held.push((resource("repo-x"), action("repo.tag")));
+    let parent = grantor.agent.started.agent.clone();
+    let (access, fresh) = grantor.world.session();
+    let pays = |limit| pay_in(eur(), limit, Window::Grant, Approval::Above(20));
+    let asks = Permission {
+        approval: Approval::Required,
+        ..permission("repo-x", "repo.tag")
+    };
+    let granted = [pays(100), permission("repo-x", "repo.read"), asks];
+    grantor.delegate(&fresh, &granted, allowance(1, 1), 30);
+    let child = grantor.child(&parent, 2, 5, &[pays(80)], None, 1, 31).expect("a child");
+
+    let listed = grantor.listed(&access, 40);
+    let grants = listed.iter().filter_map(|listed| listed.grant.as_ref());
+    let all = Alone {
+        most: BTreeMap::from([(eur(), 100)]),
+        unlimited: BTreeSet::from([(action("repo.read"), resource("repo-x"))]),
+    };
+    assert_eq!(alone(grants, time(40)), all);
+    let own = |agent: &Id<_>| {
+        &listed
+            .iter()
+            .find(|listed| listed.identity.agent == *agent)
+            .expect("it")
+            .alone
+    };
+    assert_eq!((own(&parent), own(&child)), (&Some(all), &None));
 }
 
 /// Contract: a budget of the whole grant spends once over each extension of the grant. The change moves the end of its

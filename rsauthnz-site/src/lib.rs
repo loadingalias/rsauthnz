@@ -216,13 +216,7 @@ impl Site {
             domain: domain.transpose()?,
             enforcement: digests(file.take("enforcement"))?,
             platforms: file.each("platforms", |line| platform(line, &origin))?,
-            pages: Pages::new(
-                &name,
-                &offers,
-                file.take("words"),
-                sign_up,
-                given(&auth::invite_action()),
-            )?,
+            pages: Pages::read(&mut file, &name, &offers, sign_up, given(&auth::invite_action()))?,
             rules: Rules::new(rules).map_err(|_| Error {
                 at: "rules".into(),
                 cause: format!("there can be {} rules", rsauthnz_policy::RULES_MAX),

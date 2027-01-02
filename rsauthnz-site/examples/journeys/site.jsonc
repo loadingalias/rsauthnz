@@ -1,0 +1,25 @@
+// The site of the journeys. It has names that look like markup, and a color that no person can read on a light or a dark page.
+{
+  "origin": "https://localhost",
+  "name": "<b>Example</b>",
+  "color": "#ff0000",
+  "rules": [
+    { "action": "web:orders.place" },
+    { "action": "rsauthnz:account.invite" },
+  ],
+  "operations": [{
+    "type": "web:order",
+    "title": "Order",
+    "fields": [
+      { "name": "article", "label": "Article", "kind": "text", "max": 64 },
+      { "name": "price", "label": "Price", "kind": "amount", "unit": "iso4217:EUR", "decimals": 2 },
+    ],
+    "cost": "price",
+  }],
+  "permissions": [{
+    "resource": "web:orders",
+    "action": "web:orders.place",
+    "budget": { "unit": "iso4217:EUR", "limit": 5000, "period": "7d", "threshold": 2000 },
+  }],
+  "words": { "web:orders": "", "web:orders.place": "Order for you" },
+}

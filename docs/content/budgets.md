@@ -20,14 +20,46 @@ await grant(agent, {
 ```
 
 - `unit` is an identifier of your application. `limit` is in its smallest step, such as cents.
-- `period` is the length of each window in seconds, at least 60. The first window starts at the grant, not on a calendar day.
-  The grant can end in its first window. With no `period`, the limit is for the whole grant.
+- `period` is the length of each window in seconds, at least 60. The first window starts at the grant, not on a calendar day,
+  and the last one ends with the grant. So this grant of 28 days has 28 windows of a day. With no `period`, the limit is for
+  the whole grant.
 - `threshold` is optional. The owner approves each operation whose cost is over it. Do not use it with `approval: true`,
   which asks for each operation.
 
 A new grant with the same unit and period keeps the sum of the current window, also with another limit or threshold. With
 another unit or period, it starts at zero. `agents()` gives the current sum in
 [`grant.spent`](grants.md#show-the-active-access).
+
+## Select what to count
+
+A budget can count all that an operation can state:
+
+- **Money**, such as `iso4217:EUR` in cents.
+- **Records that leave your system**, such as `app:patient-record`. The limit is then the size of the worst leak.
+- **Messages in the name of the person**, such as `app:message`.
+- **Changes that reach other people**, such as `app:release`.
+
+## Show what an agent can do alone
+
+`agents()` gives the most that an agent can do from now to its deadline with no approval. For the grant above, before its
+first payment:
+
+```json
+{"alone":{"most":{"iso4217:EUR":"1400000"},"unlimited":[]}}
+```
+
+Each charge is in the commit of its operation, so the agent never passes this amount.
+
+- `most` has, for each unit, what is left of the current window and the limit of each later one. A threshold does not lower
+  it, because many small operations reach the limit. The amount is a string of digits, because it can be more than a
+  JavaScript number holds.
+- `unlimited` has each permission with no budget and no approval.
+- A permission with `approval: true` adds nothing, because the owner approves each operation.
+- It is `null` for an [agent that another agent enrolled](grants.md#let-an-agent-enroll-child-agents). That one spends the
+  budgets of its parent.
+
+In Rust, [`grant::alone`](../../src/grant/budget.rs) gives the sum for a person, or for
+[each agent of a site](grants.md#find-who-had-access-at-a-time).
 
 ## Charge the cost
 

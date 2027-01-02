@@ -1,14 +1,14 @@
-//! Runs each journey of the browser components, and the portable core in a Worker, in the browser that opens `/run/`.
-//! `cargo xtask portable` starts it once for each browser. The first line of its output is the address of that page, and
-//! the rest is the report of the page.
+//! Runs each journey of a person on the pages of a site, and the portable core in a Worker, in the browser that opens
+//! `/run/`. `cargo xtask portable` starts it once for each browser. The first line of its output is the address of that
+//! page, and the rest is the report of the page.
 //!
-//! The page does what a person does, in a frame with the site of the web example. In each page of the site,
+//! The page does what a person does, in a frame with the site of `journeys/site.jsonc`. In each page of the site,
 //! `journeys/device.js` takes the place of the passkey provider, and axe checks WCAG 2.2 AA. This server makes the
-//! passkeys with the test authenticator, is the identity provider, the CLI and the agents of the person, and moves the
-//! clock. It also takes the place of the TLS listener: the site has an `https` origin, as its OAuth issuer needs, and
-//! the browser uses `http`, because it trusts no certificate of a test.
+//! passkeys with the test authenticator, is the identity provider, the CLI, the agents of the person, and the shop, and
+//! moves the clock. It also takes the place of the TLS listener: the site has an `https` origin, as its OAuth issuer needs,
+//! and the browser uses `http`, because it trusts no certificate of a test.
 
-#[path = "../../../tests/passkey/authenticator.rs"]
+#[path = "../../tests/passkey/authenticator.rs"]
 #[expect(
     dead_code,
     clippy::panic,
@@ -21,14 +21,12 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use core::time::Duration;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use authenticator::{Get, Passkey, Registration};
-use axum::Router;
-use axum::body::{Body, Bytes, to_bytes};
-use axum::extract::Request as AxumRequest;
-use http::{HeaderValue, Request, Response, StatusCode, header};
+use http::{HeaderValue, Method, Request, Response, StatusCode, header};
 use rsasync::clock::PhysicalClock;
+use rsauthnz::approval::{FieldValue, Operation};
 use rsauthnz::auth::{ProviderReply, ProviderRequest};
 use rsauthnz::crypto::Algorithm;
 use rsauthnz::custody::{Custody as _, FileCustody, Isolation, KeyId};
@@ -36,13 +34,18 @@ use rsauthnz::grant::{Approval, Draft, Permission};
 use rsauthnz::id::Id;
 use rsauthnz::oidc::{Config, Metadata};
 use rsauthnz::time::{Reading, ReadingSource};
+use rsauthnz::transition::{OperationId, Recovery};
 use rsauthnz::{agent, approval, auth, bridge, credential, random};
 use rsauthnz_conformance::memory::{Memory, Schedule};
 use rsauthnz_http::client::{CliRequest, Client};
-use rsauthnz_http::routes::{BODY_BYTES_MAX, CONSENT_PAGE};
+use rsauthnz_http::routes::BODY_BYTES_MAX;
+use rsauthnz_http::{Problem, ProblemKind, Routes, machine_json};
+use rsauthnz_rsnetwork::fetch::Fetch;
+use rsauthnz_rsnetwork::host::{Host, Limits};
+use rsauthnz_site::Site;
 use rscodec::base64::Profile::Url;
+use rscodec::json;
 use tokio::sync::mpsc;
-use tower::ServiceExt as _;
 
 type Error = Box<dyn core::error::Error + Send + Sync>;
 
@@ -56,11 +59,7 @@ const FILES: [(&str, &str, &str); 6] = [
     ("adapter.js", SCRIPT, include_str!("journeys/adapter.js")),
     ("reviews.js", SCRIPT, include_str!("journeys/reviews.js")),
     ("device.js", SCRIPT, include_str!("journeys/device.js")),
-    (
-        "worker.js",
-        SCRIPT,
-        include_str!("../../../xtask/portable/www/worker.js"),
-    ),
+    ("worker.js", SCRIPT, include_str!("../../xtask/portable/www/worker.js")),
 ];
 
 /// The first scripts of each page of the site.
@@ -69,27 +68,33 @@ const FIRST: &str = r#"<script src="/run/axe.min.js"></script><script src="/run/
 /// The time from the start of the server to the report of the browser.
 const REPORT_TIMEOUT: Duration = Duration::from_secs(180);
 
-/// The site, and what the page of the journeys changes.
+/// What the page of the journeys changes, with the application of the person.
 struct Stage {
     /// The origin of the site, and the same one with `http`, which the browser uses.
     origin: String,
     address: String,
-    app: Arc<web::App<Memory>>,
-    site: Router,
+    app: Arc<App>,
     directory: PathBuf,
-    clock: web::Clock,
-    /// The seconds that the page added to the clock.
-    ahead: Arc<AtomicU64>,
+    clock: Arc<Clock>,
     /// Each passkey with the user handle of its account, in the order of their creation.
     passkeys: Mutex<Vec<(Passkey, [u8; 32])>>,
     /// The cookies of Safari ([`Stage::site`]).
     cookies: Mutex<BTreeMap<String, String>>,
     /// The program that asked last.
     program: tokio::sync::Mutex<Option<Program>>,
-    wasm: Bytes,
-    axe: Bytes,
+    wasm: Vec<u8>,
+    axe: Vec<u8>,
     report: mpsc::Sender<String>,
 }
+
+/// The pages and the route set of the site, and a shop that takes the orders of an agent.
+struct App {
+    site: Site,
+    routes: Routes<Memory>,
+}
+
+/// The clock of the system, and the seconds that the page adds to it.
+struct Clock(PhysicalClock, AtomicU64);
 
 /// An agent or a CLI of the person.
 struct Program {
@@ -106,44 +111,130 @@ fn main() -> Result<(), Error> {
     };
     let (wasm, axe) = (std::fs::read(wasm)?, std::fs::read(axe)?);
     let directory = std::env::temp_dir().join(format!("rsauthnz-journeys-{}", std::process::id()));
-    let result = web::runtime()?.block_on(run(&directory, wasm.into(), axe.into()));
+    std::fs::create_dir(&directory)?;
+    let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
+    let result = runtime.block_on(run(&directory, wasm, axe));
     std::fs::remove_dir_all(&directory)?;
     result
 }
 
-#[expect(clippy::print_stdout, reason = "the command reads the address and the report")]
-async fn run(directory: &Path, wasm: Bytes, axe: Bytes) -> Result<(), Error> {
-    let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
-    let host = format!("localhost:{}", listener.local_addr()?.port());
+#[expect(
+    clippy::print_stdout,
+    clippy::print_stderr,
+    reason = "the command reads the address and the report, and a person reads each refusal"
+)]
+async fn run(directory: &Path, wasm: Vec<u8>, axe: Vec<u8>) -> Result<(), Error> {
     let (report, mut reports) = mpsc::channel(1);
-    let stage = Arc::new(Stage::new(&host, directory, wasm, axe, report)?);
-    println!("{}/run/", stage.address);
-    let router = Router::new().fallback(move |request: AxumRequest| {
-        let stage = Arc::clone(&stage);
+    let stage = Arc::new(OnceLock::<Stage>::new());
+    let served = Arc::clone(&stage);
+    let host = Host::plain(Limits::DEFAULT, |method, path, problem| {
+        eprintln!("{method} {path}: {problem}")
+    });
+    let server = host.tokio((Ipv4Addr::LOCALHOST, 0).into(), move |request| {
+        let stage = Arc::clone(&served);
         async move {
-            stage.serve(request).await.unwrap_or_else(|error| {
-                let mut response = Response::new(Body::from(error.to_string()));
+            let response = match stage.get() {
+                Some(stage) => stage.serve(request).await,
+                None => Err("the site starts".into()),
+            };
+            response.unwrap_or_else(|error| {
+                let mut response = Response::new(error.to_string().into_bytes());
                 *response.status_mut() = StatusCode::INTERNAL_SERVER_ERROR;
                 response
             })
         }
     });
-    tokio::select! {
-        served = web::serve(listener, router, core::future::pending()) => served?,
-        report = tokio::time::timeout(REPORT_TIMEOUT, reports.recv()) => print!("{}", report?.unwrap_or_default()),
-    }
+    let server = server.await?;
+    let host = format!("localhost:{}", server.local_addr().port());
+    let made = Stage::new(&host, directory, wasm, axe, report).await?;
+    println!("{}/run/", stage.get_or_init(|| made).address);
+    let report = tokio::time::timeout(REPORT_TIMEOUT, reports.recv()).await?;
+    print!("{}", report.unwrap_or_default());
     Ok(())
 }
 
+impl Clock {
+    fn read(&self) -> Reading {
+        let now = self.0.read().estimate() + Duration::from_secs(self.1.load(Ordering::SeqCst));
+        Reading::new(now, Some(Duration::from_secs(1)), ReadingSource::Caller)
+    }
+}
+
+impl App {
+    /// The response of the shop, of a page, or of the route set.
+    async fn serve(&self, request: Request<Vec<u8>>) -> Response<Vec<u8>> {
+        let path = request.uri().path();
+        if path == "/orders" {
+            let ordered = self.order(&request).await;
+            return ordered.unwrap_or_else(|problem| problem.response(self.routes.site()));
+        }
+        let page = (*request.method() == Method::GET)
+            .then(|| self.site.page(path))
+            .flatten();
+        match page {
+            Some(page) => page,
+            None => self.routes.serve(request).await,
+        }
+    }
+
+    /// The order of an agent, `{"id","article","cents"}`. It charges its price to the budget that the person gave. An order
+    /// that the person approves first gets the address of the approval page.
+    async fn order(&self, request: &Request<Vec<u8>>) -> Result<Response<Vec<u8>>, Problem> {
+        let refuse = |error| Problem::new(ProblemKind::Recovery(Recovery::Refuse), error);
+        let (id, article, cents) = order(machine_json(request, BODY_BYTES_MAX)?).map_err(refuse)?;
+        let auth = self.routes.auth();
+        let declared = auth.operation_type(&Id::new("web", "order")?, 1)?;
+        let values = vec![FieldValue::Text(article.into()), FieldValue::Number(cents)];
+        let operation = Operation::new(declared, values)?;
+        let (action, resource) = (Id::new("web", "orders.place")?, Id::new("web", "orders")?);
+        let mut scope = self.routes.agent_limited(request, &[(&action, &resource)]).await?;
+        let id = OperationId::new(format!("order:{id}").as_bytes())?;
+        auth.execute(&mut scope, &id, &operation).await?;
+        Ok(rsauthnz_http::json(b"{}".to_vec()))
+    }
+}
+
+/// The identity, the article, and the price in cents of the JSON body of an order.
+fn order(body: &[u8]) -> Result<(String, String, u64), json::Error> {
+    let limits = json::Limits {
+        input_bytes_max: 1024,
+        depth_max: 1,
+        string_bytes_max: 256,
+        members_max: 3,
+        elements_max: 0,
+        number_digits_max: 9,
+    };
+    json::read(
+        body,
+        &limits,
+        json::Profile::Rfc8259,
+        &mut [json::Slot::EMPTY; 4],
+        |reader| {
+            let (mut id, mut article, mut cents) = (String::new(), String::new(), 0);
+            let mut members = reader.value().members()?;
+            while let Some((name, value)) = members.next()? {
+                if name == "cents" {
+                    cents = value.number()?.to_u64()?;
+                } else {
+                    let text = if name == "id" { &mut id } else { &mut article };
+                    value.str()?.decode(&mut [0; 256])?.clone_into(text);
+                }
+            }
+            Ok((id, article, cents))
+        },
+    )
+}
+
 impl Stage {
-    fn new(host: &str, directory: &Path, wasm: Bytes, axe: Bytes, report: mpsc::Sender<String>) -> Result<Self, Error> {
+    async fn new(
+        host: &str,
+        directory: &Path,
+        wasm: Vec<u8>,
+        axe: Vec<u8>,
+        report: mpsc::Sender<String>,
+    ) -> Result<Self, Error> {
         let (origin, address) = (format!("https://{host}"), format!("http://{host}"));
-        let ahead = Arc::new(AtomicU64::new(0));
-        let (system, added) = (PhysicalClock::new()?, Arc::clone(&ahead));
-        let clock: web::Clock = Arc::new(move || {
-            let now = system.read().estimate() + Duration::from_secs(added.load(Ordering::SeqCst));
-            Reading::new(now, Some(Duration::from_secs(1)), ReadingSource::Caller)
-        });
+        let clock = Arc::new(Clock(PhysicalClock::new()?, AtomicU64::new(0)));
         let client = bridge::Client {
             id: "journeys".into(),
             name: "<b>Assistant</b>".into(),
@@ -172,31 +263,36 @@ impl Stage {
             },
             ..Config::github("site", &callback, "secret")
         };
-        // The site has a secret of the provider, and no key.
-        let keys = FileCustody::open(std::env::temp_dir(), Isolation::User)?;
-        let builder = auth::Auth::builder(&origin, "Web example")
+        let keys = || FileCustody::open(directory, Isolation::User);
+        let site = Site::read(&include_str!("journeys/site.jsonc").replacen("https://localhost", &origin, 1))?;
+        let builder = site
+            .builder(&Fetch::tokio(None, |_, _| {})?)
             .remote_agents(agent::Remote::ShownCode)
             .bridge(vec![client], vec![resource], vec![scope])
-            .identity_providers(&[provider], keys, |request| {
+            .identity_providers(&[provider], keys()?, |request| {
                 let reply = match request {
                     ProviderRequest::UserInfo(_) => r#"{"id":1}"#,
                     _ => r#"{"access_token":"once","token_type":"bearer"}"#,
                 };
                 Box::pin(async { Ok(ProviderReply::new(200, reply.into(), None)) })
             })?;
-        let store = Memory::new(Schedule::None).with_clock(Arc::clone(&clock));
-        let app = web::App::build(builder, store, Arc::clone(&clock), random::system(), directory)?;
+        let (stored, now) = (Arc::clone(&clock), Arc::clone(&clock));
+        let store = Memory::new(Schedule::None).with_clock(Arc::new(move || stored.read()));
+        let custody = Arc::new(keys()?);
+        let auth = builder
+            .issuer(Arc::clone(&custody))
+            .build(store, &*custody, move || now.read())
+            .await?;
+        site.commit_rules(&auth).await?;
         // A new store takes no signed request in its first 32 seconds.
-        ahead.store(60, Ordering::SeqCst);
-        let app = Arc::new(app);
+        clock.1.store(60, Ordering::SeqCst);
+        let routes = Routes::new(auth)?;
         Ok(Self {
-            site: web::router(Arc::clone(&app)),
             origin,
             address,
-            app,
+            app: Arc::new(App { site, routes }),
             directory: directory.to_owned(),
             clock,
-            ahead,
             passkeys: Mutex::default(),
             cookies: Mutex::default(),
             program: tokio::sync::Mutex::default(),
@@ -207,23 +303,21 @@ impl Stage {
     }
 
     /// The response of the site, or of a file or a step of the page under `/run/`.
-    async fn serve(&self, request: AxumRequest) -> Result<Response<Body>, Error> {
-        let (parts, body) = request.into_parts();
-        let Some(name) = parts.uri.path().strip_prefix("/run/") else {
-            return self.site(Request::from_parts(parts, body)).await;
+    async fn serve(&self, request: Request<Vec<u8>>) -> Result<Response<Vec<u8>>, Error> {
+        let Some(name) = request.uri().path().strip_prefix("/run/") else {
+            return self.site(request).await;
         };
         let (kind, content) = match (name, FILES.iter().find(|(file, _, _)| *file == name)) {
-            (_, Some((_, kind, text))) => (*kind, Bytes::from_static(text.as_bytes())),
+            (_, Some((_, kind, text))) => (*kind, text.as_bytes().to_vec()),
             ("portable.wasm", _) => ("application/wasm", self.wasm.clone()),
             ("axe.min.js", _) => (SCRIPT, self.axe.clone()),
             _ => {
-                let body = to_bytes(body, BODY_BYTES_MAX).await?;
-                let query = parts.uri.query().unwrap_or_default();
-                let result = self.step(name, query, core::str::from_utf8(&body)?).await?;
+                let query = request.uri().query().unwrap_or_default();
+                let result = self.step(name, query, core::str::from_utf8(request.body())?).await?;
                 ("text/plain; charset=utf-8", result.into())
             }
         };
-        let mut response = Response::new(Body::from(content));
+        let mut response = Response::new(content);
         let fields = response.headers_mut();
         fields.insert(header::CONTENT_TYPE, HeaderValue::from_static(kind));
         if kind == HTML {
@@ -235,14 +329,8 @@ impl Stage {
 
     /// The response of the site. Each page starts with the scripts of [`FIRST`], and the address of the provider has
     /// `http`.
-    async fn site(&self, mut request: AxumRequest) -> Result<Response<Body>, Error> {
+    async fn site(&self, mut request: Request<Vec<u8>>) -> Result<Response<Vec<u8>>, Error> {
         let provider = request.uri().path().starts_with("/provider/");
-        let page = (request.uri().path() == CONSENT_PAGE && request.method() == http::Method::GET)
-            .then(|| web::page("Give access", "<rsauthnz-consent></rsauthnz-consent>"));
-        if page.is_some() {
-            // The consent page has the policy of the other pages.
-            *request.uri_mut() = http::Uri::from_static("/");
-        }
         let fields = request.headers_mut();
         if fields.get(header::ORIGIN).is_some_and(|origin| *origin == self.address) {
             fields.insert(header::ORIGIN, self.origin.parse()?);
@@ -255,7 +343,7 @@ impl Stage {
             let pairs: Vec<String> = cookies.iter().map(|(name, value)| format!("{name}={value}")).collect();
             fields.insert(header::COOKIE, pairs.join("; ").parse()?);
         }
-        let mut response = self.site.clone().oneshot(request).await?;
+        let mut response = self.app.serve(request).await;
         if safari {
             let mut cookies = self.cookies.lock().unwrap_or_else(PoisonError::into_inner);
             for field in response.headers().get_all(header::SET_COOKIE) {
@@ -272,29 +360,26 @@ impl Stage {
         if !provider && kind.is_none_or(|kind| kind != HTML) {
             return Ok(response);
         }
-        let fields = response.headers_mut();
-        fields.remove(header::CONTENT_LENGTH);
-        if let Some(policy) = fields.get_mut(header::CONTENT_SECURITY_POLICY) {
-            // The page of a callback permits no frame, and the journeys show each page in one.
+        if let Some(policy) = response.headers_mut().get_mut(header::CONTENT_SECURITY_POLICY) {
+            // A page permits no frame, and the journeys show each page in one.
             *policy = policy
                 .to_str()?
                 .replace("frame-ancestors 'none'", "frame-ancestors 'self'")
                 .parse()?;
         }
         let (parts, body) = response.into_parts();
-        let text = match page {
-            Some(page) => page,
-            None => String::from_utf8(to_bytes(body, BODY_BYTES_MAX).await?.into())?,
-        };
-        let text = text.replacen("<link", FIRST, 1).replace(&self.origin, &self.address);
-        Ok(Response::from_parts(parts, text.into()))
+        let text = String::from_utf8(body)?.replacen("<link", FIRST, 1);
+        Ok(Response::from_parts(
+            parts,
+            text.replace(&self.origin, &self.address).into(),
+        ))
     }
 
     /// Does the step `name` of the page with the text `body`, and gives its result.
     async fn step(&self, name: &str, query: &str, body: &str) -> Result<String, Error> {
         match name {
             "report" => self.report.send(body.to_owned()).await?,
-            "clock" => _ = self.ahead.fetch_add(body.parse()?, Ordering::SeqCst),
+            "clock" => _ = self.clock.1.fetch_add(body.parse()?, Ordering::SeqCst),
             "wait" => tokio::time::sleep(Duration::from_millis(20)).await,
             // The page of the OAuth client, and of the identity provider.
             "callback" => {}
@@ -343,14 +428,14 @@ impl Stage {
                     }
                     _ => {}
                 }
-                return self.send(request.map(Bytes::from)).await;
+                return self.send(request).await;
             }
         }
         Ok(String::new())
     }
 
     /// The body of the answer of the site to `request`, from a program or another browser.
-    async fn send(&self, request: Request<Bytes>) -> Result<String, Error> {
+    async fn send(&self, request: Request<Vec<u8>>) -> Result<String, Error> {
         Ok(String::from_utf8(self.app.serve(request).await.into_body())?)
     }
 
@@ -363,10 +448,10 @@ impl Stage {
         let (app, clock, held) = (Arc::clone(&self.app), Arc::clone(&self.clock), Arc::clone(&custody));
         let send = move |request: Request<Vec<u8>>| {
             let app = Arc::clone(&app);
-            async move { Some(app.serve(request.map(Bytes::from)).await) }
+            async move { Some(app.serve(request).await) }
         };
         Ok(Program {
-            client: Client::new(&self.origin, held, handle, move || clock(), random::system, send),
+            client: Client::new(&self.origin, held, handle, move || clock.read(), random::system, send),
             custody,
             request: None,
         })
@@ -397,7 +482,7 @@ impl Stage {
     async fn ask(&self, agent: &str, reason: &str) -> Result<String, Error> {
         let program = self.program.lock().await;
         let Program { client, custody, .. } = program.as_ref().ok_or("no agent")?;
-        let (mut random, now) = (random::system(), (self.clock)());
+        let (mut random, now) = (random::system(), self.clock.read());
         let deadline = Duration::from_secs(now.estimate().as_secs() + 86_400);
         let permission = Permission {
             resource: Id::new("web", "orders")?,

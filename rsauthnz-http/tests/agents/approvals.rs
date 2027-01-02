@@ -457,7 +457,8 @@ fn the_approval_after_the_share_of_a_passkey_gets_503_and_another_passkey_waits(
 /// operation. An operation at the threshold commits with no approval. An operation over it waits for the approval of a
 /// typed operation whose cost field holds its cost, the review shows that field, and the approval serves the operation
 /// whose charge is that cost. The hold of that operation consumes the approval, a repeated call gives the first hold with
-/// no second approval, and another operation gets nothing under the same identity. The agents page gives the spent sum.
+/// no second approval, and another operation gets nothing under the same identity. The agents page gives the spent sum,
+/// and what the agent can still spend with no approval.
 #[test]
 fn a_budget_charges_each_operation_and_an_operation_over_its_threshold_waits_with_its_cost() {
     let site = publishing("budget");
@@ -492,8 +493,6 @@ fn a_budget_charges_each_operation_and_an_operation_over_its_threshold_waits_wit
 
     let (status, list) = site.send(&mut alice, "GET", "/agents", b"");
     assert_eq!(status, StatusCode::OK);
-    assert!(
-        list.contains(r#""threshold":50"#) && list.contains(r#""sum":110"#),
-        "{list}"
-    );
+    let alone = r#""sum":110}],"alone":{"most":{"iso4217:EUR":"890"},"unlimited":[]}"#;
+    assert!(list.contains(r#""threshold":50"#) && list.contains(alone), "{list}");
 }

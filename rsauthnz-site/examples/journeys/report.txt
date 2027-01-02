@@ -14,10 +14,10 @@ approval: ok
 pairing: ok
 request of an agent: ok
 consent: ok
+words: ok
 stop of all agents: ok
 lost answers: ok
 providers: ok
-words: ok
 export and erasure: ok
 card: Payment
 card: Amount = 1,234.56 EUR
@@ -35,6 +35,7 @@ card: Approve with a passkey, Deny
 cards: ok
 events of rsauthnz-account: failed, signedout
 events of rsauthnz-agent: approved, denied, reviewed
+events of rsauthnz-agents: signedin
 events of rsauthnz-approval: approved, denied, failed, reviewed, signedin, signedout
 events of rsauthnz-cli: approved, denied, failed, reviewed
 events of rsauthnz-consent: approved, denied, reviewed

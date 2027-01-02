@@ -1,4 +1,19 @@
 /* The components take the font and the color of the page. The guide "Show a journey with a component" gives the
    properties for the other parts. */
 :root { color-scheme: light dark; font: 1rem/1.5 system-ui, sans-serif }
-body { max-inline-size: 42rem; margin: 2rem auto; padding-inline: 1rem }
+body { max-inline-size: 44rem; margin: 0 auto; padding: 1.5rem 1rem 4rem }
+header { display: flex; flex-wrap: wrap; gap: 0.5rem 1.5rem; align-items: baseline; justify-content: space-between }
+header a { color: inherit; text-decoration: none; padding-block: 0.5rem }
+h1 { font-size: 1.75rem; line-height: 1.2; text-wrap: balance }
+header h1, header > a { font-size: 1.25rem; font-weight: 600; margin: 0 }
+main h1 { margin-block: 2.5rem 0 }
+main h1 + * { margin-block-start: 1.5rem }
+/* The places of a person who is signed in. */
+nav { display: none; gap: 1.5rem }
+nav a { border-block-end: 2px solid transparent }
+nav a:hover { border-color: currentColor }
+nav a[aria-current] { border-color: var(--rsauthnz-accent, light-dark(#1f3f9e, #b3c5ff)) }
+body:has(:state(signed-in)) nav { display: flex }
+/* The door of the site. */
+body:has(:state(signed-out)) { max-inline-size: 24rem; padding-block-start: 12vh }
+body:has(:state(signed-out)) header h1 { font-size: 1.75rem }

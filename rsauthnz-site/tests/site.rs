@@ -167,7 +167,7 @@ fn a_person_makes_an_account_with_one_command_and_has_it_after_a_restart() {
     let passkey = Passkey::new(Algorithm::Ed25519, -8, 1);
     let program = Program::dev(&directory, None, port());
     let (_, page) = program.browser.send("GET", "/", "", b"");
-    assert!(String::from_utf8(page).expect("a text").contains("<rsauthnz-sign-in>"));
+    assert!(String::from_utf8(page).expect("a text").contains("<rsauthnz-agents>"));
     let handle = program.browser.register("/sign-up", r#"{"name":"alice"}"#, &passkey);
     let port = program.browser.port;
     program.stop();
@@ -310,6 +310,16 @@ fn a_wrong_site_file_names_its_field() {
         ),
         (
             "\"name\": \"Example\"",
+            "\"name\": \"Example\", \"language\": \"en_US\"",
+            "language: it must be the tag of a language",
+        ),
+        (
+            "\"name\": \"Example\"",
+            "\"name\": \"Example\", \"color\": \"#12345\"",
+            "color: it must be a color such as",
+        ),
+        (
+            "\"name\": \"Example\"",
             "\"name\": \"Example\", \"name\": \"Two\"",
             "line 4, column 22: the name is there two",
         ),
@@ -369,11 +379,40 @@ fn a_wrong_site_file_names_its_field() {
     }
 }
 
-/// Contract: the first page has the form of an invitation only when a rule permits one. Else the form always refuses.
+/// Contract: each page has the language, the words, and the name of the file. A name that looks like markup stays a text.
+#[test]
+fn each_page_has_the_language_the_words_and_the_name_of_the_file() {
+    let file = EXAMPLE
+        .replacen(
+            "\"name\": \"Example\"",
+            r#""name": "<b>Muster</b>", "language": "de""#,
+            1,
+        )
+        .replacen("\"words\": {", r#""words": { "Account": "Konto","#, 1);
+    let page = Site::read(&file)
+        .expect("a site file")
+        .page("/settings")
+        .expect("a page");
+    let page = String::from_utf8(page.into_body()).expect("a text");
+    for part in [
+        r#"<html lang="de">"#,
+        "<title>Konto – &#60;b&#62;Muster&#60;/b&#62;</title>",
+        r#"<a href="/settings" aria-current="page">Konto</a>"#,
+        "<h1>Konto</h1>",
+    ] {
+        assert!(page.contains(part), "no {part} in {page}");
+    }
+}
+
+/// Contract: the page of the account has the form of an invitation only when a rule permits one. Else the form always
+/// refuses.
 #[test]
 fn the_page_offers_an_invitation_only_when_a_rule_permits_it() {
     let page = |file: &str| {
-        let page = Site::read(file).expect("a site file").page("/").expect("a page");
+        let page = Site::read(file)
+            .expect("a site file")
+            .page("/settings")
+            .expect("a page");
         String::from_utf8(page.into_body())
             .expect("a text")
             .contains("<rsauthnz-invite>")

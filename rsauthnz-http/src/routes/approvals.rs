@@ -13,7 +13,7 @@ use rsauthnz::passkey::Assertion;
 use rsauthnz::store::{Journal, Store};
 use rscodec::json;
 
-use super::agents::{allowance, grant_body, granted, permissions, public_key};
+use super::agents::{allowance, grant_body, granted, named, permissions, public_key};
 use super::{Answer, BODY_BYTES_MAX, Routes, base64url, done, fields, parameter, refuse, reply};
 use crate::{Problem, machine_json};
 
@@ -202,14 +202,8 @@ fn instance(out: &mut json::Object<'_>, instance: &Instance) -> Result<(), json:
     out.member("instance").str(&instance.id.text())?;
     out.member("agent").str(&request.agent.to_string())?;
     out.member("audience").str(&request.audience.to_string())?;
-    out.member("permissions").array(|items| {
-        request.permissions.iter().try_for_each(|(action, resource)| {
-            items.item().object(|item| {
-                item.member("resource").str(&resource.to_string())?;
-                item.member("action").str(&action.to_string())
-            })
-        })
-    })?;
+    out.member("permissions")
+        .array(|items| named(items, &request.permissions))?;
     out.member("operation").object(|out| card(out, &request.operation))?;
     out.member("expires").u64(instance.expires.as_secs())
 }

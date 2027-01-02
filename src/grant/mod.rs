@@ -49,7 +49,7 @@ use crate::store::{self, Kind, Record, Store};
 use crate::time::{Reading, TimeError};
 use crate::transition::{self, Audit, Cause, Dependency, Key, OperationId, Proposal, Recover, Recovery};
 
-pub use self::budget::{Budget, PERIOD_MIN, Window};
+pub use self::budget::{Alone, Budget, PERIOD_MIN, Window, alone};
 pub use self::credential::{Body, LIFETIME_DEFAULT, LIFETIME_MAX, Pending, Request, purpose, statement};
 pub use self::history::History;
 pub use self::hold::{
@@ -661,6 +661,9 @@ pub struct Listed {
     /// The grant of the agent that did not end, with the last use of its revision, or `None`: the agent has no access.
     /// Mark an agent with no grant, such as a new agent, so its owner sees it.
     pub grant: Option<Grant>,
+    /// The most that the agent can do with no approval of its owner until the deadline ([`alone`]), or `None`: the agent
+    /// has no grant, or it is a child, which charges the budgets of its parent.
+    pub alone: Option<Alone>,
 }
 
 /// One page of the agents of an owner ([`Grants::list`]).
@@ -1129,8 +1132,9 @@ impl Grants {
 
     /// Lists the agents of the owner, the signed-in human of `access`: each agent with its identity, and with its grant
     /// that did not end at `now`, the last use of its revision ([`Grant::last_use`]), and the window that holds the
-    /// earliest time of `now` of each budget, with what it spent ([`Grant::spent`]). The page starts after `after`, or
-    /// at the first key. Show it on the active-access page with the sessions of [`crate::session::Sessions::list`].
+    /// earliest time of `now` of each budget, with what it spent ([`Grant::spent`]). It also gives the most that the
+    /// agent can still do with no approval ([`Listed::alone`]). The page starts after `after`, or at the first key. Show
+    /// it on the active-access page with the sessions of [`crate::session::Sessions::list`].
     ///
     /// Cost class: [`Verify`](crate::limits::Class::Verify). One range read of at most [`PAGE_MAX`] records: for each
     /// agent, its grant, the last use of the grant, and its entry, next to each other. A full page that ends within the
@@ -1197,7 +1201,7 @@ impl Grants {
                     let Some(budget) = &permission.budget else {
                         continue;
                     };
-                    let (start, end) = budget.window(earliest, grant.deadline);
+                    let (start, end, _) = budget.window(earliest, grant.deadline);
                     keys.push(budget.key(&at, &permission.resource, &permission.action, start));
                     grant.spent.push(Spent {
                         resource: permission.resource.clone(),
@@ -1224,7 +1228,14 @@ impl Grants {
             let identity = agent::Identity::parse(&agent, &identity, self.limits).ok_or(Error::Record)?;
             // The one stop of the owner ended an agent of an earlier anchor: its records stay, and serve nothing.
             if identity.anchored(anchor.as_ref()) {
-                agents.push(Listed { identity, route, grant });
+                let own = grant.as_ref().filter(|grant| grant.chain.is_empty());
+                let alone = own.map(|grant| alone([grant], earliest));
+                agents.push(Listed {
+                    identity,
+                    route,
+                    grant,
+                    alone,
+                });
             }
         }
         Ok(Page { agents, next })

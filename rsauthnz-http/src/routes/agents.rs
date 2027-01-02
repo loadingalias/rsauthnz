@@ -638,7 +638,9 @@ fn workload(object: &mut json::Object<'_>, workload: Option<&Workload>) -> Resul
 
 /// The items of `agents`: `{"agent":…,"workload":…,"name":…,"fingerprint":…,"route":…,"created":…,"grant":…}`. The
 /// fingerprint is null for an agent that holds no key: an approved workload, or an OAuth client. The grant is null, or
-/// `{"revision":…,"parent":…,"permissions":…,"allowance":…,"deadline":…,"issued":…,"lastUse":…,"spent":…}`.
+/// `{"revision":…,"parent":…,"permissions":…,"allowance":…,"deadline":…,"issued":…,"lastUse":…,"spent":…,"alone":…}`.
+/// The last one is null for a child, or `{"most":{…},"unlimited":…}`, with the amount of each unit as its decimal
+/// digits, because JavaScript rounds a JSON number above 2^53 − 1.
 pub(super) fn listed(items: &mut json::Array<'_>, agents: &[Listed]) -> Result<(), json::Error> {
     for listed in agents {
         let agent = &listed.identity;
@@ -670,11 +672,34 @@ pub(super) fn listed(items: &mut json::Array<'_>, agents: &[Listed]) -> Result<(
                     Some(used) => out.member("lastUse").u64(used.as_secs())?,
                     None => out.member("lastUse").null()?,
                 }
-                out.member("spent").array(|items| spent(items, &grant.spent))
+                out.member("spent").array(|items| spent(items, &grant.spent))?;
+                let Some(alone) = &listed.alone else {
+                    return out.member("alone").null();
+                };
+                out.member("alone").object(|out| {
+                    out.member("most").object(|out| {
+                        let mut most = alone.most.iter();
+                        most.try_for_each(|(unit, most)| out.member(&unit.to_string()).str(&most.to_string()))
+                    })?;
+                    out.member("unlimited").array(|items| named(items, &alone.unlimited))
+                })
             })
         })?;
     }
     Ok(())
+}
+
+/// The items `{"resource":…,"action":…}` of `permissions`.
+pub(super) fn named<'a>(
+    items: &mut json::Array<'_>,
+    permissions: impl IntoIterator<Item = &'a (Id<Action>, Id<Resource>)>,
+) -> Result<(), json::Error> {
+    permissions.into_iter().try_for_each(|(action, resource)| {
+        items.item().object(|item| {
+            item.member("resource").str(&resource.to_string())?;
+            item.member("action").str(&action.to_string())
+        })
+    })
 }
 
 /// The member `allowance` of a grant: `{"children":…,"depth":…,"approval":…}`, or null.

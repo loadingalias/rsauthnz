@@ -9,7 +9,7 @@ const MARKUP = "<img src=x onerror=alert(1)><b>Bo</b>";
 /** What the pages of the frame share (`device.js`). `passkey` is the number of the passkey that the person selects, or
  * the name of the error of a prompt that gives none. */
 const device = globalThis.device = {
-  run, passkeys: 0, passkey: undefined, select: undefined, file: undefined,
+  run, passkeys: 0, passkey: undefined, page: undefined, select: undefined, file: undefined,
   answers: {}, signals: [], errors: [], events: new Set(),
 };
 
@@ -28,7 +28,8 @@ const configure = (settings) => frame.contentWindow.configure(settings);
 const roots = () => [...page().querySelectorAll("*")].map((element) => element.shadowRoot).filter(Boolean);
 const root = (part) => page().querySelector(`rsauthnz-${part}`)?.shadowRoot;
 const all = (selector) => roots().flatMap((root) => [...root.querySelectorAll(selector)]);
-const plain = (node) => node?.textContent ?? "";
+// The text of `node`. The space of an amount that stays in one line is a space here.
+const plain = (node) => (node?.textContent ?? "").replaceAll("\u00a0", " ");
 
 // The value of `look` as soon as it has one.
 async function until(look, what) {
@@ -49,7 +50,6 @@ function equal(value, expected) {
 async function open(address) {
   const { pathname, search, hash } = new URL(address, location.href);
   const src = pathname + search + hash;
-  device.select = undefined;
   frame = Object.assign(document.createElement("iframe"), { width: 320, height: 640, title: "The site", src });
   const loaded = new Promise((resolve) => frame.addEventListener("load", resolve, { once: true }));
   document.body.replaceChildren(frame);
@@ -84,7 +84,7 @@ async function fill(part, name, value, within = "") {
   const { control } = await until(() => [...root(part)?.querySelectorAll(`${within} label`) ?? []]
     .find((label) => label.checkVisibility() && own(label) === name), `field ${name} in ${part}`);
   control.value = value;
-  control.dispatchEvent(new Event("change"));
+  control.dispatchEvent(new Event("input", { bubbles: true }));
 }
 
 // Gives an element a value as React and Vue do: a property when the element has one, and otherwise the attribute.
@@ -98,6 +98,11 @@ const hides = (part, text) => until(() => !plain(root(part)).includes(text), `en
 // The secret that the component shows one time.
 const secret = (part) =>
   until(() => root(part)?.querySelector("[role=status] code")?.textContent, `secret in ${part}`);
+// The sentence of what the agent `name` can do with no question to the person, and the one that a form shows before the
+// person gives its access.
+const sentence = (name) => plain([...root("agents").querySelectorAll(".agent")]
+  .find((entry) => plain(entry.querySelector("h3")) === name)?.querySelector(".most"));
+const live = (part) => plain([...root(part).querySelectorAll(".live")].find((node) => node.checkVisibility()));
 
 // Checks the page with each of its parts open: WCAG 2.2 AA in the light and the dark scheme, no element from a name, no
 // value that is no text, no text over the edge, and no error.
@@ -107,7 +112,9 @@ async function check() {
   // axe sees no color under the status line, which stays in view.
   for (const { style } of all("[role=status]")) style.position = "static";
   equal(all("img, b, script, style, iframe").length, 0);
-  equal(/\[object|undefined|null|NaN|Invalid/.exec(roots().map(plain).join())?.[0], undefined);
+  // The random letters of a secret can spell one of these words.
+  const text = all("code").reduce((text, code) => text.replace(plain(code), ""), roots().map(plain).join());
+  equal(/\[object|undefined|null|NaN|Invalid/.exec(text)?.[0], undefined);
   const { documentElement: html } = page();
   equal(html.scrollWidth, html.clientWidth);
   for (const colorScheme of ["light", "dark"]) {
@@ -131,7 +138,7 @@ async function violations() {
 
 async function signIn(passkey = device.passkey) {
   device.passkey = passkey;
-  await open("/");
+  await open("/settings");
   await press("sign-in", "Sign in with a passkey");
   await shows("sign-in", "Signed in as");
 }
@@ -157,17 +164,25 @@ async function enroll(name, access) {
 const journeys = {
   async "sign-up"() {
     await open("/");
-    await until(() => find("sign-in", "Make an account"), "sign-in");
+    await until(() => find("agents", "Make an account"), "sign-in");
     equal(all("button").filter((button) => plain(button) === "Sign in with a passkey").length, 1);
+    equal(plain(page().querySelector("h1")), "<b>Example</b>");
+    // Only a person who is signed in has a place to go to.
+    const places = () => page().querySelector("nav").checkVisibility();
+    equal(places(), false);
     await check();
     // axe sees the components: it finds this button with no name.
-    const nameless = root("sign-in").appendChild(page().createElement("button"));
+    const nameless = root("agents").appendChild(page().createElement("button"));
     equal((await violations()).split(":")[0], "button-name");
     nameless.remove();
-    await fill("sign-in", "Name of a new account", "alice");
-    await press("sign-in", "Make an account");
-    await shows("sign-in", "Signed in as alice.");
+    await fill("agents", "Name of a new account", "alice");
+    await press("agents", "Make an account");
+    await shows("agents", "You have no agents.");
+    equal(places(), true);
     equal(device.signals.splice(0).map(([signal]) => signal).join(), "CurrentUserDetails,AllAcceptedCredentials");
+    await check();
+    await open("/settings");
+    await shows("sign-in", "Signed in as alice.");
   },
 
   async names() {
@@ -205,6 +220,8 @@ const journeys = {
     await until(() => find("invitation", "Make your passkey"), "invitation");
     await check();
     await press("invitation", "Make your passkey");
+    await shows("agents", "You have no agents.");
+    await open("/settings");
     await shows("sign-in", "Signed in as bob.");
     await press("sign-in", "Sign out");
     await open(link);
@@ -217,18 +234,18 @@ const journeys = {
     // The developer opens the site at an origin that its passkeys do not have, and the console gets the reason.
     const alice = device.passkey;
     device.passkey = "SecurityError";
-    await open("/");
+    await open("/settings");
     await press("sign-in", "Sign in with a passkey");
     await shows("sign-in", "The passkey request stopped. You can try again.");
     equal(device.errors.splice(0).length, 1);
     device.passkey = alice;
     // Another site never gets the person.
-    await open("/?next=//evil.example/");
+    await open("/settings?next=//evil.example/");
     await press("sign-in", "Sign in with a passkey");
     await shows("sign-in", "Signed in as");
     await press("sign-in", "Sign out");
     // A place of this page opens no other page, so the components go on.
-    await open("/?next=%23place");
+    await open("/settings?next=%23place");
     await press("sign-in", "Sign in with a passkey");
     equal(frame.contentWindow.location.hash, "#place");
     await shows("sign-in", "Signed in as");
@@ -239,10 +256,10 @@ const journeys = {
       starts++;
       return new Response('{"challenge":"AAAA","timeout":50}');
     };
-    await open("/");
+    await open("/settings");
     await until(() => starts > 1, "second challenge");
     device.answers = {};
-    await open("/");
+    await open("/settings");
     give(page().querySelector("rsauthnz-sign-in"), "next", "/cli");
     await (await until(() => device.select, "autofill"))();
     await shows("cli", "Review the request");
@@ -251,7 +268,7 @@ const journeys = {
   async "confirmation of a change"() {
     const alice = device.passkey;
     await run("clock", "360");
-    await open("/");
+    await open("/settings");
     device.passkey = "NotAllowedError";
     await press("account", "Make a new code");
     await shows("account", "The passkey request stopped. You can try again.");
@@ -293,7 +310,7 @@ const journeys = {
     // The person signs in on another computer too.
     const options = await run("browser/sign-in/options", "{}");
     await run("browser/sign-in/finish", await run(`get?${device.passkey}`, options));
-    await open("/");
+    await open("/settings");
     await press("account", /^End: /);
     await until(() => !find("account", /^End: /), "end of the session");
     // A page with views adds an element again after another part of the page ended the session.
@@ -328,7 +345,7 @@ const journeys = {
     await press("cli", "Approve");
     equal(await answered("code"), "once");
     device.answers = {};
-    await open("/");
+    await open("/settings");
     await until(() => find("account", `Disconnect: ${MARKUP}`), "CLI of the account");
     await check();
     await press("account", `Disconnect: ${MARKUP}`);
@@ -351,10 +368,13 @@ const journeys = {
     await shows("agent", `Approved. Go back to ${MARKUP}.`);
     equal((await json("program/agents/finish", { user_code, device_code })).recovery, undefined);
     await open("/");
-    await shows("agents", "0.00 EUR of 45.00 EUR spent");
+    await shows("agents", "At most 45.00 EUR for 7 days");
+    await shows("agents", "0.00 EUR spent");
+    equal(sentence(MARKUP), "It can do nothing without asking you.");
   },
 
   async "page with views"() {
+    await open("/settings");
     const asked = [];
     for (const euros of [1, 2, 3]) asked.push(new URL((await order(`view ${euros}`, euros * 100)).page, origin).search);
     const element = page().createElement("rsauthnz-approval");
@@ -393,12 +413,12 @@ const journeys = {
     // Another person can have the session now, so a view with a component loads again. Safari starts the load later.
     kept();
     await until(() => loads, "load of a kept page");
-    await open("/");
   },
 
   async approval() {
     // The person opens the link of the agent with no session, and signs in to another account first.
     const alice = device.passkey;
+    await open("/settings");
     await press("sign-in", "Sign out");
     await open((await order("1", 500)).page);
     device.passkey = 2;
@@ -429,38 +449,53 @@ const journeys = {
 
   async pairing() {
     await open("/");
-    // One thousand, or 1 with three places: the form refuses it.
+    await press("pairing", "Change its first access");
+    // One thousand, or 1 with three places: the form refuses it, and shows it in the part that the person closed.
     await fill("pairing", "Limit for 7 days, in EUR", "1,000");
+    await press("pairing", "Change its first access");
     await press("pairing", "Make a pairing code");
     equal(root("pairing").querySelector("code"), null);
     await fill("pairing", "Limit for 7 days, in EUR", "40");
+    // The budget starts one time in 7 days, and 5 times in 30 days.
+    await fill("pairing", "End of the access", 7 * 86400);
+    equal(/[\d.]+ EUR/.exec(live("pairing"))[0], "40.00 EUR");
+    await fill("pairing", "End of the access", 30 * 86400);
+    equal(/[\d.]+ EUR/.exec(live("pairing"))[0], "200.00 EUR");
     await press("pairing", "Make a pairing code");
     const code = await secret("pairing");
     ({ agent } = await json("program/agents/pair", { code, key: await run("agent"), name: "paired" }));
     equal(JSON.stringify(await order("3", 1000)), "{}");
     await open("/");
-    await shows("agents", "10.00 EUR of 40.00 EUR spent");
+    await shows("agents", "10.00 EUR spent");
+    equal(/[\d.]+ EUR/.exec(sentence("paired"))[0], "190.00 EUR");
     await press("agents", "Change: paired");
     await fill("agents", "Limit for 7 days, in EUR", "30.00");
+    // The form says before the change what the server says after it. The change keeps what the agent spent.
+    const after = live("agents");
+    equal(/[\d.]+ EUR/.exec(after)[0], "140.00 EUR");
     await press("agents", "Give this access: paired");
-    await shows("agents", "10.00 EUR of 30.00 EUR spent");
-    await press("agents", "Change: paired");
+    await until(() => sentence("paired") === after, after);
     await press("agents", "End the access: paired");
-    await shows("agents", "No access");
+    await until(() => sentence("paired") === "It has no access.", "end of the access");
   },
 
   async "request of an agent"() {
+    // A budget that starts in the second of an earlier one of the agent also has what that one spent.
+    await run("clock", "1");
     await json(`ask?${agent}`, MARKUP);
-    await open("/approve");
+    await open("/");
     await until(() => find("approval", "paired asks for access"), "request");
     await check();
     await press("approval", "paired asks for access");
-    await fill("approval", "Access", "allow");
+    await until(() => find("approval", "Approve"), "review");
     await check();
     await press("approval", "Approve");
     await shows("approval", "Approved.");
     equal(JSON.stringify(await order("4", 1000)), "{}");
     await open((await json(`ask?${agent}`, "again")).page);
+    await until(() => find("approval", "Deny"), "review");
+    // The card has what the agent can do now, and what it can do after the approval.
+    equal(plain(root("approval")).match(/at most [\d.]+ EUR/g).join(), "at most 40.00 EUR,at most 40.00 EUR");
     await press("approval", "Deny");
     await shows("approval", "Denied.");
   },
@@ -484,6 +519,19 @@ const journeys = {
     await check();
   },
 
+  async words() {
+    // Also a permission with no budget, and a budget with no period.
+    const calls = { resource: "web:calls", action: "web:call", budget: { unit: "web:call", limit: 3 } };
+    for (const [address, part, text] of [["/settings", "account", "Recovery code"], ["/", "agents", "Agents"]]) {
+      await open(address);
+      await configure({ permissions: [ORDERS, calls], words: new Proxy({}, { get: (_, text) => `[${text}]` }) });
+      await shows(part, `[${text}]`);
+      const texts = all("h2, p, button, summary, label, dt, .facts span, .rights div").map((node) => plain(node).trim());
+      equal(texts.filter((text) => text && !text.startsWith("[")).join(), "");
+    }
+    await open("/");
+  },
+
   async "stop of all agents"() {
     await press("agents", `Change: ${MARKUP}`);
     await press("agents", `Remove the agent: ${MARKUP}`);
@@ -494,11 +542,12 @@ const journeys = {
   },
 
   async "lost answers"() {
+    await open("/settings");
     device.answers["/recovery-code"] = () => { throw new TypeError("no answer"); };
     await press("account", "Make a new code");
     await shows("account", "The answer was lost. This page shows the current state.");
     device.answers = { "/account": () => new Response("{}", { status: 503 }) };
-    await open("/");
+    await open("/settings");
     await shows("sign-in", "The site is busy. Try again in a moment.");
     equal(all("button").length, 1);
     device.answers = {};
@@ -529,12 +578,13 @@ const journeys = {
       await offer();
       return said;
     };
-    await start("/");
+    await start("/settings");
     await press("account", "Link Example");
     await answered("state");
     // The page gave the address of another site.
     sessionStorage.setItem("rsauthnz.next", "https://evil.example/");
     await back("/");
+    await start("/settings");
     await until(() => find("account", "Unlink: Example"), "link of the account");
     await check();
     await press("account", "Unlink: Example");
@@ -542,8 +592,8 @@ const journeys = {
     await press("sign-in", "Sign out");
     // A person with no account selects the sign-in.
     await press("sign-in", "Sign in with Example");
-    equal(await back("/"), "No account here has this sign-in. Return to the site to make an account.");
-    await start("/?next=/recover");
+    equal(await back("/settings"), "No account here has this sign-in. Return to the site to make an account.");
+    await start("/settings?next=/recover");
     await check();
     await fill("sign-in", "Name of a new account", "carol");
     await press("sign-in", "Make an account with Example");
@@ -551,13 +601,13 @@ const journeys = {
     await shows("recovery", "Signed in as carol.");
     // The account has no passkey, and the sign-in at this provider permits only the first one.
     await run("clock", "300");
-    await start("/");
+    await start("/settings");
     await press("account", "Make a new code");
     await shows("account", "Add a passkey, and then make this change.");
     await press("account", "Add a passkey", "[role=status] button");
     await shows("account", "Sign in again, and then make this change.");
     await press("account", "Sign in with Example");
-    await back("/");
+    await back("/settings");
     await press("account", "Add a passkey");
     await until(() => find("account", /^Change: /), "passkey of the account");
     await press("account", "Make a new code");
@@ -576,7 +626,7 @@ const journeys = {
     await press("cli", "Sign in with Example");
     await back(review);
     await shows("cli", "A program with the name other asks to act for you");
-    await open("/#place");
+    await open("/settings#place");
     await press("sign-in", "Sign out");
     // FedCM opens no page of the provider, so the browser loads this page again.
     await offer();
@@ -592,17 +642,7 @@ const journeys = {
     await signIn();
   },
 
-  async words() {
-    // Also a permission with no budget, and a budget with no period.
-    const calls = { resource: "web:calls", action: "web:call", budget: { unit: "web:call", limit: 3 } };
-    await configure({ permissions: [ORDERS, calls], words: new Proxy({}, { get: (_, text) => `[${text}]` }) });
-    await shows("account", "[Recovery code]");
-    const english = all("h2, button, summary, label, dt").map(plain).filter((text) => !text.startsWith("["));
-    equal(english.join(), "");
-  },
-
   async "export and erasure"() {
-    await open("/");
     await press("account", "Export");
     equal(JSON.parse(await device.file.text()).displayName, MARKUP);
     await press("account", "Erase the account", "summary");

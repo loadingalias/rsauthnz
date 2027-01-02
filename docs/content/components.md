@@ -2,7 +2,7 @@
 
 The route set serves a module at `/rsauthnz-components.js`. It has one HTML element for each journey of a person, from the sign-in
 to the approval of an agent. An element shows the state of the server, runs each step, and tells the person each result. The module
-needs no build step and no other package, and it is about 16 KB with gzip. Version 0.1.0 does not have it.
+needs no build step and no other package, and it is about 19 KB with gzip. Version 0.1.0 does not have it.
 
 ```html
 <!doctype html>
@@ -16,8 +16,7 @@ needs no build step and no other package, and it is about 16 KB with gzip. Versi
 <script type="module" src="/rsauthnz-components.js"></script>
 ```
 
-A person makes an account on this page, and then manages it there. The [web example](web-example.md) has a page for each
-journey.
+A person makes an account on this page, and then manages it there. [`rsauthnz-site`](site.md) has a page for each journey.
 
 ## Select the elements
 
@@ -28,7 +27,7 @@ journey.
 | `<rsauthnz-recovery>` | Opens the account with a [recovery code](recovery.md) | Any |
 | `<rsauthnz-invite>` | Makes the link of an [invitation](accounts.md#issue-an-invitation) | Any |
 | `<rsauthnz-invitation>` | Makes the account of an invitation | `/join` |
-| `<rsauthnz-agents>` | Sees, changes, and ends the [access of each agent](grants.md#show-the-active-access) | Any |
+| `<rsauthnz-agents>` | Sees [what each agent can do alone](budgets.md#show-what-an-agent-can-do-alone), and changes or ends its access | Any |
 | `<rsauthnz-pairing>` | Makes the code that [pairs an agent](agent-enrollment.md#pair-an-agent) | Any |
 | `<rsauthnz-agent>` | Reviews a [new agent](agent-enrollment.md), and gives its first access | `/agent` |
 | `<rsauthnz-cli>` | Reviews a [new CLI](cli.md#prepare-the-site) | The page that your CLI opens, such as `/cli` |
@@ -42,6 +41,8 @@ journey.
 - `next="/home"` on `<rsauthnz-sign-in>` or `<rsauthnz-invitation>` names the page after the sign-in. A `?next=` in the address
   replaces it. A page of another site does not open.
 - `page="/welcome"` on `<rsauthnz-invite>` names the page of the invitation. The default is `/join`.
+- `page="/approve"` on `<rsauthnz-approval>` makes a list for another page, such as the first page of your site. The list opens
+  each review at this path, and shows nothing when nothing waits.
 - `query="?code=…"` on an element that reviews a request replaces the query of the page. When you change it, the element shows
   the other request.
 
@@ -97,6 +98,14 @@ light and a dark scheme, give two colors:
   --rsauthnz-line: light-dark(#737373, #a3a3a3); /* The borders */
   --rsauthnz-radius: 0; /* The corners */
 }
+```
+
+Give the accent a contrast of 4.5 on a card too. A card is your page with 5% of its text color.
+
+An element has the state `signed-in` or `signed-out`, which your style sheet can use:
+
+```css
+body:has(:state(signed-out)) nav { display: none }
 ```
 
 ## Listen to an element

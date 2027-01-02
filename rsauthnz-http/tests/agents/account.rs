@@ -55,9 +55,10 @@ fn an_export_has_each_item_of_the_account_and_no_secret() {
         r#""permissions":[{"resource":"test:doc-1","action":"test:doc.read","approval":false,"budget":null}],"#.into(),
         r#""allowance":null,"#.into(),
         format!(
-            r#""deadline":{},"issued":{start},"lastUse":null,"spent":[]}}}}],"#,
+            r#""deadline":{},"issued":{start},"lastUse":null,"spent":[],"alone":{{"most":{{}},"#,
             START + 3_600
         ),
+        r#""unlimited":[{"resource":"test:doc-1","action":"test:doc.read"}]}}}],"#.into(),
     ];
     let (items, activity) = export.split_once(r#""activity":["#).expect("the activity");
     assert_eq!(items, expected.concat());

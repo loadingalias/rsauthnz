@@ -7,14 +7,16 @@
 //! operations.
 //!
 //! The windows of a budget start at its issue: the grant issue, or the change that gives the permission its budget, or a
-//! new unit or window. A change of the limit or of the threshold keeps the windows and what each one spent.
+//! new unit or window. A change of the limit or of the threshold keeps the windows and what each one spent. [`alone`]
+//! gives the sum of all windows: the most that an agent can do with no approval of its owner.
 
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec;
 use alloc::vec::Vec;
 use core::num::NonZeroU64;
 use core::time::Duration;
 
-use super::{Error, Failure, Grant, Permission};
+use super::{Approval, Error, Failure, Grant, Permission};
 use crate::cbor::{self, Value};
 use crate::crypto;
 use crate::id::{Action, Authority, AuthorityVersion, Id, Resource, Unit};
@@ -23,7 +25,8 @@ use crate::store::driver::record;
 use crate::store::{self, Kind, Record, Store};
 use crate::transition::{self, Change, Dependency, Key, Proposal};
 
-/// The shortest period of a window.
+/// The shortest period of a window. A rest before the grant deadline that is shorter is a part of the last window. So a
+/// grant of 30 days has 30 windows of a day, also when the clock that gave its deadline was some seconds ahead.
 pub const PERIOD_MIN: Duration = Duration::from_secs(60);
 
 /// The first item of the record form of a window, and the domain of its key.
@@ -36,7 +39,7 @@ pub enum Window {
     /// the window.
     Grant,
     /// Windows of this period, one after the other from the issue of the budget: whole seconds, at least
-    /// [`PERIOD_MIN`]. The grant can end before the first window does.
+    /// [`PERIOD_MIN`]. The last one ends at the grant deadline.
     Period(Duration),
 }
 
@@ -98,18 +101,27 @@ impl Budget {
         self.since = since;
     }
 
-    /// The start and the end of the window that holds `earliest`, for a grant that ends at `deadline`. A time before
-    /// the first window is in the first window.
-    pub(crate) fn window(&self, earliest: Duration, deadline: Duration) -> (Duration, Duration) {
+    /// The start and the end of the window that holds `earliest`, and the count of the later windows, for a grant that
+    /// ends at `deadline`. A time before the first window is in the first window. The last window ends at the deadline.
+    pub(crate) fn window(&self, earliest: Duration, deadline: Duration) -> (Duration, Duration, u64) {
+        let Window::Period(period) = self.window else {
+            return (self.since, deadline, 0);
+        };
+        let number = |time: Duration| time.saturating_sub(self.since).as_secs() / period.as_secs();
+        let last = number(deadline.saturating_sub(PERIOD_MIN));
+        let current = number(earliest).min(last);
+        // The start is not after `earliest`, or it is the issue, so the product fits.
+        let start = self.since + Duration::from_secs(current * period.as_secs());
+        let end = if current < last { start + period } else { deadline };
+        (start, end, last - current)
+    }
+
+    /// The end of the record of the window that starts at `start`. A change of the deadline can make the window longer,
+    /// by less than [`PERIOD_MIN`], so the record stays that much longer.
+    fn kept(&self, start: Duration, deadline: Duration) -> Duration {
         match self.window {
-            Window::Grant => (self.since, deadline),
-            Window::Period(period) => {
-                let seconds = period.as_secs();
-                let count = earliest.as_secs().saturating_sub(self.since.as_secs()) / seconds;
-                // The start is not after `earliest`, so the product fits.
-                let start = self.since + Duration::from_secs(count * seconds);
-                (start, start.saturating_add(period))
-            }
+            Window::Grant => deadline,
+            Window::Period(period) => start.saturating_add(period).saturating_add(PERIOD_MIN),
         }
     }
 
@@ -218,9 +230,10 @@ impl Charge {
         let (mut keys, mut bounds) = (vec![store::floor_key()], Vec::new());
         for &(key, grant, permission, budget) in budgets {
             (*unit == budget.unit).ok_or(Error::Unit)?;
-            let (start, end) = budget.window(earliest, grant.deadline);
+            let (start, end, _) = budget.window(earliest, grant.deadline);
             keys.push(budget.key(key, &permission.resource, &permission.action, start));
-            bounds.push((budget.limit.get(), grant.version.owner(), start, end));
+            let kept = budget.kept(start, grant.deadline);
+            bounds.push((budget.limit.get(), grant.version.owner(), start, kept));
             charge.end = charge.end.min(end);
         }
         if bounds.is_empty() {
@@ -232,13 +245,13 @@ impl Charge {
         let floor_end = record::floor_end(&floor.data).ok_or(Error::Restored)?;
         let mut keys = keys.into_iter();
         charge.floor = keys.next().map(|key| Dependency::Version(key, floor.version));
-        for ((key, record), (limit, authority, start, end)) in keys.zip(records).zip(bounds) {
+        for ((key, record), (limit, authority, start, kept)) in keys.zip(records).zip(bounds) {
             (start > floor_end).ok_or(Error::Restored)?;
             let (sum, writes) = sum(record.as_ref(), limits)?;
             let sum = sum.checked_add(cost).filter(|&sum| sum <= limit).ok_or(Error::Spent)?;
             charge.windows.push(Charged {
                 read: Dependency::of(key.clone(), record.as_ref()),
-                write: (cost > 0).then(|| write(key.clone(), authority, writes, sum, end)),
+                write: (cost > 0).then(|| write(key.clone(), authority, writes, sum, kept)),
                 key,
             });
         }
@@ -259,4 +272,54 @@ impl Charge {
         proposal.until(self.end);
         Ok(())
     }
+}
+
+/// The most that agents can do with no approval of their owners ([`alone`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Alone {
+    /// For each unit, the most that the operations can cost, in the smallest step of the unit.
+    pub most: BTreeMap<Id<Unit>, u128>,
+    /// The action and the resource of each permission with no limit.
+    pub unlimited: BTreeSet<(Id<Action>, Id<Resource>)>,
+}
+
+/// The most that the agents of `grants` can do with no approval, from `now` to the deadline of each grant. Each charge
+/// is in the commit of its operation, so no agent passes this amount. It has what is left of the window of `now` and
+/// each later window of each budget, also of a budget with a threshold, because many small operations reach its limit.
+/// A permission whose operations each need an approval gives nothing.
+///
+/// Give it the grants of one agent, of one owner, or of a site ([`History::grants`](super::History::grants)). A child
+/// charges the budgets of the grant of its owner, so the grant of a child adds nothing. A grant with no
+/// [`Grant::spent`] counts as one that spent nothing, so the amount is then an upper limit.
+///
+/// Cost class: [`Parse`](crate::limits::Class::Parse).
+pub fn alone<'g>(grants: impl IntoIterator<Item = &'g Grant>, now: Duration) -> Alone {
+    let mut alone = Alone::default();
+    let live = |grant: &&Grant| grant.chain.is_empty() && now < grant.deadline;
+    for grant in grants.into_iter().filter(live) {
+        for permission in &grant.permissions {
+            let Permission {
+                resource,
+                action,
+                approval,
+                budget,
+            } = permission;
+            if matches!(approval, Approval::Required | Approval::Above(0)) {
+                continue;
+            }
+            let Some(budget) = budget else {
+                alone.unlimited.insert((action.clone(), resource.clone()));
+                continue;
+            };
+            let (start, _, later) = budget.window(now, grant.deadline);
+            let current =
+                |spent: &&super::Spent| permission.names(&spent.action, &spent.resource) && spent.start == start;
+            let spent = grant.spent.iter().find(current).map_or(0, |spent| spent.sum);
+            // A change can give a limit under the spent sum.
+            let left = u128::from(budget.limit.get().saturating_sub(spent));
+            let most = alone.most.entry(budget.unit.clone()).or_default();
+            *most = most.saturating_add(left + u128::from(budget.limit.get()) * u128::from(later));
+        }
+    }
+    alone
 }

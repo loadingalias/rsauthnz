@@ -2,6 +2,9 @@
 // outlives the page, what the page does outside of its own document.
 {
   const { device } = parent;
+  // The page before this one can still run for a moment, and its autofill is not for the next step.
+  const here = device.page = {};
+  device.select = undefined;
   const base64url = (bytes) => new Uint8Array(bytes).toBase64({ alphabet: "base64url", omitPadding: true });
   const credential = async (step, { challenge }) => {
     const json = JSON.parse(await device.run(step, JSON.stringify({ challenge: base64url(challenge) })));
@@ -17,7 +20,7 @@
     // The person selects a passkey of the autofill, or does something else.
     if (mediation) {
       await new Promise((resolve, reject) => {
-        device.select = resolve;
+        if (device.page === here) device.select = resolve;
         signal.addEventListener("abort", () => reject(signal.reason));
       });
     }
