@@ -4,6 +4,9 @@ Each key of rsauthnz signs with ML-DSA-65 and ECDSA P-256 together, unless you s
 break both. A quantum computer cannot forge a signature, and neither can a person who finds a defect in only one of the
 two. Keep this default, unless a verifier cannot check it.
 
+NIST [disallows](https://csrc.nist.gov/projects/crypto-transitions/timelines) a new signature with P-256 or Ed25519 alone after
+2027-12-31. It permits each one as a part of a dual signature, as in this default.
+
 | [`Algorithm`](../../src/crypto/mod.rs) | Guarantee | Bytes of a signature | Use |
 | --- | --- | --- | --- |
 | `MlDsa65EcdsaP256` | Hybrid | 3,381 | The default. A Secure Enclave, a TPM, or StrongBox can hold its P-256 half |

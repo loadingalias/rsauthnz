@@ -3,14 +3,18 @@
 **Do not use in production.** Each minor version before 1.0 can change the API.
 
 rsauthnz gives Rust services passkey sign-in, sessions, account recovery, and access control for agents.
-Each person chooses what their agents can do, on which resources, and for how long. They can revoke access at any time.
+
+- **Each agent has an owner.** The owner chooses what it can do, on which resources, and for how long.
+  [One stop](docs/content/grants.md#stop-each-agent-at-once) ends every agent of the owner.
+- **A risky operation waits.** The owner [approves exactly that operation](docs/content/operation-approval.md) with a passkey, for one use.
+- **An auditor can check the record.** A [receipt](docs/content/receipts.md) verifies with public keys only.
+- **Post-quantum by default.** Each credential that it issues has an [ML-DSA-65 and an ECDSA P-256 signature](docs/content/profiles.md).
 
 Start with [Passkeys and sessions](docs/content/quickstart.md) or browse the [guides](docs/content/README.md).
 [Choose the crates](docs/content/crates.md) gives each crate and what has run. Report a security problem [in private](SECURITY.md).
 
 The core leaves the web framework, runtime, and database to your application.
-It uses [rscrypto](https://github.com/loadingalias/rscrypto) and defaults to
-[hybrid signatures](docs/content/profiles.md) for credentials it issues.
+Its cryptography is [rscrypto](https://github.com/loadingalias/rscrypto).
 
 ## License
 

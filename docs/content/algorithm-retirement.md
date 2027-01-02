@@ -3,6 +3,10 @@
 When a signature algorithm breaks, such as ECDSA P-256, one commit retires it. Each passkey, session, and credential that
 depends only on that algorithm refuses at its next check. No other record changes.
 
+Retire an algorithm also when your rules end its use. NIST
+[disallows](https://csrc.nist.gov/projects/crypto-transitions/timelines) a new signature with P-256 or Ed25519 alone after
+2027-12-31, and most passkeys use P-256.
+
 ## What a retirement changes
 
 The [default profile](profiles.md) has two algorithms, and it stays valid while one of them is sound. Thus the break of one
