@@ -70,7 +70,7 @@ dl > div + div { margin-block-start: 0.75em }
 /* The words of an agent are in pencil, with each space. What the person does is in ink, the accent. */
 q {
   display: block; color: var(--quiet); border-inline-start: 0.2em solid var(--line); padding-inline-start: 0.75em;
-  white-space: pre-wrap;
+  white-space: pre-wrap; tab-size: 4; unicode-bidi: plaintext;
 }
 /* Only what waits for a decision is a card. */
 .card { display: block; padding: 1.25em; border: 0; border-radius: var(--radius); background: var(--surface) }
@@ -1148,11 +1148,13 @@ class Approval extends Component {
   }
 }
 
-// The forms of the values: a number in its decimal digits, any string, an IBAN, and an HTTPS URL with its host.
+// The forms of the values: a number in its decimal digits, any string, an IBAN, an HTTPS URL with its host, and the digest and
+// the size of a content.
 const DIGITS = /^(?:0|[1-9][0-9]*)$/;
 const ANY = /(?:)/;
 const IBAN = /^[A-Z]{2}[0-9]{2}[A-Z0-9]{11,30}$/;
 const HTTPS = /^https:\/\/([^/?#]+)([/?][^#]*)?$/;
+const CONTENT = /^([0-9a-f]{64}):(0|[1-9][0-9]*)$/;
 
 // The card of `operation`: its title with the identity `id`, and each field with its label and its value. It throws for
 // a value that its kind cannot show, before any node of it reaches the page.
@@ -1163,12 +1165,12 @@ function card(operation, id) {
   return node;
 }
 
-// A call can leave out an argument, so the empty texts share one row.
-const empty = ({ kind, value }) => kind === "text" && value === "";
+// The optional fields with no value share one row. A blank text has its own, because it can delete what was there.
+const absent = ({ value }) => value === null;
 const rows = ({ fields }) => [
-  ...fields.filter((field) => !empty(field)).map((field) =>
+  ...fields.filter((field) => !absent(field)).map((field) =>
     [exact(field.label, ANY), value(field), field.kind === "amount" ? "amount" : ""]),
-  [t("Not given"), fields.filter(empty).map(({ label }) => exact(label, ANY)).join(", ")],
+  [t("Not given"), fields.filter(absent).map(({ label }) => exact(label, ANY)).join(", ")],
 ];
 
 // The nodes of the value of `field`: the one form of its kind.
@@ -1191,7 +1193,14 @@ function value(field) {
     case "time":
       return [when(Number(exact(field.value, DIGITS)), EXACT)];
     case "text":
-      return [el("q", {}, exact(field.value, ANY))];
+    case "lines":
+      return [exact(field.value, ANY).trim() ? el("q", {}, field.value) : t("Blank")];
+    case "content": {
+      const [, digest, bytes] = CONTENT.exec(exact(field.value, CONTENT));
+      return bytes === "0" ? [t("Blank")] : [
+        el("strong", {}, ...t("{count} bytes that this page does not show", { count: decimal(bytes, 0) })),
+        el("div", { className: "quiet" }, "SHA-256 ", el("code", {}, digest))];
+    }
     default:
       throw new RangeError(`rsauthnz: no form of the kind ${field.kind}`);
   }

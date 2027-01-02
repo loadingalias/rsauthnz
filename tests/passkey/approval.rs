@@ -483,8 +483,8 @@ fn a_form_or_an_operation_over_its_bound_refuses_with_a_typed_error() {
 }
 
 /// Contract: the default limits hold each form of an approval with the largest descriptor and the largest operation:
-/// five amounts whose units have long identifiers, and eleven HTTPS URLs. The request, the approval, and the
-/// consumption commit.
+/// five amounts whose units have long identifiers, a text of several lines, and ten optional HTTPS URLs, one of them absent.
+/// The request, the approval, and the consumption commit.
 #[test]
 fn the_default_limits_hold_an_approval_of_the_largest_forms() {
     let mut fields: Vec<Field> = (0..5)
@@ -497,13 +497,16 @@ fn the_default_limits_hold_an_approval_of_the_largest_forms() {
             )
         })
         .collect();
-    fields.extend((0..11).map(|at| Field::new(&format!("link_{at}"), "Link", FieldKind::Https)));
+    fields.push(Field::new("message", "Message", FieldKind::Lines { max: 4096 }));
+    fields.extend((0..10).map(|at| Field::new(&format!("link_{at}"), "Link", FieldKind::Https).optional()));
     let id = Id::<OperationType>::new("acme", "deploy").expect("a type identifier");
     let declared = Type::new(id, 1, "Deploy", fields, None).expect("a type");
     assert!(declared.descriptor().len() > 10_000);
-    let link = FieldValue::Text(format!("https://app.example/{}", "x".repeat(700)).into());
+    let link = FieldValue::Text(format!("https://app.example/{}", "x".repeat(400)).into());
     let mut values = vec![FieldValue::Number(u64::MAX); 5];
-    values.extend(core::iter::repeat_n(link, 11));
+    values.push(FieldValue::Text(("A line\tof a message.\n".repeat(195) + ".").into()));
+    values.extend(core::iter::repeat_n(link, 9));
+    values.push(FieldValue::Absent);
     let largest = Operation::new(&declared, values).expect("an operation");
     assert!(largest.form().len() > 7_800);
 
@@ -517,8 +520,9 @@ fn the_default_limits_hold_an_approval_of_the_largest_forms() {
 
 /// Contract: a value outside the kind of its field refuses before any commit, with the index of the field: an IBAN with
 /// a wrong check digit, an `http` URL or one with user information, a text with a bidirectional control or not in
-/// NFC, and a choice past its labels. A type of 17 fields and a label that fails the text check refuse at the
-/// declaration.
+/// NFC, a choice past its labels, several lines with such a control, with a carriage return, or with an empty area, a
+/// content with a second form of its digest or its size, and no value for a field that is not optional. A type of 17 fields,
+/// a label that fails the text check, a maximum over its bound, and an optional cost refuse at the declaration.
 #[test]
 fn a_value_outside_its_kind_or_a_type_out_of_its_bounds_refuses() {
     let id = Id::<OperationType>::new("acme", "transfer").expect("a type identifier");
@@ -531,12 +535,36 @@ fn a_value_outside_its_kind_or_a_type_out_of_its_bounds_refuses() {
             "Speed",
             FieldKind::Choice(["Standard".into(), "Instant".into()].into()),
         ),
+        Field::new("message", "Message", FieldKind::Lines { max: 200 }),
+        Field::new("file", "File", FieldKind::Content),
+        Field::new("settles", "Settles", FieldKind::Time).optional(),
     ];
     let declared = Type::new(id.clone(), 1, "Transfer", fields, None).expect("a type");
+    let text = |text: &str| FieldValue::Text(text.into());
+    // The digest of `abc` in FIPS 180-4.
+    let abc = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+    let file = FieldValue::content(&rscrypto::Sha256::digest(b"abc"), 3);
+    assert_eq!(file, text(&format!("{abc}:3")));
+    let message = text("Dear Ana,\n\n\n\tthe rent of March.\n");
     let values = |payee: &str, invoice: &str, note: &str, speed: u64| {
-        let text = |text: &str| FieldValue::Text(text.into());
-        vec![text(payee), text(invoice), text(note), FieldValue::Number(speed)]
+        let speed = FieldValue::Number(speed);
+        vec![
+            text(payee),
+            text(invoice),
+            text(note),
+            speed,
+            message.clone(),
+            file.clone(),
+            FieldValue::Absent,
+        ]
     };
+    let set = |at: usize, value: FieldValue| {
+        let mut values = values("GB82WEST12345698765432", "https://billing.example/", "rent", 0);
+        values[at] = value;
+        values
+    };
+    let with = |at: usize, value: &str| set(at, text(value));
+    let wide = "\u{A0}".repeat(81);
     let (iban, link) = (
         "GB82WEST12345698765432",
         "https://billing.example:8443/invoices/7?copy=1",
@@ -551,6 +579,16 @@ fn a_value_outside_its_kind_or_a_type_out_of_its_bounds_refuses() {
         (values(iban, link, "Ma\u{0308}rz rent", 0), 2),
         (values(iban, link, "rent", 2), 3),
         (values(iban, link, "rent", 0)[..3].to_vec(), 3),
+        (with(4, "rent\n\u{202E}tnemyap"), 4),
+        (with(4, "rent\r\nof March"), 4),
+        (with(4, "rent\n\n \n\t\nand the deposit"), 4),
+        (with(4, &format!("rent{wide}and the deposit")), 4),
+        (with(4, &"rent ".repeat(41)), 4),
+        (with(5, &format!("{}:3", abc.to_uppercase())), 5),
+        (with(5, &format!("{abc}:03")), 5),
+        (with(5, abc), 5),
+        (set(4, FieldValue::Absent), 4),
+        (with(6, "1796221805"), 6),
     ] {
         assert_eq!(
             Operation::new(&declared, values).err(),
@@ -570,11 +608,19 @@ fn a_value_outside_its_kind_or_a_type_out_of_its_bounds_refuses() {
         Type::new(id.clone(), 1, "Transfer", relabeled, None).err(),
         Some(Declaration::Label)
     );
-    let payee = vec![Field::new("payee", "Payee", FieldKind::Iban)];
+    let long = vec![Field::new("message", "Message", FieldKind::Lines { max: 4097 })];
     assert_eq!(
-        Type::new(id, 1, "Transfer", payee, Some("payee")).err(),
-        Some(Declaration::Cost)
+        Type::new(id.clone(), 1, "Transfer", long, None).err(),
+        Some(Declaration::Kind)
     );
+    let unit = Id::new("iso4217", "EUR").expect("a unit");
+    let price = Field::new("price", "Price", FieldKind::Amount { unit, decimals: 2 });
+    for cost in [Field::new("price", "Payee", FieldKind::Iban), price.optional()] {
+        assert_eq!(
+            Type::new(id.clone(), 1, "Transfer", vec![cost], Some("price")).err(),
+            Some(Declaration::Cost)
+        );
+    }
 }
 
 /// Contract: a lifetime past [`LIFETIME_MAX`] or of zero refuses before any digest or commit, and a permission with no

@@ -75,7 +75,9 @@ Only `origin` and `name` are necessary. This file has each field:
       { "name": "pieces", "label": "Number", "kind": "count", "unit": "shop:piece", "things": "pieces" },
       { "name": "price", "label": "Price", "kind": "amount", "unit": "iso4217:EUR", "decimals": 2 },
       { "name": "speed", "label": "Delivery", "kind": "choice", "choices": ["Standard", "Express"] },
-      // The other kinds have no more fields: "iban", "https", "resource", and "time".
+      // A text of several lines. An order can have no note, and the page then says so.
+      { "name": "note", "label": "Note", "kind": "lines", "max": 1000, "optional": true },
+      // The other kinds have no more fields: "iban", "https", "resource", "time", and "content" for a file.
       { "name": "until", "label": "Deliver before", "kind": "time" },
     ],
     // The field that a budget counts.
@@ -95,6 +97,8 @@ Only `origin` and `name` are necessary. This file has each field:
   "tools": [{
     "name": "place_order",
     "server": "shop",
+    // The name at the server, when agents see another one.
+    "tool": "placeOrder",
     "action": "shop:order.place",
     "resource": "shop:orders",
     "operation": "shop:order",

@@ -1026,7 +1026,7 @@ impl<S: Store + Journal + Clone> Auth<S> {
     /// registration, and its origin starts the URL of `call`. The owner has one link with a grant at the issuer.
     ///
     /// The call charges one `rsauthnz.provider:call`. When the permission needs an approval, the owner sees the
-    /// method, the address, the field `prefer` and the body, which is then a text of at most 512 bytes. A call with no
+    /// method, the address, the field `prefer` and the body, which is then a text of at most 4 KiB. A call with no
     /// approval asks the owner and refuses with [`Error::Waiting`]: after the approval, send the same call again. One
     /// commit takes the charge and the approval, with the agent and the method in its audit, and then the host sends the
     /// request. The provider receives only the fields `accept`, `content-type`, `idempotency-key`, `if-match`,
@@ -1157,7 +1157,8 @@ fn operation(call: &oidc::ApiCall<'_>, unit: Id<crate::id::Unit>) -> Result<Oper
     if !call.body.is_empty() {
         let body = core::str::from_utf8(call.body).map_err(|_| approval::Error::Value(3))?;
         rows.push(text("type", "Content type", &field("content-type")));
-        rows.push(text("body", "Body", body));
+        let lines = Field::new("body", "Body", FieldKind::Lines { max: 4096 });
+        rows.push((lines, FieldValue::Text(body.into())));
     }
     // Such as `resolution=merge-duplicates`, which overwrites a row.
     let prefer = field("prefer");
@@ -1169,6 +1170,6 @@ fn operation(call: &oidc::ApiCall<'_>, unit: Id<crate::id::Unit>) -> Result<Oper
     rows.push((cost, FieldValue::Number(1)));
     let (fields, values) = rows.into_iter().unzip();
     let id = Id::new(PROVIDER, "call").expect("a valid identifier");
-    let kind = Type::new(id, 1, "Call a provider API", fields, Some("cost")).expect("a valid type");
+    let kind = Type::new(id, 2, "Call a provider API", fields, Some("cost")).expect("a valid type");
     Operation::new(&kind, values)
 }

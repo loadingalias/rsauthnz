@@ -44,7 +44,6 @@ use core::time::Duration;
 use core::{fmt, slice};
 
 use rscodec::base64::Profile::Standard;
-use rscodec::hex;
 use rscodec::json::{self, Kind, Profile::IJson, Slot, Str, Value};
 
 use crate::agent::text;
@@ -185,7 +184,7 @@ impl TrustedRoot {
             && logged.is("kind", "dsse")
             && logged.is("apiVersion", "0.0.1"))
         .ok_or(Error::Unsupported)?;
-        let file = digits(digest);
+        let file = crypto::digest_hex(digest);
         let mut subjects = statement.items("subject").iter();
         subjects
             .any(|subject| subject.is("digest.sha256", &file))
@@ -226,7 +225,7 @@ impl TrustedRoot {
         };
         let pem = signer.bytes("verifier")?;
         let lines = pem.split(|&byte| byte == b'\n').filter(|line| !line.starts_with(b"-"));
-        (logged.is("spec.payloadHash.value", &digits(&crypto::sha256(&payload)))
+        (logged.is("spec.payloadHash.value", &crypto::digest_hex(&crypto::sha256(&payload)))
             && signer.is("signature", &signed.text("sig")?)
             && lines.flatten().eq(certificate.as_bytes()))
         .ok_or(Error::Entry)?;
@@ -286,7 +285,7 @@ impl Log {
         let promise = format!(
             r#"{{"body":"{}","integratedTime":{time},"logID":"{}","logIndex":{}}}"#,
             entry.text("canonicalizedBody")?,
-            digits(&self.id),
+            crypto::digest_hex(&self.id),
             entry.number("logIndex")?
         );
         let signature = entry.bytes("inclusionPromise.signedEntryTimestamp")?;
@@ -339,13 +338,6 @@ fn base64(text: &str) -> Result<Vec<u8>, Error> {
         .decode(text.as_bytes(), &mut bytes)
         .map_err(|_| Error::Malformed)?;
     Ok(bytes)
-}
-
-/// The hexadecimal digits of `digest`.
-fn digits(digest: &[u8; 32]) -> String {
-    let mut text = vec![0; 64];
-    hex::encode(digest, &mut text).expect("64 digits hold the text of 32 bytes");
-    String::from_utf8(text).expect("hexadecimal digits are ASCII")
 }
 
 /// A value of a JSON document. No check reads a number, a Boolean, or a null: Protocol Buffers write a 64-bit number as a

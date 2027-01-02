@@ -2,8 +2,8 @@
 //! commit checks the grant of the agent, charges the budget, uses the approval of the owner, and writes the record. Then
 //! the call goes one time to the MCP server of the tool, which knows nothing of all this.
 
-use core::fmt;
 use core::time::Duration;
+use core::{fmt, mem};
 use std::io;
 use std::sync::Arc;
 
@@ -104,8 +104,15 @@ pub(crate) struct Tool {
 enum Source {
     /// The site answers after the commit. The tool has this definition.
     Site(Node),
-    /// The server at this place of the file answers. The digest is the one of the definition that the operator accepted.
-    Server(usize, String),
+    /// A server answers.
+    Server {
+        /// The place of the server in the file.
+        at: usize,
+        /// The name of the tool at the server.
+        name: String,
+        /// The digest of the definition that the operator accepted.
+        digest: String,
+    },
 }
 
 /// How a field of an operation reads its argument.
@@ -115,8 +122,10 @@ enum Form {
     Plain,
     /// A decimal number with this number of places at most, such as 20.50.
     Decimal(u8),
-    /// The JSON text of any value, and no text for an absent argument.
+    /// The JSON text of any value, also of a null.
     Json,
+    /// The JSON text of all arguments that no other field has, as one object.
+    Rest,
     /// The same number for each call, with no argument.
     Fixed(u64),
 }
@@ -137,25 +146,39 @@ impl Form {
         let Some(line) = line else {
             return Ok(default);
         };
+        let text = matches!(
+            field.kind,
+            FieldKind::Text { .. } | FieldKind::Lines { .. } | FieldKind::Content
+        );
         match (&field.kind, line.as_text()) {
             (FieldKind::Amount { .. }, Some("decimal")) => Ok(default),
             (FieldKind::Amount { .. }, Some("minor")) => Ok(Self::Plain),
-            (FieldKind::Text { .. }, Some("json")) if !own => Ok(Self::Json),
+            (_, Some("json")) if text && !own => Ok(Self::Json),
+            (_, Some("rest")) if text && !own && field.optional => Ok(Self::Rest),
             (FieldKind::Amount { .. } | FieldKind::Count { .. }, None) => line.number().map(Self::Fixed),
             _ => Err(line.error(
-                "it must be \"decimal\" or \"minor\" for an amount, \"json\" for a text, or the number of each call",
+                "it must be \"decimal\" or \"minor\" for an amount, \"json\" for a text, \"rest\" for an optional text, or the \
+                 number of each call",
             )),
         }
     }
 
     /// The value that the card shows for `argument`, and the argument for the server, made from that value. `None` for an
     /// argument of another form.
-    fn read(self, kind: &FieldKind, argument: Option<Node>) -> Option<(FieldValue, Option<Node>)> {
+    fn read(self, field: &approval::Field, argument: Option<Node>) -> Option<(FieldValue, Option<Node>)> {
+        let text = |text: &str| match field.kind {
+            FieldKind::Content => FieldValue::content(&Sha256::digest(text.as_bytes()), text.len() as u64),
+            _ => FieldValue::Text(text.into()),
+        };
         let (value, argument) = match (self, argument) {
             (Self::Fixed(number), None) => (FieldValue::Number(number), None),
-            (Self::Json, argument) => {
-                let text = argument.as_ref().map(ToString::to_string);
-                (FieldValue::Text(text.unwrap_or_default().into()), argument)
+            (_, None) if field.optional => (FieldValue::Absent, None),
+            (Self::Json | Self::Rest, Some(argument)) => {
+                let shown = match field.kind {
+                    FieldKind::Lines { .. } => argument.lines(0),
+                    _ => argument.to_string(),
+                };
+                (text(&shown), Some(argument))
             }
             (Self::Decimal(places), Some(Node::Text(text))) => {
                 let steps = steps(&text, places)?;
@@ -176,12 +199,12 @@ impl Form {
                 let number = number.parse().ok()?;
                 (FieldValue::Number(number), Some(Node::from(number)))
             }
-            (Self::Plain, Some(Node::Text(text))) => match kind {
+            (Self::Plain, Some(Node::Text(given))) => match &field.kind {
                 FieldKind::Choice(labels) => {
-                    let at = labels.iter().position(|label| **label == *text)?;
-                    (FieldValue::Number(at as u64), Some(text.into()))
+                    let at = labels.iter().position(|label| **label == *given)?;
+                    (FieldValue::Number(at as u64), Some(given.into()))
                 }
-                _ => (FieldValue::Text(text.as_str().into()), Some(text.into())),
+                _ => (text(&given), Some(given.into())),
             },
             _ => return None,
         };
@@ -208,7 +231,17 @@ impl Form {
             (_, FieldKind::Iban) => ("string", "an IBAN with no space".into()),
             (_, FieldKind::Https) => ("string", "an address that starts with https://".into()),
             (_, FieldKind::Resource) => ("string", "an identifier such as shop:orders".into()),
+            (Self::Json | Self::Rest, FieldKind::Text { max } | FieldKind::Lines { max }) => (
+                "string",
+                format!("a value whose JSON has at most {max} bytes and no hidden character"),
+            ),
+            (Self::Json | Self::Rest, FieldKind::Content) => ("string", "a value".into()),
+            (_, FieldKind::Content) => ("string", "a text".into()),
             (_, FieldKind::Text { max }) => ("string", format!("visible text of at most {max} bytes in one line")),
+            (_, FieldKind::Lines { max }) => (
+                "string",
+                format!("visible text of at most {max} bytes, with at most 2 empty lines and 80 spaces in a row"),
+            ),
         }
     }
 }
@@ -269,10 +302,7 @@ impl Tool {
         operations: &[Type],
         offers: &[Offer],
     ) -> Result<Self, Error> {
-        let name = line.need("name")?.parse(
-            "1 to 128 letters, digits, \"_\", \"-\", and \".\", as its server names it",
-            |name| named(name).then(|| name.to_owned()),
-        )?;
+        let name = tool_name(line.need("name")?)?;
         let action = line.need("action")?;
         // OAuth clients ask for the action as a scope.
         let action: Id<Action> = action.parse(
@@ -315,7 +345,11 @@ impl Tool {
         let forms: Vec<_> = forms.collect::<Result<_, _>>()?;
         lines.done()?;
         let source = match server {
-            Some(server) => Source::Server(server, line.need("digest")?.text()?),
+            Some(at) => Source::Server {
+                at,
+                name: line.take("tool").map_or_else(|| Ok(name.clone()), tool_name)?,
+                digest: line.need("digest")?.text()?,
+            },
             None => {
                 let description = line.need("description")?.text()?;
                 Source::Site(definition(&name, description, &operation, &forms))
@@ -331,9 +365,9 @@ impl Tool {
         })
     }
 
-    /// The definition of the tool in `list`, if it is the one with the digest `accepted`.
-    fn found<'a>(&self, accepted: &str, list: &'a List) -> Result<&'a Node, String> {
-        let named = |(_, one): &&(String, Node)| one.get("name").and_then(Node::text) == Some(&self.name);
+    /// The definition of the tool `name` in `list`, if it is the one with the digest `accepted`.
+    fn found<'a>(name: &str, accepted: &str, list: &'a List) -> Result<&'a Node, String> {
+        let named = |(_, one): &&(String, Node)| one.get("name").and_then(Node::text) == Some(name);
         match list.iter().find(named) {
             None => Err("the server does not have it".into()),
             Some((digest, _)) if digest != accepted => Err(format!(
@@ -348,9 +382,18 @@ impl Tool {
 
     /// The operation that `arguments` ask for, and the arguments for the server. An argument that does not fit gives a text
     /// for the model.
-    fn operation(&self, mut arguments: Node) -> Result<(Operation, Node), String> {
+    fn operation(&self, arguments: Node) -> Result<(Operation, Node), String> {
         let (mut values, mut sent) = (Vec::new(), Vec::new());
         let fields = || self.operation.fields().iter().zip(&self.forms);
+        let Node::Object(arguments) = arguments else {
+            return Err("The arguments must be an object. Nothing ran.".into());
+        };
+        let own = |name: &str| {
+            let mut named = fields().filter(|(_, form)| !matches!(form, Form::Fixed(_) | Form::Rest));
+            named.any(|(field, _)| *field.name == *name)
+        };
+        let (own, mut rest): (Vec<_>, Vec<_>) = arguments.into_iter().partition(|(name, _)| own(name));
+        let mut own = Node::Object(own);
         let refuse = |(field, form): (&approval::Field, &Form)| {
             format!(
                 "The argument `{}` must be {}. Nothing ran.",
@@ -361,15 +404,20 @@ impl Tool {
         for (field, form) in fields() {
             let argument = match form {
                 Form::Fixed(_) => None,
-                _ => arguments.take(&field.name).filter(|argument| *argument != Node::Null),
+                Form::Rest if rest.is_empty() => None,
+                Form::Rest => Some(Node::Object(mem::take(&mut rest))),
+                Form::Json => own.take(&field.name),
+                // A null is no argument.
+                _ => own.take(&field.name).filter(|argument| *argument != Node::Null),
             };
-            let (value, argument) = form.read(&field.kind, argument).ok_or_else(|| refuse((field, form)))?;
+            let (value, argument) = form.read(field, argument).ok_or_else(|| refuse((field, form)))?;
             values.push(value);
-            sent.extend(argument.map(|argument| (field.name.to_string(), argument)));
+            match (form, argument) {
+                (Form::Rest, Some(Node::Object(rest))) => sent.extend(rest),
+                (_, argument) => sent.extend(argument.map(|argument| (field.name.to_string(), argument))),
+            }
         }
-        if let Node::Object(rest) = &arguments
-            && let Some((name, _)) = rest.first()
-        {
+        if let Some((name, _)) = rest.first() {
             return Err(format!("This site permits no argument `{name}`. Nothing ran."));
         }
         let operation = Operation::new(&self.operation, values).map_err(|error| match error {
@@ -378,6 +426,13 @@ impl Tool {
         })?;
         Ok((operation, Node::Object(sent)))
     }
+}
+
+/// The name of a tool.
+fn tool_name(field: Field) -> Result<String, Error> {
+    field.parse("1 to 128 letters, digits, \"_\", \"-\", and \".\"", |name| {
+        named(name).then(|| name.to_owned())
+    })
 }
 
 /// Whether `name` has the form of the name of a tool.
@@ -394,22 +449,22 @@ pub(crate) fn in_fields(definition: &Node) -> bool {
 /// The definition of a tool of the site itself.
 fn definition(name: &str, description: String, operation: &Type, forms: &[Form]) -> Node {
     let fields = operation.fields().iter().zip(forms);
-    let fields = fields.filter(|(_, form)| !matches!(form, Form::Fixed(_)));
-    let (names, properties) = fields
-        .map(|(field, form)| {
-            let (kind, needed) = form.needed(&field.kind);
-            let schema = object! { "type" => kind, "description" => format!("{}: {needed}", field.label) };
-            (Node::from(&*field.name), (field.name.to_string(), schema))
-        })
-        .unzip::<_, _, Vec<_>, Vec<_>>();
+    let fields: Vec<_> = fields.filter(|(_, form)| !matches!(form, Form::Fixed(_))).collect();
+    let properties = fields.iter().map(|(field, form)| {
+        let (kind, needed) = form.needed(&field.kind);
+        let schema = object! { "type" => kind, "description" => format!("{}: {needed}", field.label) };
+        (field.name.to_string(), schema)
+    });
+    let required = fields.iter().filter(|(field, _)| !field.optional);
+    let required: Vec<_> = required.map(|(field, _)| Node::from(&*field.name)).collect();
     object! {
         "name" => name,
         "title" => operation.title(),
         "description" => description,
         "inputSchema" => object! {
             "type" => "object",
-            "properties" => Node::Object(properties),
-            "required" => names,
+            "properties" => Node::Object(properties.collect()),
+            "required" => required,
             "additionalProperties" => false,
         },
     }
@@ -807,9 +862,13 @@ impl Endpoint {
     async fn definition(&self, tool: &Tool) -> Option<Node> {
         match &tool.source {
             Source::Site(definition) => Some(definition.clone()),
-            Source::Server(at, digest) => {
-                let list = self.list(*at).await;
-                tool.found(digest, &list).ok().cloned()
+            Source::Server { at, name, digest } => {
+                let mut definition = Tool::found(name, digest, &*self.list(*at).await).ok()?.clone();
+                if let Node::Object(members) = &mut definition {
+                    let name = members.iter_mut().find(|(member, _)| member == "name");
+                    name.into_iter().for_each(|(_, name)| *name = (*tool.name).into());
+                }
+                Some(definition)
             }
         }
     }
@@ -824,9 +883,9 @@ impl Endpoint {
                 Ok(new) => {
                     let new: List = new.into_iter().map(accepted).collect();
                     for tool in &self.tools {
-                        if let Source::Server(own, digest) = &tool.source
+                        if let Source::Server { at: own, name, digest } = &tool.source
                             && *own == at
-                            && let Err(cause) = tool.found(digest, &new)
+                            && let Err(cause) = Tool::found(name, digest, &new)
                         {
                             (self.log)(format_args!("{server}: the tool {} does not work: {cause}", tool.name));
                         }
@@ -889,17 +948,17 @@ impl Endpoint {
             Err(auth::Error::Waiting(waiting)) => return Err(self.ask(&waiting, tool.operation.title(), opens)),
             Err(error) => return Err(self.refused(error.into())),
         };
-        let at = match tool.source {
+        let (at, name) = match &tool.source {
             Source::Site(_) => return Ok(self.done(tool.operation.title(), &id)),
-            Source::Server(at, _) if receipt.is_first() => at,
-            Source::Server(..) => {
+            Source::Server { at, name, .. } if receipt.is_first() => (*at, name),
+            Source::Server { .. } => {
                 return Err(Stop::failed(
                     "The site accepted this call one time before, so it does not run again, and its outcome is not known here. \
                      Look at the current state before another call.",
                 ));
             }
         };
-        let params = object! { "name" => &*tool.name, "arguments" => arguments };
+        let params = object! { "name" => &**name, "arguments" => arguments };
         let failed = |error: String| {
             Stop::failed(format!(
                 "The server of this tool gave {error}. The call can have run, so look at the current state before another call."

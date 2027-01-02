@@ -3,7 +3,8 @@
 import { createServer } from 'node:http';
 import { Client, StreamableHTTPClientTransport, UnauthorizedError } from '@modelcontextprotocol/client';
 
-const ARGUMENTS = { search_orders: { query: 'shoes' }, place_order: { article: 'shoes', price: 20.5, gift: true } };
+const ORDER = { article: 'shoes', price: 20.5, gift: true, note: 'Ring twice.\n\nThen wait.' };
+const ARGUMENTS = { search_orders: { query: 'shoes' }, place_order: ORDER };
 
 let arrived;
 const code = new Promise((done) => (arrived = done));

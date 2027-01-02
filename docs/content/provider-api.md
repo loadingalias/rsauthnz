@@ -104,7 +104,7 @@ The site follows no redirect: for a `link` or a `location`, the agent sends a ne
 Only the `Proxy-Status` answers and the `500` can have reached the provider.
 
 For an [approval](operation-approval.md), the owner sees the method, the address, the content type, the body, and the field
-`prefer`. The body is then one line of at most 512 bytes, so send JSON with no line break. The page does not show the other
+`prefer`. The body is then a text of at most 4 KiB, which the page shows line by line. The page does not show the other
 fields, such as `if-match`.
 
 An unlink, a revoked grant, or a stop of the agents ends the next call. Each call in flight holds its body and its answer

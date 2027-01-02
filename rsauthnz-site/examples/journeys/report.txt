@@ -29,7 +29,11 @@ card: Invoice = https://<strong>pay.example.com:8443</strong>/invoices/42?x=1
 card: Account = bank:account-1
 card: Settles = December 2, 2026 at 2:30:05 PM UTC
 card: Reference = <q>Rent for December</q>
-card: Not given = Note, Copy to
+card: Message = <q>Dear Ana,\n\n\tthe rent of December.</q>
+card: File = <strong><bdi>18,204</bdi> bytes that this page does not show</strong><div class="quiet">SHA-256 <code>ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad</code></div>
+card: New text = Blank
+card: Patch = Blank
+card: Not given = Note, Fee
 card: Payment, Transfer, each labelled by its own title
 card: This request ends at December 2, 2026 at 2:35:00 PM UTC. The agent wrote each text in quotes.
 card: Approve with a passkey, Deny

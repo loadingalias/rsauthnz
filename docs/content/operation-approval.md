@@ -27,7 +27,9 @@ let builder = Auth::builder("https://bank.example", "Bank").operation(payment);
 
 `1` is the version of the type. `Some("amount")` names the field that is the cost for a budget, in the unit of the budget.
 [`FieldKind`](../../src/approval/operation.rs) has the kinds: an amount, a count, a choice, an IBAN, an HTTPS address, a
-resource, a time, and a text. The approval page shows a text as a quote of the agent, so use another kind where you can.
+resource, a time, a text, a text of several lines, and a content. The approval page shows a text as a quote of the agent, so
+use another kind where you can. For a content, such as a file, it shows only the size and the SHA-256 digest. With
+`.optional()`, an operation can have no value of a field, and the page says so.
 
 A new label or field needs a new version. Declare each version that a route still runs.
 
@@ -149,7 +151,7 @@ counter did not advance adds `possible-clone` to the audit action, as at a [sign
 | Attack | What stops it |
 | --- | --- |
 | A second amount or a second payee hides in the values | A type has a fixed list of fields, and the page shows each one |
-| A text hides a part, or moves the text after it | A [text with a hidden character](parser-limits.md#text-shown-to-a-person) refuses |
+| A text hides a part, or moves the text after it | A [text with a hidden character or a large empty area](parser-limits.md#text-shown-to-a-person) refuses |
 | A field of the agent looks like a label of the site | Your code declares each label, and the page marks each text of the agent |
 | Two operations look the same | Each kind of field has one exact form. A value with no such form gets no card and no button |
 | The agent changes the operation after the approval, or uses the approval again | The commit compares each value with the approved one, and consumes the approval |

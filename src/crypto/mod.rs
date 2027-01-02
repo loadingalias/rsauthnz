@@ -38,6 +38,7 @@ use alloc::vec::Vec;
 
 use rscodec::DitUnknown;
 use rscodec::base64::Profile::Url;
+use rscodec::hex;
 use rscrypto::auth::{
     EcdsaP256PublicKey, EcdsaP256SecretKey, EcdsaP256Signature, EcdsaP384PublicKey, EcdsaP384Signature,
     Ed25519PublicKey, Ed25519SecretKey, Ed25519Signature, MlDsa65EcdsaP256PublicKey, MlDsa65EcdsaP256SecretKey,
@@ -538,6 +539,13 @@ pub(crate) fn hmac_sha256_verify(key: &[u8; 32], data: &[u8], tag: &[u8; 32]) ->
 /// The SHA-256 digest of `message`.
 pub(crate) fn sha256(message: &[u8]) -> [u8; 32] {
     rscrypto::Sha256::digest(message)
+}
+
+/// The lowercase hexadecimal digits of `digest`, as for a file.
+pub(crate) fn digest_hex(digest: &[u8; 32]) -> String {
+    let mut text = vec![0; 64];
+    hex::encode(digest, &mut text).expect("64 digits hold the text of 32 bytes");
+    String::from_utf8(text).expect("hexadecimal digits are ASCII")
 }
 
 /// The base64url text of `digest`, such as the fingerprint of a key.

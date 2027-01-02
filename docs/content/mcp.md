@@ -48,10 +48,13 @@ end its access.
    rsauthnz-site dev site.jsonc
    ```
 
+For a second server, run `tools` with another name, and copy its lines into the same file. If two servers have a tool with the
+same name, give one of them another `name`, and add its name at the server as `"tool"`.
+
 ## Show an amount, and give it a budget
 
-The file shows each argument as a text of the agent. With its own kind, a price becomes an amount with a currency, which can
-have a budget. Here, a person gives at most 100 EUR in 7 days, and approves each order of more than 20 EUR:
+The card shows each argument in full, as a text of the agent. With its own kind, a price becomes an amount with a currency,
+which can have a budget. Here, a person gives at most 100 EUR in 7 days, and approves each order of more than 20 EUR:
 
 ```jsonc
 {
@@ -71,7 +74,7 @@ have a budget. Here, a person gives at most 100 EUR in 7 days, and approves each
     "fields": [
       { "name": "article", "label": "Article", "kind": "text", "max": 64 },
       { "name": "price", "label": "Price", "kind": "amount", "unit": "iso4217:EUR", "decimals": 2 },
-      { "name": "gift", "label": "As a gift", "kind": "text", "max": 512 },
+      { "name": "note", "label": "Note", "kind": "lines", "max": 1000, "optional": true },
     ],
     "cost": "price",
   }],
@@ -82,7 +85,7 @@ have a budget. Here, a person gives at most 100 EUR in 7 days, and approves each
     "resource": "shop:all",
     "operation": "shop:place_order",
     // The server gets 20.50 and not 2050.
-    "fields": { "price": "decimal", "gift": "json" },
+    "fields": { "price": "decimal" },
     "digest": "47DEQpj8HBSa-_TImW-5JCeuQeRkm5NMpJWZG3hSuFU",
   }],
 }
@@ -93,11 +96,15 @@ have a budget. Here, a person gives at most 100 EUR in 7 days, and approves each
 | `20.5` or `"20.50"` | `amount` | `"decimal"` |
 | `2050`, in the smallest unit | `amount` | `"minor"` |
 | A whole number | `count`, or `time` for seconds since 1970 | None |
-| A text | `text`, `choice`, `iban`, `https`, or `resource` | None |
-| Another value, or one that can be absent | `text` | `"json"` |
+| A text | `text` for one line, `lines`, `choice`, `iban`, `https`, or `resource` | None |
+| A file, or a text that is too long for a card | `content` | None |
+| Another value, such as a list | `lines` | `"json"` |
+| All arguments that no other field has | `lines`, with `"optional": true` | `"rest"` |
 | No argument, and the same cost for each call | `count` or `amount` | The number |
 
-With the last form, each call of a tool can cost one record. So a budget limits how many records an agent reads.
+- With `"optional": true`, a call can leave out the argument of a field. The card then shows it as not given.
+- For a `content`, the card shows the size and the SHA-256 digest. The person approves exactly these bytes, but does not read them.
+- With the number, each call of a tool can cost one record. So a budget limits how many records an agent reads.
 
 ## Serve it
 
@@ -119,7 +126,7 @@ After a lost answer of your server, the agent learns that the call can have run.
 ## Limits
 
 - A person has 5 minutes for a decision. A client that cannot open a page gets its address for the person.
-- A tool has at most 16 arguments, and each text at most 512 bytes in one line.
+- A card shows at most 8 KiB, with at most 4 KiB for each argument. A call with more refuses.
 - A call has at most 64 KiB. An answer has at most 1 MiB, and arrives in 50 seconds.
 - Only tools pass, with no resource, prompt, or question of your server.
 

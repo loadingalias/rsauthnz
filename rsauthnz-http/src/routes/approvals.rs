@@ -234,8 +234,9 @@ fn instances(query: &str) -> Result<Vec<InstanceId>, Problem> {
 
 /// The card data of `operation`: `{"type","version","title","descriptor","fields"}`, with the descriptor digest in
 /// base64url and each field `{"name","label","kind",…,"value"}`. An amount adds `"unit"` and `"decimals"`, a count
-/// `"unit"` and `"unit_label"`, a choice `"choices"`, and a text `"max"`. Each value is a string, and a number is its
-/// decimal digits, because JavaScript rounds a JSON number above 2^53 − 1. The value of a choice is its index.
+/// `"unit"` and `"unit_label"`, a choice `"choices"`, and a text or a text of several lines `"max"`. Each value is a string,
+/// and a number is its decimal digits, because JavaScript rounds a JSON number above 2^53 − 1. The value of a choice is its
+/// index. An absent value is null.
 fn card(out: &mut json::Object<'_>, operation: &Operation) -> Result<(), json::Error> {
     let declared = operation.operation_type();
     out.member("type").str(&declared.id().to_string())?;
@@ -271,11 +272,17 @@ fn card(out: &mut json::Object<'_>, operation: &Operation) -> Result<(), json::E
                         out.member("max").u64((*max).into())?;
                         "text"
                     }
+                    FieldKind::Lines { max } => {
+                        out.member("max").u64((*max).into())?;
+                        "lines"
+                    }
+                    FieldKind::Content => "content",
                 };
                 out.member("kind").str(kind)?;
                 match value {
                     FieldValue::Number(number) => out.member("value").str(&number.to_string()),
                     FieldValue::Text(text) => out.member("value").str(text),
+                    FieldValue::Absent => out.member("value").null(),
                 }
             })?;
         }

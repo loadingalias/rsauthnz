@@ -504,7 +504,8 @@ fn an_owner_approves_one_call_with_its_method_address_and_body() {
     let mut broker = Broker::new("broker-approval", "POST", r#","approval":true"#);
     let json = ("content-type", "application/json");
     let fields = [json, ("prefer", "resolution=merge-duplicates")];
-    let body = &br#"{"amount":7}"#[..];
+    let text = "{\n\t\"amount\": 7\n}";
+    let body = text.as_bytes();
     for (target, body) in [("refunds", &b"\xff"[..]), ("refunds/%2e%2e/admin", body)] {
         let refused = broker.call("POST", target, &[json], body, reply(201, "{}"));
         assert_eq!(seen(&refused), (403, r#"{"recovery":"refuse"}"#), "{target}");
@@ -523,7 +524,7 @@ fn an_owner_approves_one_call_with_its_method_address_and_body() {
         r#""value":"https://api.example/refunds""#,
         r#""value":"application/json""#,
         r#""value":"resolution=merge-duplicates""#,
-        r#""value":"{\"amount\":7}""#,
+        r#""kind":"lines","value":"{\n\t\"amount\": 7\n}""#,
     ] {
         assert!(reviewed.contains(value), "{value} is not in {reviewed}");
     }
@@ -534,7 +535,7 @@ fn an_owner_approves_one_call_with_its_method_address_and_body() {
         seen(&broker.call("POST", "refunds", &fields, body, reply(201, "{}"))),
         (201, "{}")
     );
-    let call = format!(r#"POST https://api.example/refunds {fields:?} DPoP token-1 {{"amount":7}}"#);
+    let call = format!("POST https://api.example/refunds {fields:?} DPoP token-1 {text}");
     assert_eq!(broker.calls(), [call]);
     assert!(asked(&broker, body).is_some(), "the approval served one call");
     broker.unlink();

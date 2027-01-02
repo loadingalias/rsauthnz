@@ -14,7 +14,7 @@ const handler = createMcpHandler(() => {
   const query = z.string().describe('The words to find');
   const found = { description: 'Finds orders.', inputSchema: z.object({ query }), annotations: { readOnlyHint: true } };
   tool('search_orders', found, '2 orders');
-  const order = z.object({ article: z.string(), price: z.number(), gift: z.boolean().optional() });
+  const order = z.object({ article: z.string(), price: z.number(), gift: z.boolean().optional(), note: z.string().optional() });
   tool('place_order', { description: 'Places an order.', inputSchema: order }, 'Order 7');
   return server;
 });

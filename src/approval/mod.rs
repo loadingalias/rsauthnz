@@ -86,7 +86,8 @@ pub use ask::{ASK_LIFETIME, Ask, Asked, ask_statement};
 
 pub use operation::{
     CHOICES_MAX, DECIMALS_MAX, DESCRIPTOR_BYTES_MAX, Declaration, FIELD_NAME_BYTES_MAX, FIELDS_MAX, Field, FieldKind,
-    FieldValue, HTTPS_BYTES_MAX, LABEL_BYTES_MAX, OPERATION_BYTES_MAX, Operation, TEXT_BYTES_MAX, Type,
+    FieldValue, HTTPS_BYTES_MAX, LABEL_BYTES_MAX, LINES_BYTES_MAX, OPERATION_BYTES_MAX, Operation, TEXT_BYTES_MAX,
+    Type,
 };
 
 use crate::agent::Identity;

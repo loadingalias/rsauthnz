@@ -36,6 +36,9 @@ an [operation](operation-approval.md):
 - A character that is not in Unicode 18.0.0.
 - A text that is not in the normal form NFC, or that has more than 30 accents in a row.
 
+A text of several lines can also have line breaks and tabs, with at most 3 line breaks and 80 characters of white space in a row.
+So no part of it is out of view below an empty area. A carriage return refuses.
+
 Check your own text from another party in the same way, before you show or store it:
 
 ```rust

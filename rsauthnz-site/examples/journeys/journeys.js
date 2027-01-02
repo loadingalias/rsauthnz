@@ -686,7 +686,10 @@ function card(root) {
   const lines = [`card: ${title}`];
   let text = title;
   for (const { children: [label, value] } of section.querySelectorAll("dl > div")) {
-    lines.push(`card: ${label.textContent} = ${value.innerHTML}`);
+    lines.push(`card: ${label.textContent} = ${value.innerHTML.replaceAll("\n", "\\n").replaceAll("\t", "\\t")}`);
+    // The page shows each line of a text on a line of its own.
+    const quote = value.querySelector("q");
+    equal(quote?.innerText, quote?.textContent);
     text += label.textContent + value.textContent;
   }
   equal(section.textContent, text);

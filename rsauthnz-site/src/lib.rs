@@ -466,17 +466,25 @@ fn operation(operation: &mut Object) -> Result<Type, Error> {
             Some("text") => FieldKind::Text {
                 max: field.need("max")?.number()?,
             },
+            Some("lines") => FieldKind::Lines {
+                max: field.need("max")?.number()?,
+            },
+            Some("content") => FieldKind::Content,
             Some("iban") => FieldKind::Iban,
             Some("https") => FieldKind::Https,
             Some("resource") => FieldKind::Resource,
             Some("time") => FieldKind::Time,
             _ => {
                 return Err(kind.error(
-                    "it must be \"amount\", \"count\", \"choice\", \"text\", \"iban\", \"https\", \"resource\", or \"time\"",
+                    "it must be \"amount\", \"count\", \"choice\", \"text\", \"lines\", \"content\", \"iban\", \"https\", \
+                     \"resource\", or \"time\"",
                 ));
             }
         };
-        Ok(approval::Field::new(&name, &label, kind))
+        Ok(approval::Field {
+            optional: field.take("optional").map_or(Ok(false), Field::flag)?,
+            ..approval::Field::new(&name, &label, kind)
+        })
     })?;
     let cost = operation.take("cost").map(Field::text).transpose()?;
     Type::new(id, version, &title, fields, cost.as_deref()).map_err(|error| operation.error(error))

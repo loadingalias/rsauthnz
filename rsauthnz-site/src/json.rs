@@ -4,6 +4,9 @@ use core::fmt::{self, Write as _};
 
 use rscodec::json::{self, Limits, Profile, Slot, Value};
 
+/// The most bytes in a line of [`Node::lines`], but for a long text.
+const LINE_MAX: usize = 60;
+
 /// A JSON value. The depth of the limits of [`Node::parse`] bounds the recursion of each function.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Node {
@@ -88,6 +91,28 @@ impl Node {
             Self::Text(text) => Some(text),
             _ => None,
         }
+    }
+
+    /// The JSON text for a person, at the depth `depth`: a list or an object that is too long for a line has each part on its own
+    /// line.
+    pub(crate) fn lines(&self, depth: usize) -> String {
+        let line = self.to_string();
+        let (open, parts, close) = match self {
+            _ if line.len() <= LINE_MAX => return line,
+            Self::List(list) => {
+                let parts: Vec<_> = list.iter().map(|value| value.lines(depth + 1)).collect();
+                ("[", parts, "]")
+            }
+            Self::Object(members) => {
+                let part = |(name, value): &(String, Self)| {
+                    format!("{}: {}", Self::from(name.as_str()), value.lines(depth + 1))
+                };
+                ("{", members.iter().map(part).collect(), "}")
+            }
+            _ => return line,
+        };
+        let end = format!("\n{:1$}", "", 2 * depth);
+        format!("{open}{end}  {}{end}{close}", parts.join(&format!(",{end}  ")))
     }
 
     /// Puts the members of each object in the order of their names.

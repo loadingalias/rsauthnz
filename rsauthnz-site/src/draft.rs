@@ -2,7 +2,7 @@
 
 use core::fmt::Write as _;
 
-use rsauthnz::approval::{CHOICES_MAX, FIELD_NAME_BYTES_MAX, FIELDS_MAX, LABEL_BYTES_MAX, TEXT_BYTES_MAX};
+use rsauthnz::approval::{CHOICES_MAX, FIELD_NAME_BYTES_MAX, FIELDS_MAX, LABEL_BYTES_MAX, LINES_BYTES_MAX};
 use rsauthnz::text;
 
 use crate::json::Node;
@@ -30,19 +30,12 @@ pub(crate) fn file(server: &str, address: &str, tools: &[Node]) -> String {
         } else {
             "write"
         };
-        let (fields, forms, rest) = arguments(tool.get("inputSchema"));
+        let (fields, forms) = arguments(tool.get("inputSchema"));
         comment(
             &mut operations,
             4,
             tool.get("description").and_then(Node::text).unwrap_or_default(),
         );
-        if !rest.is_empty() {
-            comment(
-                &mut operations,
-                4,
-                &format!("This site refuses the arguments {}.", rest.join(", ")),
-            );
-        }
         let title = label(tool.get("title"), name);
         writeln!(
             operations,
@@ -70,33 +63,38 @@ pub(crate) fn file(server: &str, address: &str, tools: &[Node]) -> String {
 /// What a write to a string gives.
 const WRITES: &str = "a string takes each text";
 
-/// The lines of the fields for the arguments of `schema`, the line with the form of each one that is no text, and the names
-/// of the arguments that no field can have. The necessary arguments come first.
-fn arguments(schema: Option<&Node>) -> (String, String, Vec<String>) {
-    let (mut fields, mut forms, mut rest) = (String::new(), Vec::new(), Vec::new());
+/// The lines of the fields for the arguments of `schema`, and the line with the form of each one that is not always a text. The
+/// necessary arguments come first. The last field has the arguments that can have no field of their own.
+fn arguments(schema: Option<&Node>) -> (String, String) {
+    let (mut fields, mut forms) = (String::new(), Vec::new());
     let Some(Node::Object(properties)) = schema.and_then(|schema| schema.get("properties")) else {
-        return (fields, String::new(), rest);
+        return (fields, String::new());
     };
     let required = schema.and_then(|schema| schema.get("required"));
     let required = |name: &str| matches!(required, Some(Node::List(list)) if list.contains(&name.into()));
     let (first, last): (Vec<_>, Vec<_>) = properties.iter().partition(|(name, _)| required(name));
-    for (at, (name, schema)) in first.into_iter().chain(last).enumerate() {
+    let (mut own, mut rest): (Vec<_>, Vec<_>) = first.into_iter().chain(last).partition(|(name, _)| {
         let plain = |byte: u8| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-');
         let valid = name.len() <= FIELD_NAME_BYTES_MAX && name.bytes().all(plain);
-        if at >= FIELDS_MAX || !valid || !name.starts_with(|first: char| first.is_ascii_alphabetic()) {
-            rest.push(format!("{name:?}"));
-            continue;
-        }
-        let text = required(name) && schema.get("type").and_then(Node::text) == Some("string");
+        valid && name.starts_with(|first: char| first.is_ascii_alphabetic())
+    });
+    if own.len() + usize::from(!rest.is_empty()) > FIELDS_MAX {
+        rest.extend(own.split_off(FIELDS_MAX - 1));
+    }
+    for (name, schema) in own {
+        let (text, null) = types(schema);
+        // A null of a necessary argument goes to the server too.
+        let json = !text || null && required(name);
+        let optional = if required(name) { "" } else { ", \"optional\": true" };
         let kind = match schema.get("enum") {
             Some(Node::List(choices))
-                if text
+                if !json
                     && (1..=CHOICES_MAX).contains(&choices.len())
                     && choices.iter().all(|choice| choice.text().is_some_and(shown)) =>
             {
                 format!("\"choice\", \"choices\": {}", Node::List(choices.clone()))
             }
-            _ => format!("\"text\", \"max\": {TEXT_BYTES_MAX}"),
+            _ => format!("\"lines\", \"max\": {LINES_BYTES_MAX}"),
         };
         let label = label(schema.get("title"), name);
         // The model reads all of it, so the operator does too.
@@ -107,20 +105,28 @@ fn arguments(schema: Option<&Node>) -> (String, String, Vec<String>) {
             6,
             description.as_ref().and_then(Node::text).unwrap_or_default(),
         );
-        if ["properties", "items", "anyOf", "oneOf", "allOf"]
-            .iter()
-            .any(|part| schema.get(part).is_some())
-        {
+        let parts = ["properties", "items", "anyOf", "oneOf", "allOf"];
+        if !text && parts.iter().any(|part| schema.get(part).is_some()) {
             comment(&mut fields, 6, &schema.to_string());
         }
         writeln!(
             fields,
-            "      {{ \"name\": \"{name}\", \"label\": {label}, \"kind\": {kind} }},"
+            "      {{ \"name\": \"{name}\", \"label\": {label}, \"kind\": {kind}{optional} }},"
         )
         .expect(WRITES);
-        if !text {
-            forms.push(format!("\"{name}\": \"json\""));
-        }
+        forms.extend(json.then(|| format!("\"{name}\": \"json\"")));
+    }
+    for (name, schema) in &rest {
+        comment(&mut fields, 6, &format!("{name}: {schema}"));
+    }
+    if !rest.is_empty() {
+        writeln!(
+            fields,
+            "      {{ \"name\": \"other_arguments\", \"label\": \"Other arguments\", \"kind\": \"lines\", \"max\": \
+             {LINES_BYTES_MAX}, \"optional\": true }},"
+        )
+        .expect(WRITES);
+        forms.push("\"other_arguments\": \"rest\"".into());
     }
     let forms = match forms.join(", ") {
         forms if forms.is_empty() => forms,
@@ -131,7 +137,19 @@ fn arguments(schema: Option<&Node>) -> (String, String, Vec<String>) {
     } else {
         format!("\n{fields}    ")
     };
-    (fields, forms, rest)
+    (fields, forms)
+}
+
+/// Whether an argument of `schema` is a text, and whether it can be null.
+fn types(schema: &Node) -> (bool, bool) {
+    let all: Vec<_> = match (schema.get("type"), schema.get("anyOf")) {
+        (Some(Node::List(types)), _) => types.iter().collect(),
+        (Some(one), _) => vec![one],
+        (None, Some(Node::List(parts))) => parts.iter().map(|part| part.get("type").unwrap_or(part)).collect(),
+        _ => Vec::new(),
+    };
+    let (null, some): (Vec<_>, Vec<_>) = all.into_iter().partition(|one| one.text() == Some("null"));
+    (some == [&Node::from("string")], !null.is_empty())
 }
 
 /// Whether a card can show `label`.
