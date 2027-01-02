@@ -7,7 +7,8 @@ rsauthnz gives Rust services passkey sign-in, sessions, account recovery, and ac
 - **Each agent has an owner.** The owner chooses what it can do, on which resources, and for how long.
   [One stop](docs/content/grants.md#stop-each-agent-at-once) ends every agent of the owner.
 - **A risky operation waits.** The owner [approves exactly that operation](docs/content/operation-approval.md) with a passkey, for one use.
-- **An auditor can check the record.** A [receipt](docs/content/receipts.md) verifies with public keys only.
+- **Anyone can check the record.** A person saves a [proof](docs/content/proofs.md) of each decision, and an auditor gets a
+  [receipt](docs/content/receipts.md) of each commit. Both verify with public keys only.
 - **Post-quantum by default.** Each credential that it issues has an [ML-DSA-65 and an ECDSA P-256 signature](docs/content/profiles.md).
 
 [Run a complete site](docs/content/site.md) with one command and no database. [Put it before your MCP

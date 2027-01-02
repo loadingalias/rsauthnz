@@ -454,11 +454,13 @@ fn the_account_page_names_each_passkey_and_session_apart_and_a_removal_by_name_r
         ("passkey.register", "Safari on macOS"),
     ];
     let changes = (start..start + 6).rev().zip(changes).map(|(time, (action, client))| {
-        format!(r#"{{"action":"rsauthnz:{action}","time":{time},"client":"{client}","agent":null}}"#)
+        format!(r#""action":"rsauthnz:{action}","time":{time},"client":"{client}","agent":null,"name":null,"decision":null}}"#)
     });
-    let changes = changes.collect::<Vec<_>>().join(",");
     let activity = String::from_utf8(site.send(&mut laptop, "GET", "/activity", b"").into_body()).expect("text");
-    assert_eq!(activity, format!(r#"{{"activity":[{changes}],"next":null}}"#));
+    let activity = activity.strip_suffix(r#"],"next":null}"#).expect("the last page");
+    let items = activity.split(r#"{"key":""#).skip(1);
+    let items = items.map(|item| item.split_once(r#"","#).expect("a key").1.trim_end_matches(','));
+    assert_eq!(items.collect::<Vec<_>>(), changes.collect::<Vec<_>>());
     std::fs::remove_dir_all(&dir).expect("remove the directory");
 }
 

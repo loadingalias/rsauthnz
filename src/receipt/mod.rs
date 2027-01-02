@@ -19,6 +19,8 @@
 //! A receipt shows the origin and the order of a record. It does not show that the application ran the operation. A
 //! check that commits nothing has no record.
 //!
+//! A person proves their own decision with a [`Proof`], also of a site that makes no receipts.
+//!
 //! ```
 //! use core::num::NonZeroUsize;
 //! use core::time::Duration;
@@ -63,6 +65,7 @@
 //! [RFC 9942]: https://www.rfc-editor.org/rfc/rfc9942
 
 mod log;
+mod proof;
 pub(crate) mod tree;
 
 use alloc::boxed::Box;
@@ -73,6 +76,7 @@ use core::fmt;
 use core::time::Duration;
 
 pub(crate) use log::{Head, Tile, Tiles};
+pub use proof::Proof;
 use tree::Hash;
 
 use crate::cbor::{self, Value};
@@ -125,6 +129,17 @@ fn entry(key: &Key, data: &[u8]) -> Box<[u8]> {
     cbor::form([Value::Text(ENTRY), Value::Text(&commit(key)), Value::Bytes(data)])
 }
 
+/// The protected header of a message of the type `kind` with the claims `claims`, which `key` signs.
+fn header<'a>(key: &'a TrustedKey, claims: Vec<(Value<'a>, Value<'a>)>, kind: &'a str) -> Vec<(Value<'a>, Value<'a>)> {
+    let alg = cose::alg(key.algorithm()).expect("an issuer key has a COSE algorithm");
+    vec![
+        (Value::Unsigned(1), alg),
+        (Value::Unsigned(4), Value::Bytes(key.kid())),
+        (Value::Unsigned(15), Value::Map(claims)),
+        (Value::Unsigned(16), Value::Text(kind)),
+    ]
+}
+
 /// A state of the log that the site signed. Keep the last one, to check that the next one extends it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Checkpoint {
@@ -147,14 +162,9 @@ impl Checkpoint {
             (Value::Unsigned(6), Value::Unsigned(self.time.as_secs())),
             (Value::Negative(SIZE), Value::Unsigned(self.size)),
         ];
-        let alg = cose::alg(key.algorithm()).expect("an issuer key has a COSE algorithm");
-        cbor::encoded(&Value::Map(vec![
-            (Value::Unsigned(1), alg),
-            (Value::Unsigned(4), Value::Bytes(key.kid())),
-            (Value::Unsigned(15), Value::Map(claims)),
-            (Value::Unsigned(16), Value::Text(TYPE)),
-            (Value::Unsigned(STRUCTURE), Value::Unsigned(1)),
-        ]))
+        let mut header = header(key, claims, TYPE);
+        header.push((Value::Unsigned(STRUCTURE), Value::Unsigned(1)));
+        cbor::encoded(&Value::Map(header))
     }
 
     /// The checkpoint with the protected header `header` and the root `root`, with its origin and its `kid`, or `None`
@@ -201,17 +211,17 @@ pub(crate) struct Signed {
 impl Signed {
     /// The receipt of the leaf with the input `entry`: the array of `entry` and the checkpoint with `proofs`, the inclusion
     /// proof first. The root is not in it, so each verifier computes the root.
-    fn receipt(&self, entry: &[u8], proofs: &[Proof]) -> Vec<u8> {
+    fn receipt(&self, entry: &[u8], proofs: &[TreeProof]) -> Vec<u8> {
         cbor::form([Value::Bytes(entry), self.sign1(Value::Null, proofs)]).into_vec()
     }
 
     /// The checkpoint with its root and with `proofs`: one consistency proof, or none.
-    fn extending(&self, proofs: &[Proof]) -> Vec<u8> {
+    fn extending(&self, proofs: &[TreeProof]) -> Vec<u8> {
         cbor::encoded(&self.sign1(Value::Bytes(&self.checkpoint.root), proofs)).into_vec()
     }
 
     /// The `COSE_Sign1` with the payload `payload` and one proof of each kind of `proofs`.
-    fn sign1<'a>(&'a self, payload: Value<'a>, proofs: &'a [Proof]) -> Value<'a> {
+    fn sign1<'a>(&'a self, payload: Value<'a>, proofs: &'a [TreeProof]) -> Value<'a> {
         let kinds = proofs.iter().map(|(kind, proof)| {
             let proofs = Value::Array(vec![Value::Bytes(proof)]);
             (Value::Negative(*kind), proofs)
@@ -228,11 +238,11 @@ impl Signed {
 }
 
 /// A proof in its CBOR form with its kind: [`INCLUSION`] or [`CONSISTENCY`].
-type Proof = (u64, Box<[u8]>);
+type TreeProof = (u64, Box<[u8]>);
 
 /// The proof of the kind `kind` with the path `path` and its two numbers: the size of the tree and the index of the leaf,
 /// or the sizes of the two trees.
-fn proof(kind: u64, [first, second]: [u64; 2], path: &[Hash]) -> Proof {
+fn tree_proof(kind: u64, [first, second]: [u64; 2], path: &[Hash]) -> TreeProof {
     let path = path.iter().map(|hash| Value::Bytes(hash)).collect();
     let form = cbor::form([Value::Unsigned(first), Value::Unsigned(second), Value::Array(path)]);
     (kind, form)
@@ -293,7 +303,7 @@ impl fmt::Debug for Receipt<'_> {
     }
 }
 
-/// The verifier of the receipts and the checkpoints of one site. It needs no store.
+/// The verifier of the receipts, the checkpoints, and the proofs of one site. It needs no store.
 #[derive(Clone, Debug)]
 pub struct Verifier {
     origin: String,
@@ -397,13 +407,19 @@ impl Verifier {
         self.follow(&Sign1::decode(bytes, self.limits)?, earlier)
     }
 
+    /// Checks that the site signed `sign1`, whose protected header names `origin` and the key `kid`.
+    fn signed(&self, sign1: &Sign1<'_>, origin: &str, kid: &[u8]) -> Result<(), Error> {
+        (origin == self.origin).ok_or(cose::Error::Issuer)?;
+        let key = self.keys.iter().find(|key| key.kid() == kid);
+        sign1.verify(key.ok_or(cose::Error::KeyId)?, &mut SignatureBudget::new(&self.limits))?;
+        Ok(())
+    }
+
     /// The checkpoint that `sign1` signs with a key of the verifier, and that extends `earlier`.
     fn follow(&self, sign1: &Sign1<'_>, earlier: Option<&Checkpoint>) -> Result<Checkpoint, Error> {
         let read = Checkpoint::read(sign1.protected().entries(), sign1.payload());
         let (checkpoint, origin, kid) = read.ok_or(cose::Error::Malformed)?;
-        (origin == self.origin).ok_or(cose::Error::Issuer)?;
-        let key = self.keys.iter().find(|key| key.kid() == kid);
-        sign1.verify(key.ok_or(cose::Error::KeyId)?, &mut SignatureBudget::new(&self.limits))?;
+        self.signed(sign1, origin, kid)?;
         let Some(earlier) = earlier else {
             return Ok(checkpoint);
         };
@@ -418,20 +434,22 @@ impl Verifier {
     }
 }
 
-/// The cause of a refusal of a receipt or a checkpoint.
+/// The cause of a refusal of a receipt, a checkpoint, or a proof.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
     /// The site makes no receipts ([`Builder::receipts`](crate::auth::Builder::receipts)).
     Off,
-    /// The audit log has no record of the commit: another name, or a record whose retention ended.
+    /// The audit log has no record of the commit, or the activity of the account has no such change: another name or key, or
+    /// a record whose retention ended.
     Unknown,
     /// No checkpoint covers the record yet. The next one does.
     Early,
     /// A record of the log in the store has another form, or the store changed an audit record after its append.
     Record,
-    /// The bytes are no receipt or checkpoint of the site, or the signature does not verify.
+    /// The bytes are no receipt, checkpoint, or proof of the site, or the signature does not verify.
     Cose(cose::Error),
-    /// The proof does not show that the log has the record, or that it extends the earlier checkpoint.
+    /// The log does not show that it has the record, or that it extends the earlier checkpoint. Or the passkey of a
+    /// [`Proof`] signed no approval of its operation.
     Proof,
     /// The log has another name than the log of the earlier checkpoint: the site lost records.
     Log,
@@ -452,11 +470,11 @@ impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
             Self::Off => "the site makes no receipts",
-            Self::Unknown => "the audit log has no record of the commit",
+            Self::Unknown => "the site has no such record",
             Self::Early => "no checkpoint covers the record yet",
             Self::Record => "a record of the log has no valid form",
-            Self::Cose(error) => return write!(f, "the receipt or the checkpoint is not valid: {error}"),
-            Self::Proof => "the proof does not hold for the log",
+            Self::Cose(error) => return write!(f, "the receipt, the checkpoint, or the proof is not valid: {error}"),
+            Self::Proof => "the proof does not hold",
             Self::Log => "the log has another name, so the site lost records",
         })
     }

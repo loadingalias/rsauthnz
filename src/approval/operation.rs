@@ -561,18 +561,10 @@ impl Operation {
         let Value::Array(items) = &value else {
             return None;
         };
-        let [
-            Value::Text(FORM),
-            id,
-            Value::Unsigned(version),
-            Value::Bytes(digest),
-            Value::Array(values),
-        ] = items.as_slice()
-        else {
+        let [Value::Text(FORM), id, Value::Unsigned(version), _, Value::Array(values)] = items.as_slice() else {
             return None;
         };
         let kind = declared(Id::from_cbor(id).ok()?, *version)?;
-        (kind.digest == **digest).then_some(())?;
         let values = values
             .iter()
             .map(|value| match value {
@@ -583,6 +575,7 @@ impl Operation {
             })
             .collect::<Option<Vec<_>>>()?;
         let operation = Self::new(&kind, values).ok()?;
+        // The form has the digest of the descriptor too.
         (*operation.form == *form).then_some(operation)
     }
 

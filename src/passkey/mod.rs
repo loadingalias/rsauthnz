@@ -146,6 +146,7 @@ use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::fmt;
+use core::iter;
 use core::num::NonZeroUsize;
 use core::time::Duration;
 
@@ -1893,15 +1894,13 @@ impl Checked {
         let single = |backup| backup == Backup::SingleDevice;
         (single(reported) == single(stored.backup) && flags & ATTESTED == 0).ok_or(Error::Malformed)?;
         RelyingParty::extensions(flags, rest, limits)?;
-        let message = [
-            &assertion.authenticator_data[..],
-            &crypto::sha256(&assertion.client_data_json),
-        ]
-        .concat();
         let public = Key::decode(stored.public_key, limits).map_err(|_| Error::Record)?;
-        let verifier = cose::verifier(stored.algorithm, &public).map_err(|_| Error::Record)?;
-        let budget = &mut SignatureBudget::new(&limits);
-        matches!(verifier.verify_der(&message, &assertion.signature, budget), Ok(true)).ok_or(Error::Signature)?;
+        let signed = [
+            &assertion.authenticator_data[..],
+            &assertion.client_data_json,
+            &assertion.signature,
+        ];
+        signed_by(stored.algorithm, &public, signed, limits)?;
         let advances = count > stored.sign_count;
         let secs = now.estimate().as_secs();
         let today = Duration::from_secs(secs - secs % DAY_SECS);
@@ -1993,6 +1992,16 @@ impl Asserted {
         &self.evidence
     }
 
+    /// The signature of `assertion`, which this evidence verified, with the public key of its passkey.
+    pub(crate) fn signature(&self, assertion: &Assertion, limits: Limits) -> Result<Signature, Error> {
+        Ok(Signature {
+            public_key: Form::read(&self.record.data, limits)?.public_key.into(),
+            authenticator_data: assertion.authenticator_data.clone(),
+            client_data_json: assertion.client_data_json.clone(),
+            signature: assertion.signature.clone(),
+        })
+    }
+
     /// Adds to `proposal` the reads of the account revision, of the credential record at its version, and of the
     /// retired set, so a recovery, a removal, or a retirement before the commit makes it conflict. It writes the
     /// credential record when the counter advanced or the backup state changed.
@@ -2004,6 +2013,99 @@ impl Asserted {
         self.checked
             .record(rp.owner(), self.key, &previous, &handle, proposal, driver)
     }
+}
+
+/// A signature of a passkey with its public key: the evidence that the site keeps of an approval
+/// ([`approval::Answer`](crate::approval::Answer)). Anybody can check it again
+/// ([`Verifier::proof`](crate::receipt::Verifier::proof)).
+#[derive(Clone, PartialEq, Eq)]
+pub struct Signature {
+    public_key: Box<[u8]>,
+    authenticator_data: Box<[u8]>,
+    client_data_json: Box<[u8]>,
+    signature: Box<[u8]>,
+}
+
+impl Signature {
+    /// The public key of the passkey: the deterministic CBOR of its `COSE_Key`. Each signature of one passkey has the same
+    /// one.
+    #[must_use]
+    pub fn public_key(&self) -> &[u8] {
+        &self.public_key
+    }
+
+    /// The form `[public key, authenticator data, clientDataJSON, signature]`.
+    pub(crate) fn to_cbor(&self) -> Value<'_> {
+        Value::Array(vec![
+            Value::Bytes(&self.public_key),
+            Value::Bytes(&self.authenticator_data),
+            Value::Bytes(&self.client_data_json),
+            Value::Bytes(&self.signature),
+        ])
+    }
+
+    /// The signature of the form `value` ([`Self::to_cbor`]), or `None` for another form.
+    pub(crate) fn from_cbor(value: &Value<'_>) -> Option<Self> {
+        let Value::Array(items) = value else { return None };
+        let [
+            Value::Bytes(public_key),
+            Value::Bytes(authenticator_data),
+            Value::Bytes(client_data_json),
+            Value::Bytes(signature),
+        ] = *items.as_slice()
+        else {
+            return None;
+        };
+        Some(Self {
+            public_key: public_key.into(),
+            authenticator_data: authenticator_data.into(),
+            client_data_json: client_data_json.into(),
+            signature: signature.into(),
+        })
+    }
+
+    /// Checks that the passkey signed `challenge` for a domain of the site at `origin`, after it verified its user. The
+    /// site checked the page before it kept the signature: only the site knows its related origins, and a browser gives a
+    /// relying party ID only to them.
+    pub(crate) fn check(&self, origin: &str, challenge: &[u8; 32], limits: Limits) -> Result<(), Error> {
+        let client_data = ClientData::parse(&self.client_data_json, "webauthn.get")?;
+        (*client_data.challenge == *challenge).ok_or(Error::Challenge)?;
+        // The relying party ID is the host of the site, or a domain above it.
+        let host = origin_host(origin, true);
+        let mut domains = iter::successors(host, |domain| Some(domain.split_once('.')?.1));
+        let id_hash = domains.find_map(|domain| {
+            let id_hash = crypto::sha256(domain.as_bytes());
+            self.authenticator_data.starts_with(&id_hash).then_some(id_hash)
+        });
+        let id_hash = id_hash.ok_or(Error::RelyingParty)?;
+        let (flags, ..) = RelyingParty::authenticator_data(&id_hash, &self.authenticator_data)?;
+        (flags & USER_VERIFIED != 0).ok_or(Error::UserVerification)?;
+        let public = Key::decode(&self.public_key, limits).map_err(|_| Error::Key)?;
+        let algorithm = public.alg.filter(|algorithm| ALGORITHMS.contains(algorithm));
+        let signed = [&self.authenticator_data[..], &self.client_data_json, &self.signature];
+        signed_by(algorithm.ok_or(Error::Algorithm)?, &public, signed, limits)
+    }
+}
+
+// The parts are long, and no person reads them.
+impl fmt::Debug for Signature {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Signature").finish_non_exhaustive()
+    }
+}
+
+/// Checks the signature of the passkey with the key `public` of `algorithm` over `authenticator_data` and the digest of
+/// `client_data_json`.
+fn signed_by(
+    algorithm: Algorithm,
+    public: &Key<'_>,
+    [authenticator_data, client_data_json, signature]: [&[u8]; 3],
+    limits: Limits,
+) -> Result<(), Error> {
+    let message = [authenticator_data, &crypto::sha256(client_data_json)].concat();
+    let verifier = cose::verifier(algorithm, public).map_err(|_| Error::Record)?;
+    let budget = &mut SignatureBudget::new(&limits);
+    matches!(verifier.verify_der(&message, signature, budget), Ok(true)).ok_or(Error::Signature)
 }
 
 /// A verified sign-in that waits for its commit ([`SignInRecords::verify`]): its records, the account, the algorithm of

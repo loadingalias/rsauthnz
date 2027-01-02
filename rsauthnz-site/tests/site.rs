@@ -253,6 +253,55 @@ fn an_operator_invites_the_first_person_and_the_log_holds_no_secret() {
     assert!(account(&program).starts_with("HTTP/1.1 403"));
 }
 
+/// Contract: a reader checks the proof of a person on their own computer, with no trust in the page of the site, and also
+/// after the end of the site. The keys come from the address that the reader names or from the file that they kept.
+#[test]
+fn a_reader_checks_a_proof_on_their_own_computer_also_after_the_end_of_the_site() {
+    let directory = scratch("proof");
+    let passkey = Passkey::new(Algorithm::Es256, -7, 1);
+    let program = Program::dev(&directory, None, port());
+    let browser = &program.browser;
+    let handle = browser.register("/sign-up", r#"{"name":"alice"}"#, &passkey);
+    let cookie = browser.sign_in(&passkey, handle);
+    let text = |(_, body)| String::from_utf8(body).expect("a text");
+    let changes = text(browser.send("GET", "/activity", &cookie, b""));
+    let wanted = format!(r#"{{"key":"{}"}}"#, mcp::member(&changes, "key"));
+    let saved = text(browser.send("POST", "/activity/proof", &cookie, wanted.as_bytes()));
+    let shown = text(browser.post("/activity/check", saved.as_bytes()));
+    assert!(shown.contains(r#""name":"alice""#), "{shown}");
+    let proof = mcp::member(&saved, "proof").replace("\\n", "\n");
+    let keys = browser.send("GET", "/audit/keys", "", b"").1;
+    // Another letter in the third signed line.
+    let mut changed = proof.clone().into_bytes();
+    changed[200] = if changed[200] == b'A' { b'B' } else { b'A' };
+    for (name, content) in [
+        ("proof.txt", proof.as_bytes()),
+        ("changed.txt", &changed),
+        ("keys.cbor", &keys),
+    ] {
+        fs::write(directory.join(name), content).expect("a file");
+    }
+
+    let read = |arguments: &[&str]| {
+        let mut command = command(&directory);
+        let output = command.arg("proof").args(arguments).output().expect("the program runs");
+        (
+            output.status.success(),
+            String::from_utf8(output.stdout).expect("a text"),
+        )
+    };
+    let (holds, refused) = ((true, format!("{shown}\n")), (false, String::new()));
+    let (site, other) = (browser.origin(), format!("http://localhost:{}", port()));
+    assert_eq!(read(&[&site, "proof.txt"]), holds);
+    assert_eq!(read(&[&site, "changed.txt"]), refused);
+    assert_eq!(read(&[&other, "proof.txt"]), refused);
+    program.stop();
+    assert_eq!(read(&[&site, "proof.txt"]), refused);
+    assert_eq!(read(&[&site, "proof.txt", "keys.cbor"]), holds);
+    assert_eq!(read(&[&site, "changed.txt", "keys.cbor"]), refused);
+    assert_eq!(read(&[&other, "proof.txt", "keys.cbor"]), refused);
+}
+
 /// Contract: one process serves two sites, each from its own file, and a session of one site refuses at the other.
 #[test]
 fn one_process_serves_two_sites_and_a_session_of_one_refuses_at_the_other() {

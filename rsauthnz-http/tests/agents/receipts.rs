@@ -31,7 +31,7 @@ impl Site {
     }
 
     /// An auditor with the keys that the site gives now.
-    fn verifier(&self) -> Verifier {
+    pub(super) fn verifier(&self) -> Verifier {
         let keys = self.audit("/audit/keys", "").into_body();
         Verifier::new(ORIGIN, &keys, Limits::default()).expect("the keys of the site")
     }
@@ -87,7 +87,7 @@ impl Site {
 
 /// Contract: an auditor gets the receipt of the commit of a security event, and accepts it with the public keys alone.
 /// Before a checkpoint covers the commit, the site answers `204` with the time to ask again. No receipt with one changed
-/// byte before its signature passes. A client with no secret of an auditor gets only the keys.
+/// byte before its signature passes. A client with no secret of an auditor gets only the keys, which each site gives.
 #[test]
 fn an_auditor_checks_the_receipt_of_an_event_with_the_public_keys_alone() {
     let site = Site::with("receipts-event", |build| receipts(receivers(build)));
@@ -129,7 +129,7 @@ fn an_auditor_checks_the_receipt_of_an_event_with_the_public_keys_alone() {
         (&site, "/audit/receipt", SECRET, 400),
         (&site, "/audit/checkpoint?size=-1", SECRET, 400),
         (&plain, "/audit/checkpoint", SECRET, 404),
-        (&plain, "/audit/keys", SECRET, 404),
+        (&plain, "/audit/keys", "", 200),
     ] {
         assert_eq!(site.audit(path, secret).status(), status, "{path}");
     }

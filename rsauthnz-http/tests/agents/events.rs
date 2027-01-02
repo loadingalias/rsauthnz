@@ -195,7 +195,8 @@ fn uri(kind: &str) -> String {
 
 /// Contract: a receiver gets each event of each committed transition one time and in the order of the commits, also when
 /// the response of the store is lost. It gets none of a refused commit or of a commit that did not land. A receiver that
-/// asked for one type gets only that type. No event holds a secret, or a name that a person chose.
+/// asked for one type gets only that type. No event holds a secret, or a name that a person chose. The activity of the
+/// person does name the agent of each change, also after the end of the agent.
 #[test]
 fn a_receiver_gets_each_event_of_a_journey_and_none_of_a_refused_commit() {
     let site = Site::with("events-journey", receivers);
@@ -363,6 +364,24 @@ fn a_receiver_gets_each_event_of_a_journey_and_none_of_a_refused_commit() {
             ),
             (&[user], "agents-stopped-1", &[], "rsauthnz:agent.stop"),
         ],
+    );
+    let (_, activity) = site.send(&mut browser, "GET", "/activity", b"");
+    let changes = [
+        ("agent.child", "worker"),
+        ("agent.child.end", "worker"),
+        ("agent.pair", "build-agent"),
+        ("agent.pair", "build-agent"),
+        ("agent.revoke", "build-agent"),
+        ("agent.rotate", "build-agent"),
+        ("grant.change", "build-agent"),
+        ("grant.issue", "build-agent"),
+        ("grant.revoke", "build-agent"),
+    ];
+    let changes = changes.map(|(action, name)| format!("rsauthnz:{action} of {name}"));
+    assert_eq!(
+        agent_changes(&activity),
+        changes,
+        "the name of the agent at each change"
     );
 
     let (cli, credential) = site.cli(&browser, &AgentKey::new(13));

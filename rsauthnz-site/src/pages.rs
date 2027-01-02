@@ -18,13 +18,14 @@ pub(crate) const JOIN: &str = "/join";
 const ACCOUNT: &str = "/settings";
 
 /// The pages: the path, the title, and the components of each one. The first two are the places of the navigation.
-const PAGES: [(&str, &str, &str); 8] = [
+const PAGES: [(&str, &str, &str); 9] = [
     (
         "/",
         "Agents",
         r#"<rsauthnz-approval page="/approve"></rsauthnz-approval>
 <rsauthnz-agents></rsauthnz-agents>
-<rsauthnz-pairing></rsauthnz-pairing>"#,
+<rsauthnz-pairing></rsauthnz-pairing>
+<rsauthnz-activity></rsauthnz-activity>"#,
     ),
     (
         ACCOUNT,
@@ -50,6 +51,7 @@ const PAGES: [(&str, &str, &str); 8] = [
         "Connect an application",
         "<rsauthnz-consent></rsauthnz-consent>",
     ),
+    ("/proof", "Check a proof", "<rsauthnz-proof></rsauthnz-proof>"),
 ];
 
 /// The last component of the account, when a rule of the site permits an invitation.

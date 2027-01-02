@@ -14,10 +14,12 @@ use crate::account::{
     self, Account, Activity, FRESH_MAX, Fresh, INVITATION_BYTES, Invite, Issuer, Link, Name, Recent, Records,
 };
 use crate::authz;
+use crate::cose;
 use crate::grant::{Ack, Listed};
 use crate::id::{Action, Human, Id, Principal, Resource};
 use crate::local::enroll::Device;
 use crate::passkey::{self, Decision, Response, UserHandle};
+use crate::receipt::{self, Proof};
 use crate::recovery::{Code, Methods};
 use crate::retire::{self, Retired, Retirement, Retirements};
 use crate::session::{Access, Opened, Session};
@@ -80,7 +82,7 @@ pub struct AccountExport {
     /// The agents, each with its grant that did not end.
     pub agents: Vec<Listed>,
     /// The activity, the newest first.
-    pub activity: Vec<Activity>,
+    pub activity: Vec<(Key, Activity)>,
     /// The key after which the next page starts, or `None` on the last page.
     pub next: Option<Key>,
 }
@@ -254,7 +256,7 @@ impl<S: Store + Journal + Clone> Auth<S> {
     }
 
     /// The activity of the account of `access`, the newest first: the page after `after`, or the first page, of at most
-    /// 64 changes, and the key after which the next page starts. A site keeps each change for
+    /// 64 changes, each with its key, and the key after which the next page starts. A site keeps each change for
     /// [`ACTIVITY_LIFETIME`](account::ACTIVITY_LIFETIME).
     ///
     /// Cost class: [`Verify`](crate::limits::Class::Verify). One range read of at most 64 records.
@@ -266,8 +268,32 @@ impl<S: Store + Journal + Clone> Auth<S> {
         &self,
         access: &Access,
         after: Option<&Key>,
-    ) -> Result<(Vec<Activity>, Option<Key>), Error<<S as Store>::Error>> {
+    ) -> Result<(Vec<(Key, Activity)>, Option<Key>), Error<<S as Store>::Error>> {
         Ok(account::activity(&mut self.store(), access.session().account(), after).await?)
+    }
+
+    /// The proof of the change `key` of [`Auth::activity`] of `account`, which its person keeps: a text that the site signs
+    /// now. Anybody checks it with the keys of [`Auth::receipt_keys`] ([`Verifier::proof`](receipt::Verifier::proof)).
+    /// Nothing records that the person took it.
+    ///
+    /// Cost class: [`External`](crate::limits::Class::External). One keyed read, and one signature of custody, which takes
+    /// the place of one commit in the budget of [`Admission::budget`](super::Admission::budget).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Receipt`] with [`receipt::Error::Unknown`] for no such change of the account. [`Error::Overload`] over the
+    /// budget, [`Error::NoIssuer`] for a site with no issuer key, [`Error::Custody`] if the custody refuses the signature,
+    /// and [`Error::Store`] if a read fails.
+    pub async fn activity_proof(&self, account: &Account, key: &Key) -> Result<String, Error<<S as Store>::Error>> {
+        let now = self.now();
+        let change = account::change(&mut self.store(), account.account(), key).await;
+        let change = change.map_err(Error::Store)?.ok_or(receipt::Error::Unknown)?;
+        self.inner.pool.charge(now.estimate()).map_err(|_| Error::Overload)?;
+        let signer = &self.signing(now).await?.signer;
+        let trusted = signer.trusted().ok_or(Error::Issuer)?;
+        let header = Proof::header(self.inner.rp.origin(), account, now.estimate(), &trusted);
+        let signature = self.sign(signer, &cose::to_be_signed(&header, &change.data)).await?;
+        Ok(Proof::text(&header, &change.data, &signature))
     }
 
     /// The page after `after`, or the first page, of the data that the site holds about `account`, the account of

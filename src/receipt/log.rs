@@ -14,7 +14,7 @@ use core::ops::Range;
 use core::time::Duration;
 
 use super::tree::{self, Hash};
-use super::{CONSISTENCY, Checkpoint, Error, INCLUSION, Proof, Signed, commit, entry, proof};
+use super::{CONSISTENCY, Checkpoint, Error, INCLUSION, Signed, TreeProof, commit, entry, tree_proof};
 use crate::cbor::{self, Value};
 use crate::limits::Limits;
 use crate::store::{self, Kind, Record, Store};
@@ -300,12 +300,12 @@ impl Head {
         store: &mut S,
         first: Option<u64>,
         size: u64,
-    ) -> Result<Option<Proof>, Failure<S::Error>> {
+    ) -> Result<Option<TreeProof>, Failure<S::Error>> {
         let Some(first) = first.filter(|first| (1..size).contains(first)) else {
             return Ok(None);
         };
         let path = self.hashes(store, &tree::consistency(first, size)).await?;
-        Ok(path.map(|path| proof(CONSISTENCY, [first, size], &path)))
+        Ok(path.map(|path| tree_proof(CONSISTENCY, [first, size], &path)))
     }
 
     /// The receipt of the commit with the name `name` ([`commit`]). For a number `first` of records of an earlier
@@ -329,7 +329,7 @@ impl Head {
         let signed = covers.ok_or(Error::Early)?;
         let size = signed.checkpoint.size;
         let path = self.hashes(store, &tree::inclusion(index, size)).await?;
-        let mut proofs = vec![proof(INCLUSION, [size, index], &path.ok_or(Error::Unknown)?)];
+        let mut proofs = vec![tree_proof(INCLUSION, [size, index], &path.ok_or(Error::Unknown)?)];
         proofs.extend(self.growth(store, first, size).await?);
         Ok(signed.receipt(&entry, &proofs))
     }

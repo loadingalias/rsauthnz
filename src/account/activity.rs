@@ -1,24 +1,29 @@
-//! The activity of an account: each committed change of its access, for the person to check.
+//! The activity of an account: each committed change of its access, for the person to check and to show.
 //!
-//! The commit of a change writes one record for the account that its [security events](crate::event) name. An operation
-//! of an agent, a renewal, and a check of a session write none. A record ends after [`ACTIVITY_LIFETIME`], or with the
-//! erasure of its account ([`Records::purge`](super::Records::purge)). It is not an anchor.
+//! The commit of a change writes one record for the account that its [security events](crate::event) name, and the commit
+//! of a [`Decision`] one for each request. An operation of an agent, a renewal, and a check of a session write none. A
+//! record ends after [`ACTIVITY_LIFETIME`], or with the erasure of its account
+//! ([`Records::purge`](super::Records::purge)). It is not an anchor. The site signs one when its person asks
+//! ([`Auth::activity_proof`](crate::auth::Auth::activity_proof)).
 
 use alloc::borrow::ToOwned;
 use alloc::collections::BTreeMap;
 use alloc::string::{String, ToString};
+use alloc::vec;
 use alloc::vec::Vec;
+use core::mem;
 use core::num::NonZeroUsize;
 use core::time::Duration;
 
+use crate::approval::Decision;
 use crate::cbor::{self, Value};
 use crate::client::Client;
 use crate::crypto;
 use crate::event::Type;
 use crate::id::{Action, Agent, Human, Id, Principal};
-use crate::limits::Limits;
+use crate::limits::{Limit, Limits};
 use crate::passkey::{Error, Failure};
-use crate::store::{self, Kind, Store};
+use crate::store::{self, Kind, Record, Store};
 use crate::transition::{self, Key, Proposal};
 
 /// The time that a site keeps the activity of an account: 90 days.
@@ -27,8 +32,12 @@ pub const ACTIVITY_LIFETIME: Duration = Duration::from_secs(90 * 24 * 60 * 60);
 /// The most records of one page.
 const PAGE: NonZeroUsize = NonZeroUsize::new(64).expect("the bound is not zero");
 
-/// The record form, and the domain of the prefix of an account.
-const FORM: &str = "rsauthnz.account.activity.1";
+/// The record form.
+const FORM: &str = "rsauthnz.account.activity.2";
+
+/// The record form of the release before this one, which has no name and no decision, and the domain of the prefix of an
+/// account.
+const EARLIER: &str = "rsauthnz.account.activity.1";
 
 /// One committed change of the access of an account.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -42,14 +51,32 @@ pub struct Activity {
     pub client: Option<Client>,
     /// The agent that the change concerns.
     pub agent: Option<Id<Agent>>,
+    /// The name of the agent at the change.
+    pub name: Option<String>,
+    /// The decision about an operation of the agent.
+    pub decision: Option<Decision>,
 }
 
 impl Activity {
-    fn parse(data: &[u8]) -> Option<Self> {
-        let form = cbor::decode(data, Limits::FORM).ok()?;
+    /// The change of the record `data`, or `None` for another form.
+    pub(crate) fn parse(data: &[u8], limits: Limits) -> Option<Self> {
+        let form = cbor::decode(data, limits).ok()?;
         let Value::Array(items) = &form else { return None };
-        let [Value::Text(FORM), action, Value::Unsigned(time), client, agent] = items.as_slice() else {
+        let [
+            Value::Text(form),
+            action,
+            Value::Unsigned(time),
+            client,
+            agent,
+            more @ ..,
+        ] = items.as_slice()
+        else {
             return None;
+        };
+        let (name, decision) = match (*form, more) {
+            (FORM, [name, decision]) => (name, decision),
+            (EARLIER, []) => (&Value::Null, &Value::Null),
+            _ => return None,
         };
         Some(Self {
             action: Id::from_cbor(action).ok()?,
@@ -62,13 +89,21 @@ impl Activity {
                 Value::Text(agent) => Some(agent.parse().ok()?),
                 _ => None,
             },
+            name: match name {
+                Value::Text(name) => Some((*name).into()),
+                _ => None,
+            },
+            decision: match decision {
+                Value::Null => None,
+                decision => Some(Decision::from_cbor(decision)?),
+            },
         })
     }
 }
 
 /// The prefix of the activity of the account with the text `account`.
 pub(super) fn prefix(account: &str) -> Key {
-    let form = cbor::form([Value::Text(FORM), Value::Text(account)]);
+    let form = cbor::form([Value::Text(EARLIER), Value::Text(account)]);
     store::prefix(Kind::Activity, &crypto::sha256(&form))
 }
 
@@ -92,34 +127,69 @@ pub(crate) fn note(proposal: &mut Proposal) -> Result<(), transition::Error> {
     if accounts.contains_key(&person) {
         accounts.retain(|account, _| *account == person);
     }
-    for (account, agent) in accounts {
-        let time = proposal.audit().time.estimate();
-        let nanos = u64::try_from(time.as_nanos()).unwrap_or(u64::MAX);
+    let (name, decided) = (proposal.agent.take(), mem::take(&mut proposal.decided));
+    let mut entries: Vec<_> = decided
+        .into_iter()
+        .map(|(id, decision)| (*id.as_bytes(), decision))
+        .collect();
+    if entries.is_empty() {
         let operation = crypto::sha256(proposal.operation().id.as_bytes());
-        let key = [prefix(&account).as_bytes(), &(!nanos).to_be_bytes(), &operation[..16]].concat();
+        entries.push((*operation.first_chunk().expect("a digest has 32 bytes"), None));
+    }
+    let time = proposal.audit().time.estimate();
+    let nanos = u64::try_from(time.as_nanos()).unwrap_or(u64::MAX);
+    for (account, agent) in accounts {
         let client = proposal.client.filter(|_| account == person);
-        let data = cbor::form([
-            Value::Text(FORM),
-            proposal.audit().action.to_cbor(),
-            Value::Unsigned(nanos),
-            client.map_or(Value::Null, |client| Value::Unsigned(client.number())),
-            agent.as_deref().map_or(Value::Null, Value::Text),
-        ]);
-        let end = time.saturating_add(ACTIVITY_LIFETIME);
-        proposal.write(Key::new(&key)?, None, store::written_once("activity"), Some(end), data)?;
+        for (id, decision) in &entries {
+            let request = decision.as_ref().map(|decision| decision.request.form()).transpose();
+            let request = request.map_err(|_| transition::Error::Limit(Limit::Bytes))?;
+            let decision = decision.as_ref().zip(request.as_deref());
+            let mut items = vec![
+                Value::Text(EARLIER),
+                proposal.audit().action.to_cbor(),
+                Value::Unsigned(nanos),
+                client.map_or(Value::Null, |client| Value::Unsigned(client.number())),
+                agent.as_deref().map_or(Value::Null, Value::Text),
+            ];
+            let earlier = cbor::form(items.clone());
+            items[0] = Value::Text(FORM);
+            items.push(name.as_deref().map_or(Value::Null, Value::Text));
+            items.push(decision.map_or(Value::Null, |(decision, request)| decision.to_cbor(request)));
+            let data = cbor::encode(&Value::Array(items), Limits::default()).map_err(transition::Error::Request)?;
+            let key = Key::new(&[prefix(&account).as_bytes(), &(!nanos).to_be_bytes(), id].concat())?;
+            let end = Some(time.saturating_add(ACTIVITY_LIFETIME));
+            proposal.write(key, None, store::written_once("activity"), end, data.into())?;
+            proposal.earlier(earlier);
+        }
     }
     Ok(())
 }
 
-/// The page after `after`, or the first page, of the activity of `account`, and the key after which the next one starts.
+/// The page after `after`, or the first page, of the activity of `account`, each change with its key, and the key after which
+/// the next page starts.
 pub(crate) async fn list<S: Store>(
     store: &mut S,
     account: &Id<Human>,
     after: Option<&Key>,
-) -> Result<(Vec<Activity>, Option<Key>), Failure<S::Error>> {
+) -> Result<(Vec<(Key, Activity)>, Option<Key>), Failure<S::Error>> {
     let page = store.range(&prefix(&account.to_string()), after, PAGE).await;
     let page = page.map_err(Failure::Store)?;
     let next = page.get(PAGE.get() - 1).map(|(key, _)| key.clone());
-    let activity = page.iter().map(|(_, record)| Activity::parse(&record.data));
-    Ok((activity.collect::<Option<_>>().ok_or(Error::Record)?, next))
+    let changes = page.into_iter().map(|(key, record)| {
+        let change = Activity::parse(&record.data, Limits::default())?;
+        Some((key, change))
+    });
+    Ok((changes.collect::<Option<_>>().ok_or(Error::Record)?, next))
+}
+
+/// The record of the change `key` of the activity of `account`, or `None` for no such change of this account.
+pub(crate) async fn change<S: Store>(
+    store: &mut S,
+    account: &Id<Human>,
+    key: &Key,
+) -> Result<Option<Record>, S::Error> {
+    if !key.as_bytes().starts_with(prefix(&account.to_string()).as_bytes()) {
+        return Ok(None);
+    }
+    store.read(key).await
 }

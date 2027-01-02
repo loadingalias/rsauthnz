@@ -64,19 +64,23 @@ fn an_export_has_each_item_of_the_account_and_no_secret() {
     assert_eq!(items, expected.concat());
     // The clock of this journey stands still, so its changes have no order.
     let activity = activity.strip_suffix(r#"}],"next":null}"#).expect("the last page");
-    let mut activity: Vec<_> = activity.split("},").collect();
+    let changes = activity
+        .split("},")
+        .map(|item| item.split_once(r#"","#).expect("a key").1);
+    let mut activity: Vec<_> = changes.collect();
     activity.sort_unstable();
-    let (browser, none, of) = (r#""A browser""#, "null", format!(r#""{agent}""#));
+    let (browser, none, of) = (r#""A browser""#, "null", format!(r#""{agent}","name":"build-agent""#));
+    let nobody = r#"null,"name":null"#;
     let changes = [
         ("agent.enroll", none, of.as_str()),
-        ("cli.bind", none, none),
+        ("cli.bind", none, nobody),
         ("grant.issue", browser, &of),
-        ("passkey.register", browser, none),
-        ("passkey.sign-in", browser, none),
-        ("recovery.issue", browser, none),
+        ("passkey.register", browser, nobody),
+        ("passkey.sign-in", browser, nobody),
+        ("recovery.issue", browser, nobody),
     ];
     let changes = changes.map(|(action, client, agent)| {
-        format!(r#"{{"action":"rsauthnz:{action}","time":{start},"client":{client},"agent":{agent}"#)
+        format!(r#""action":"rsauthnz:{action}","time":{start},"client":{client},"agent":{agent},"decision":null"#)
     });
     assert_eq!(activity, changes);
 

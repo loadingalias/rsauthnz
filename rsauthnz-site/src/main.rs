@@ -11,8 +11,8 @@ use std::{env, fs, io, thread};
 
 use rsauthnz::bridge::introspection_secret;
 use rsauthnz::random::system;
-use rsauthnz_site::Site;
 use rsauthnz_site::host::{Failure, Host};
+use rsauthnz_site::{Site, proof};
 use rscodec::base64::Profile::Url;
 use tokio::signal::unix::{SignalKind, signal};
 
@@ -25,6 +25,7 @@ Use:
   rsauthnz-site secret                    Make a secret for another service, and its digest for the file SITE
   rsauthnz-site example                   Show an example of the file SITE
   rsauthnz-site tools NAME ADDRESS        Make the file SITE for an MCP server, from the list of its tools
+  rsauthnz-site proof ADDRESS FILE [KEYS] Check a proof that a person saved at the site with this address
 
 The guide: https://github.com/loadingalias/rsauthnz/blob/main/docs/content/site.md";
 
@@ -51,7 +52,12 @@ fn main() -> ExitCode {
         ["invite", host, name] => read(host, Host::read).and_then(|host| invite(&host, name)),
         ["secret"] => secret(),
         ["example"] => print(EXAMPLE),
-        ["tools", server, address] => tools(server, address),
+        ["tools", server, address] => {
+            let host = Host::local(0, Path::new(DATA));
+            wait(host.draft(server, address)).and_then(|file| print(&file))
+        }
+        ["proof", address, file] => proof(address, file, None),
+        ["proof", address, file, keys] => proof(address, file, Some(keys)),
         ["--version"] => print(concat!(env!("CARGO_PKG_VERSION"), "\n")),
         _ => {
             log(format_args!("{USAGE}"));
@@ -87,9 +93,16 @@ fn invite(host: &Host, name: &str) -> Result<(), Failure> {
     ))
 }
 
-fn tools(server: &str, address: &str) -> Result<(), Failure> {
+/// The output of `work` on a runtime of its own.
+fn wait<T>(work: impl Future<Output = Result<T, Failure>>) -> Result<T, Failure> {
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
-    print(&runtime.block_on(Host::local(0, Path::new(DATA)).draft(server, address))?)
+    runtime.block_on(work)
+}
+
+fn proof(address: &str, file: &str, keys: Option<&str>) -> Result<(), Failure> {
+    let keys = keys.map(|path| fs::read(path).map_err(|error| format!("{path}: {error}")));
+    let proof = wait(proof::check(address, &text(file)?, keys.transpose()?, log))?;
+    print(&format!("{}\n", str::from_utf8(&proof)?))
 }
 
 fn secret() -> Result<(), Failure> {
@@ -103,10 +116,14 @@ fn secret() -> Result<(), Failure> {
     ))
 }
 
+/// The text of the file `path`, whose error names the file.
+fn text(path: &str) -> Result<String, Failure> {
+    fs::read_to_string(path).map_err(|error| format!("{path}: {error}").into())
+}
+
 /// The value of the file `path`, whose errors name the file.
 fn read<T, E: Error>(path: &str, read: impl FnOnce(&str) -> Result<T, E>) -> Result<T, Failure> {
-    let text = fs::read_to_string(path).map_err(|error| format!("{path}: {error}"))?;
-    read(&text).map_err(|error| format!("{path}: {error}").into())
+    read(&text(path)?).map_err(|error| format!("{path}: {error}").into())
 }
 
 /// Serves the site of the file `site`, or the example, on this computer alone.

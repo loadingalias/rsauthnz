@@ -1,7 +1,7 @@
 // A person uses each component of the site in a frame, with their agents and their CLI. The report has one line for
 // each journey. The first failure ends the run, because each journey starts from the state of the one before it.
 import { cases } from "./adapter.js";
-import { reviews } from "./reviews.js";
+import { activity, reviews } from "./reviews.js";
 
 // A name that gives elements to a component that makes markup from it.
 const MARKUP = "<img src=x onerror=alert(1)><b>Bo</b>";
@@ -85,6 +85,16 @@ async function fill(part, name, value, within = "") {
     .find((label) => label.checkVisibility() && own(label) === name), `field ${name} in ${part}`);
   control.value = value;
   control.dispatchEvent(new Event("input", { bubbles: true }));
+}
+
+// Gives the field of `part` a file with the text `text`, as the dialog of the browser does.
+async function select(part, text) {
+  const { control } = await until(() => root(part)?.querySelector("label"), `field of ${part}`);
+  const files = new frame.contentWindow.DataTransfer();
+  files.items.add(new File([text], "proof.txt"));
+  control.files = files.files;
+  control.dispatchEvent(new Event("change"));
+  await until(() => !root(part).querySelector("[aria-busy=true]"), "end of the check");
 }
 
 // Gives an element a value as React and Vue do: a property when the element has one, and otherwise the attribute.
@@ -533,13 +543,50 @@ const journeys = {
   async words() {
     // Also a permission with no budget, and a budget with no period.
     const calls = { resource: "web:calls", action: "web:call", budget: { unit: "web:call", limit: 3 } };
-    for (const [address, part, text] of [["/settings", "account", "Recovery code"], ["/", "agents", "Agents"]]) {
+    for (const [address, part, text] of [["/settings", "account", "Recovery code"], ["/", "agents", "Agents"],
+      ["/", "activity", "Activity"], ["/proof", "proof", "File of the proof"]]) {
       await open(address);
       await configure({ permissions: [ORDERS, calls], words: new Proxy({}, { get: (_, text) => `[${text}]` }) });
       await shows(part, `[${text}]`);
       const texts = all("h2, p, button, summary, label, dt, .facts span, .rights div").map((node) => plain(node).trim());
       equal(texts.filter((text) => text && !text.startsWith("[")).join(), "");
     }
+    await open("/");
+  },
+
+  async activity() {
+    const first = (part) => plain(root(part).querySelector("summary > span"));
+    await until(() => first("activity") === "Gave access to <b>Assistant</b>", "newest change");
+    equal(root("activity").querySelectorAll("li").length, 5);
+    await press("activity", "Show more");
+    await press("activity", /^Approved: Order, 5.00 EUR /);
+    await press("activity", /^Save a proof: Approved: Order, 5.00 EUR /);
+    await shows("activity", `Anyone can check this file at ${location.origin}/proof.`);
+    equal(root("activity").querySelectorAll("details[open]").length, 1);
+    const proof = await device.file.text();
+    equal(proof.slice(0, proof.indexOf("Browser")),
+      `Approved: Order, 5.00 EUR\n\nAccount: alice\nArticle:\n> ${MARKUP}\nPrice: 5.00 EUR\nAgent: ${MARKUP}\n`);
+    await check();
+    // A reader with no account gets the file. A person wrote another price above the lines that count.
+    await open("/settings");
+    await press("sign-in", "Sign out");
+    await open("/proof");
+    await select("proof", proof.replace("5.00", "1.00").replace("Price: 5.00", "Price: 1.00"));
+    await shows("proof", "alice approved exactly this with a passkey:");
+    equal(plain(root("proof").querySelector(".card")), `OrderArticle${MARKUP}Price5.00 EUR`);
+    await check();
+    // Nothing of the first file stays after one with another signed letter.
+    await select("proof", proof.replace(/(PROOF-----\n.{99})(.)/s, (_, start, letter) => start + (letter === "A" ? "B" : "A")));
+    await shows("proof", "This site did not sign this file, or a person changed it.");
+    equal(root("proof").querySelector(".card"), null);
+    // A large file is no proof, and it stays on the device.
+    device.answers["/activity/check"] = () => { throw Error("The page sent the file."); };
+    await select("proof", "");
+    await shows("proof", "The answer was lost.");
+    await select("proof", " ".repeat(65537));
+    await shows("proof", "This site did not sign this file, or a person changed it.");
+    device.answers = {};
+    await signIn();
     await open("/");
   },
 
@@ -550,6 +597,10 @@ const journeys = {
     await press("agents", "Stop all agents");
     await press("agents", "Stop all agents", "button");
     await shows("agents", "You have no agents.");
+    await press("activity", "Show more");
+    await shows("activity", "Stopped all agents");
+    // Each change of this person has a title.
+    equal(/rsauthnz:\S+/.exec(plain(root("activity")))?.[0], undefined);
   },
 
   async "lost answers"() {
@@ -673,6 +724,15 @@ const journeys = {
     await shows("approval", "UTC");
     report.push(...card(root("approval")));
     await check();
+    // The file of a decision has each of these values as text, with the same form in each browser.
+    device.answers["/activity"] = () => new Response(activity);
+    device.answers["/activity/proof"] = () => new Response('{"proof":"The signed lines"}');
+    await open("/");
+    await configure({ timeZone: "UTC" });
+    await press("activity", /^Denied: Payment/);
+    await press("activity", /^Save a proof: Denied: Payment/);
+    const file = (await device.file.text()).replace(location.origin, "");
+    report.push(...file.split("\n").map((line) => `file: ${line}`.trim()));
     for (const name of ["number", "choice", "time", "kind"]) {
       device.answers["/approvals/review"] = () => new Response(reviews[name]);
       await open(`/approve?instance=${name}`);

@@ -2,7 +2,7 @@
 //! entropy, the time, and the custody of a host.
 //!
 //! [`report`] runs each case and gives one line for each one: the CBOR vectors and limits, the COSE and CWT vectors, a
-//! stored receipt, the check of text shown to a person, a credential that one commit issues and its proof of possession,
+//! stored receipt, the proof of a person, the check of text shown to a person, a credential that one commit issues and its proof of possession,
 //! the refusals of the policy check, the refusals of a proposal, the storage conformance suite on the memory binding, and
 //! a local authority of the host with its refusals. Two bindings with a defect that a public wrapper can make are the
 //! positive control of the suite: each one must fail the case that names its defect. `HostCustody` is the custody of the
@@ -20,6 +20,7 @@ use core::task::{Context, Poll, Waker};
 use core::time::Duration;
 use std::sync::{Arc, Mutex, PoisonError};
 
+use rsauthnz::approval::FieldValue;
 use rsauthnz::authz::{self, Permit, Policy, Refusal, Request, Requirements};
 use rsauthnz::cbor::{self, Value};
 use rsauthnz::cli::{Call, Challenge};
@@ -74,6 +75,7 @@ pub fn report(seed: [u8; 32], now: Duration) -> String {
         ("cose rfc9052 c.2.1", cose_sign1()),
         ("cwt rfc8392 a.3", cwt()),
         ("receipt and later checkpoint", receipt()),
+        ("proof of a person", proof()),
         ("text check", text_check()),
         (
             "credential issue, verify, and possession",
@@ -345,6 +347,33 @@ fn receipt() -> Verdict {
     Ok(format!(
         "the record {index} of {size} verifies, and the log grows to {}; a changed record and another earlier root refuse",
         later.size
+    ))
+}
+
+/// The proof that a person saved in `tests/receipt/` holds with the public keys of its site alone. Another price in the
+/// text above it changes nothing. Another price in the signed lines refuses.
+fn proof() -> Verdict {
+    const PROOF: &str = include_str!("../../../tests/receipt/proof.txt");
+    const KEYS: &[u8] = include_bytes!("../../../tests/receipt/proof-keys.cbor");
+    let verifier = Verifier::new("https://app.example", KEYS, Limits::default()).map_err(|error| error.to_string())?;
+    let proof = verifier.proof(PROOF).map_err(|error| error.to_string())?;
+    let text = verifier.proof(&PROOF.replace("4,200.00", "1.00"));
+    expect(text.as_ref() == Ok(&proof), || format!("another text gives {text:?}"))?;
+    // The amount of 420,000 cents and of 420,001 cents, in CBOR and then base64.
+    let refused = verifier.proof(&PROOF.replace("GgAGaKAB", "GgAGaKEB")).err();
+    expect(refused == Some(receipt::Error::Cose(cose::Error::Signature)), || {
+        format!("another signed price gives {refused:?}")
+    })?;
+    let decision = proof.activity.decision.as_ref().ok_or("no decision")?;
+    let operation = &decision.request.operation;
+    let [_, _, FieldValue::Number(cents), ..] = operation.values() else {
+        return Err("no amount".to_owned());
+    };
+    let (title, agent) = (operation.operation_type().title(), proof.activity.name.as_deref());
+    Ok(format!(
+        "{} approved \"{title}\" of {cents} cents for {}; another signed price refuses",
+        proof.name,
+        agent.unwrap_or("no agent"),
     ))
 }
 

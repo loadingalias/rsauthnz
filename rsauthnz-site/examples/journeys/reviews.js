@@ -33,3 +33,10 @@ export const reviews = {
   time: refused({ kind: "time", value: "9000000000000" }),
   kind: refused({ kind: "color", value: "red" }),
 };
+
+/** An answer of `GET /activity`: a decision about the operation with each kind of field. */
+export const activity = JSON.stringify({ activity: [{
+  key: "AAAA", action: "rsauthnz:approval.deny", time: 1796221805, client: "Firefox on Linux", agent: "agent:test-1",
+  name: "Assistant",
+  decision: { status: "denied", reason: "Not this month.", ...JSON.parse(reviews.kinds).operations[0] },
+}] });

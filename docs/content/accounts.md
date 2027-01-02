@@ -115,14 +115,20 @@ println!("https://www.app.example/join#{}", invitation.as_str());
 
 ## Show the activity of an account
 
-`activity()` gives each change of the access of the account, the newest first, so the person finds a change that they did not
-make. No element shows it. A page has at most 64 changes. Give its `next` to the call for the page after it.
+`<rsauthnz-activity>` shows each change of the access of the account, the newest first, so the person finds a change that they
+did not make. The person can save a [proof](proofs.md) of each change.
+
+On a page of your own, `activity()` gives at most 64 changes. Give its `next` to the call for the page after it.
 
 ```json
-{"activity":[{"action":"rsauthnz:passkey.sign-in","time":1800000000,"client":"Chrome on macOS","agent":null}],"next":null}
+{"activity":[{"key":"c2VjcmV0…","action":"rsauthnz:passkey.sign-in","time":1800000000,"client":"Chrome on macOS",
+ "agent":null,"name":null,"decision":null}],"next":null}
 ```
 
-`client` is `null` for a change that no browser session made. `agent` is the ID of an agent, as in `agents()`.
+- `key` names the change for `change("/activity/proof", { key })`.
+- `client` is `null` for a change that no browser session made.
+- `agent` is the ID of an agent, as in `agents()`, and `name` is its name at that time.
+- `decision` is the answer to an operation of the agent, with its `status`, its `operation`, and the `reason` of a denial.
 
 | `action` after `rsauthnz:` | Change |
 | --- | --- |

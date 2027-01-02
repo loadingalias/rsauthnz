@@ -31,3 +31,20 @@ A Python reader of RFC 9942 and RFC 9162 with `hashlib` alone computed one root 
 1fc1a14412080b2119a7f07bf32019165065ed857bca1307ca30bd5296100f6b  receipt.cbor
 b8e567f2dfa78bf8f23df1975eef27e8fb7502c5eeaecbe23124ed6afbb2df63  checkpoint.cbor
 ```
+
+## The proof of a person
+
+`proof.txt` is the file that a person saved with `<rsauthnz-activity>` at a site at `https://app.example`. `proof-keys.cbor`
+is the answer of `GET /audit/keys` of that site. A test of this repository made the keys, the decision, and the
+signatures on 2027-01-02, and deleted the private keys. The person approved a set of two payments with an ES256 passkey.
+The proof is about one of them, and its operation has each kind of field. `xtask/portable` reads both files. People keep
+proofs, so each later version must read these files: never make them again.
+
+A Python reader with `hashlib` calculated the digest of the payment, the digest of its set, and the challenge of the
+passkey from the signed record. OpenSSL 4.1.1 verified three signatures: the one of the passkey, and the ML-DSA-65 and
+P-256 halves of the one of the site, with the label of [RFC 10073](https://www.rfc-editor.org/rfc/rfc10073.html).
+
+```text
+cbd333d3b5567ab2dec9c22e0aec2e10af7b86764a6cc08e3cec36113e35dcc9  proof.txt
+244b9a0a4b39a7ea07761a35cf4cbfdc512543e6aa2ce1184dba9eaea327f293  proof-keys.cbor
+```

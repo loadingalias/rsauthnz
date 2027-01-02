@@ -2,7 +2,7 @@
 
 The route set serves a module at `/rsauthnz-components.js`. It has one HTML element for each journey of a person, from the sign-in
 to the approval of an agent. An element shows the state of the server, runs each step, and tells the person each result. The module
-needs no build step and no other package, and it is about 20 KB with gzip. Version 0.1.0 does not have it.
+needs no build step and no other package, and it is about 22 KB with gzip. Version 0.1.0 does not have it.
 
 ```html
 <!doctype html>
@@ -28,6 +28,8 @@ A person makes an account on this page, and then manages it there. [`rsauthnz-si
 | `<rsauthnz-invite>` | Makes the link of an [invitation](accounts.md#issue-an-invitation) | Any |
 | `<rsauthnz-invitation>` | Makes the account of an invitation | `/join` |
 | `<rsauthnz-agents>` | Sees [what each agent can do alone](budgets.md#show-what-an-agent-can-do-alone), and changes or ends its access | Any |
+| `<rsauthnz-activity>` | Sees [each change](accounts.md#show-the-activity-of-an-account) of the access of the account, and saves a proof of it | Any |
+| `<rsauthnz-proof>` | Checks a [proof](proofs.md). It needs no account | `/proof` |
 | `<rsauthnz-pairing>` | Makes the code that [pairs an agent](agent-enrollment.md#pair-an-agent) | Any |
 | `<rsauthnz-agent>` | Reviews a [new agent](agent-enrollment.md), and gives its first access | `/agent` |
 | `<rsauthnz-cli>` | Reviews a [new CLI](cli.md#prepare-the-site) | The page that your CLI opens, such as `/cli` |
@@ -43,6 +45,7 @@ A person makes an account on this page, and then manages it there. [`rsauthnz-si
 - `page="/welcome"` on `<rsauthnz-invite>` names the page of the invitation. The default is `/join`.
 - `page="/approve"` on `<rsauthnz-approval>` makes a list for another page, such as the first page of your site. The list opens
   each review at this path, and shows nothing when nothing waits.
+- `page="/check"` on `<rsauthnz-activity>` names the page with `<rsauthnz-proof>`. The default is `/proof`.
 - `query="?code=…"` on an element that reviews a request replaces the query of the page. When you change it, the element shows
   the other request.
 

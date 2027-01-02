@@ -317,7 +317,7 @@ async fn invitations(operators: UnixListener, join: String, auth: Auth<Files>) {
 }
 
 /// The client of a host for the requests to other services. `problems` gets the cause of each failed connection.
-fn fetch(problems: impl Fn(fmt::Arguments<'_>) + Send + Sync + 'static) -> Result<Fetch<Dialer>, Failure> {
+pub(crate) fn fetch(problems: impl Fn(fmt::Arguments<'_>) + Send + Sync + 'static) -> Result<Fetch<Dialer>, Failure> {
     let fetch = Fetch::tokio(None, move |host, error| problems(format_args!("{host}: {error}")));
     fetch.map_err(in_part("the certificates that this host trusts"))
 }

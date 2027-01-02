@@ -1,7 +1,7 @@
 # Prove the audit log to an auditor
 
 A customer or a regulator can check that you changed no record of the [audit log](storage.md#read-the-audit-log). They need only
-public keys, and no access to your store.
+public keys, and no access to your store. For the decision of one person, use a [proof](proofs.md).
 
 - A **checkpoint** is a signed state of the log. The proof between two checkpoints shows that no earlier record changed.
 - A **receipt** shows that one audit record is in the log. It stays valid after the retention of the record.

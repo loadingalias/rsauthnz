@@ -4,11 +4,11 @@
 // Each text goes into a text node, never into markup. Each component shows the state of the server, and loads it again
 // after each action.
 import {
-  account, activate, addPasskey, agentApprove, agentDecline, agentRequest, agents, approvalApprove, approvalDeny,
-  approvalReview, approvals, approveClient, authorization, change, cliApprove, cliDecline, cliRequest, denyClient,
-  eraseAccount, exportAccount, grant, invite, linkProvider, pairingCode, Problem, providerLinks, providerSignIn,
-  providerSignUp, read, recover, recoveryCode, removePasskey, renameAccount, renamePasskey, revoke, revokeAgent,
-  revokeGrant, session, sessions, signalAccepted, signalRenamed, signIn, signOut, signUp, unlinkProvider,
+  account, activate, activity, addPasskey, agentApprove, agentDecline, agentRequest, agents, approvalApprove,
+  approvalDeny, approvalReview, approvals, approveClient, authorization, change, cliApprove, cliDecline, cliRequest,
+  denyClient, eraseAccount, exportAccount, grant, invite, linkProvider, pairingCode, Problem, providerLinks,
+  providerSignIn, providerSignUp, read, recover, recoveryCode, removePasskey, renameAccount, renamePasskey, revoke,
+  revokeAgent, revokeGrant, session, sessions, signalAccepted, signalRenamed, signIn, signOut, signUp, unlinkProvider,
 } from "./rsauthnz.js";
 
 const site = { permissions: [], providers: {}, signUp: true, words: {} };
@@ -88,6 +88,10 @@ q {
 .spent { block-size: 0.375em; margin-block: 0.5em; border-radius: 1em; background: var(--rule); overflow: hidden }
 .spent > div { block-size: 100%; background: var(--accent) }
 .rights > li > :first-child { font-weight: 500 }
+/* Each change is a line that opens. */
+.log > li { padding-block: 0.25em }
+.log summary { inline-size: auto }
+.log summary > .quiet { display: block; margin-inline-start: 1.1em }
 h2, h3, strong, p, dd, code, legend, .facts, .rights, [role=status] { overflow-wrap: anywhere }
 dd code, li code { word-break: break-all }
 fieldset { min-inline-size: 0; padding: 0; border: 0 }
@@ -127,6 +131,7 @@ div:focus-visible { outline: none }
 @container (min-width: 28em) {
   dl > div, .rights > li { display: grid; grid-template-columns: minmax(7em, 1fr) 3fr; gap: 1.5em; align-items: baseline }
   .rights > li { grid-template-columns: 2fr 3fr }
+  .log summary > .quiet { float: inline-end; margin: 0 }
 }
 /* What it is, and what it means. */
 @container (min-width: 38em) {
@@ -181,6 +186,7 @@ function el(tag, properties, ...children) {
 }
 
 const note = (...text) => el("p", {}, ...text);
+const textOf = (...nodes) => note(...nodes).textContent;
 const quiet = (...text) => el("p", { className: "quiet" }, ...text);
 const section = (title, ...nodes) => el("section", {}, el("h2", {}, title), el("div", {}, ...nodes));
 const more = (title, ...nodes) => el("details", {}, el("summary", {}, title), ...nodes);
@@ -222,6 +228,13 @@ function secret(text) {
     copy.textContent = t("Copied");
   };
   return [el("code", {}, text), navigator.clipboard && copy];
+}
+
+// Gives the person the file `name` with the text `text`.
+function save(name, text, type) {
+  const href = URL.createObjectURL(new Blob([text], { type }));
+  el("a", { href, download: name }).click();
+  setTimeout(() => URL.revokeObjectURL(href), 60000);
 }
 
 const NAME = {
@@ -701,12 +714,8 @@ class Account extends Component {
         actions(providers.filter((issuer) => !links.some((link) => link.issuer === issuer)).map((issuer) =>
           this.button(t("Link {name}", { name: site.providers[issuer] }), () => away(linkProvider(issuer)))))),
       section(t("Your data"),
-        this.button(t("Export"), async () => {
-          const data = JSON.stringify(await exportAccount(), null, 2);
-          const file = URL.createObjectURL(new Blob([data], { type: "application/json" }));
-          el("a", { href: file, download: "account.json" }).click();
-          setTimeout(() => URL.revokeObjectURL(file), 60000);
-        }),
+        this.button(t("Export"), async () =>
+          save("account.json", JSON.stringify(await exportAccount(), null, 2), "application/json")),
         more(t("Erase the account"), this.form(t("Erase the account"), [
           note(t("This ends the account for good, with its passkeys, sessions, CLIs, and agents."), " ",
             t("To continue, type {name}.", { name: me.name })),
@@ -799,7 +808,7 @@ function access(offered, given, { until, latest = Infinity, needed = true, held 
     const steps = (label, value, required) => field(label, {
       inputMode: "decimal", autocomplete: "off", required, value: value ? form(value) : "",
       pattern: `(?!0*[${point}]?0*$)[0-9]{1,${15 - digits}}${digits ? `([${point}][0-9]{1,${digits}})?` : ""}`,
-      title: note(t("Write an amount such as {amount}.", { amount: form(limit) })).textContent,
+      title: textOf(t("Write an amount such as {amount}.", { amount: form(limit) })),
     });
     const name = named(permission);
     // The rules of the site can ask for each operation, also when the person does not.
@@ -1157,6 +1166,147 @@ class Approval extends Component {
   }
 }
 
+// The title of each change of the activity, by its action.
+const CHANGES = {
+  "passkey.sign-in": "Signed in with a passkey",
+  "oidc.sign-in": "Signed in with a provider",
+  "oidc.logout": "Signed out at the provider",
+  "session.revoke": "Ended a session",
+  "session.reuse": "A session ended after a use of its old cookie",
+  "passkey.register": "Added a passkey",
+  "passkey.remove": "Removed a passkey",
+  "invitation.activate": "Made the account with an invitation",
+  "oidc.sign-up": "Made the account with a provider",
+  "oidc.link": "Linked a provider",
+  "oidc.unlink": "Unlinked a provider",
+  "recovery.issue": "Made a recovery code",
+  "recovery.use": "Recovered the account",
+  "cli.bind": "Connected a CLI",
+  "cli.disconnect": "Disconnected a CLI",
+  "agent.enroll": "Connected {name}",
+  "agent.pair": "Paired {name}",
+  "agent.workload": "Approved the workload {name}",
+  "agent.child": "Another agent enrolled {name}",
+  "agent.rotate": "{name} has a new key",
+  "agent.web-key": "{name} has a new key",
+  "agent.revoke": "Removed {name}",
+  "agent.child.end": "{name} ended",
+  "agent.stop": "Stopped all agents",
+  "bridge.approve": "Gave access to {name}",
+  "bridge.token": "Connected {name}",
+  "bridge.reuse": "{name} ended after two parties used its token",
+  "grant.issue": "Gave access to {name}",
+  "grant.change": "Changed the access of {name}",
+  "grant.revoke": "Ended the access of {name}",
+  "approval.approve": "Approved: {title}",
+  "approval.deny": "Denied: {title}",
+};
+
+// The title of a change of the activity, and what the site says about it. An action with no title here shows its name.
+function changed({ action, time, client, agent, name, decision }) {
+  const { operation, reason } = decision ?? {};
+  const by = { name: name ?? agent };
+  // The line of a payment has its amount.
+  const paid = operation?.fields.find((field) => field.kind === "amount" && !absent(field));
+  const title = operation ? [exact(operation.title, ANY), ...paid ? value(paid) : []].join(", ")
+    : textOf(t("a request of {name}", by));
+  return [t(CHANGES[action.replace(/^rsauthnz:|\.possible-clone$/g, "")] ?? action, { ...by, title }), [
+    [t("Reason"), reason],
+    [t("Agent"), by.name],
+    [t("Browser"), client],
+    [t("Time"), when(time, EXACT)],
+    [t("Warning"), action.endsWith(".possible-clone") && t("The passkey can be a copy.")],
+  ]];
+}
+
+/** `<rsauthnz-activity>`: each change of the access of the account, the newest first, with what the person decided about
+ * an agent. The person saves a proof of a change as a file. The attribute `page` is the path of the page with
+ * `<rsauthnz-proof>`. The default is `/proof`. */
+class Activity extends Component {
+  #count = 5;
+  #opened = new Set();
+
+  async show({ name }) {
+    const changes = [];
+    let next;
+    do {
+      const page = await activity(next);
+      changes.push(...page?.activity ?? []);
+      next = page?.next;
+    } while (next && changes.length <= this.#count);
+    return [section(t("Activity"), list(changes.slice(0, this.#count).map((one) => this.#line(one, name)), "log"),
+      changes.length > this.#count && this.button(t("Show more"), () => {
+        this.#count += 50;
+        return "";
+      }))];
+  }
+
+  // A change of the account `name`, which stays open when the component loads again.
+  #line(one, name) {
+    const { key, decision } = one;
+    const [text, rest] = changed(one);
+    const title = el("span", {}, text);
+    const shown = facts(...decision ? rows(decision.operation) : [], ...rest);
+    const button = this.button(t("Save a proof"), async () => {
+      const { proof } = await change("/activity/proof", { key });
+      const { href } = new URL(this.getAttribute("page") ?? "/proof", location.href);
+      const where = textOf(t("Anyone can check this file at {page}.", { page: href }));
+      const lines = [title.textContent, "", `${t("Account")}: ${name}`, ...[...shown.children].map(written), "",
+        `${t("The site signed only the lines below.")} ${where}`, "", proof];
+      save(`proof-${new Date(one.time * 1000).toISOString().slice(0, 10)}.txt`, lines.join("\n"), "text/plain");
+      return where;
+    });
+    const at = when(one.time, { dateStyle: "medium", timeStyle: "short" });
+    const line = more([title, " ", el("span", { className: "quiet" }, at)], shown, actions(button));
+    button.ariaLabel = `${button.textContent}: ${line.firstChild.textContent}`;
+    line.open = this.#opened.has(key);
+    line.ontoggle = () => this.#opened[line.open ? "add" : "delete"](key);
+    return el("li", {}, line);
+  }
+}
+
+// The text of a row of `facts`. Each line of an agent starts with a mark, so it looks like no other line.
+function written({ children: [name, value] }) {
+  const quote = value.querySelector("q");
+  return quote ? `${name.textContent}:\n> ${quote.textContent.replaceAll("\n", "\n> ")}`
+    : `${name.textContent}: ${value.innerText.replaceAll("\n", ", ")}`;
+}
+
+// Who decided what the card shows.
+const SIGNED = { approved: "{name} approved exactly this with a passkey:", denied: "{name} denied this:" };
+
+/** `<rsauthnz-proof>`: checks the file of a proof, and shows only what this site signed. It needs no session. */
+class Proof extends Component {
+  open = true;
+  refusal = "This site did not sign this file, or a person changed it.";
+
+  show() {
+    const file = field(t("File of the proof"), { type: "file", accept: "text/plain" });
+    file.control.onchange = () => this.run(async () => {
+      // Nothing of an earlier file stays.
+      delete this.show;
+      const [given] = file.control.files;
+      if (!given) return "";
+      // The server takes no larger text.
+      if (given.size > 65536) throw new Problem("refuse", 413);
+      const { account, name, signed, activity } = await change("/activity/check", { proof: await given.text() });
+      const [title, rest] = changed(activity);
+      const { status, operation } = activity.decision ?? {};
+      // The passkey signed what the card shows. The site says the rest.
+      const nodes = [
+        file,
+        note(t(SIGNED[status] ?? "This site confirms this for the account {name}:", { name })),
+        operation ? card(operation, "card") : el("h2", {}, title),
+        facts(...rest, [t("Account"), account], [t("Identity of the agent"), activity.agent],
+          [t("Saved"), when(signed, EXACT)]),
+      ];
+      this.show = () => nodes;
+      return t("This site signed this proof.");
+    });
+    return [file];
+  }
+}
+
 // The forms of the values: a number in its decimal digits, any string, an IBAN, an HTTPS URL with its host, and the digest and
 // the size of a content.
 const DIGITS = /^(?:0|[1-9][0-9]*)$/;
@@ -1233,6 +1383,6 @@ function exact(value, pattern) {
 
 const elements = {
   "sign-in": SignIn, recovery: Recovery, invitation: Invitation, invite: Invite, account: Account, agents: Agents,
-  pairing: Pairing, cli: Cli, agent: Agent, consent: Consent, approval: Approval,
+  pairing: Pairing, cli: Cli, agent: Agent, consent: Consent, approval: Approval, activity: Activity, proof: Proof,
 };
 for (const [name, element] of Object.entries(elements)) customElements.define(`rsauthnz-${name}`, element);

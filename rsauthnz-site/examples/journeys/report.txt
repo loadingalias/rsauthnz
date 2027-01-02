@@ -15,6 +15,7 @@ pairing: ok
 request of an agent: ok
 consent: ok
 words: ok
+activity: ok
 stop of all agents: ok
 lost answers: ok
 providers: ok
@@ -37,6 +38,35 @@ card: Not given = Note, Fee
 card: Payment, Transfer, each labelled by its own title
 card: This request ends at December 2, 2026 at 2:35:00 PM UTC. The agent wrote each text in quotes.
 card: Approve with a passkey, Deny, Deny with this reason
+file: Denied: Payment, 1,234.56 EUR
+file:
+file: Account: bob
+file: Amount: 1,234.56 EUR
+file: Deposit: 18.446744073709551615 ETH
+file: Messages: 9,007,199,254,740,993 messages
+file: Speed: Instant
+file: Payee: DE89 3704 0044 0532 0130 00
+file: Invoice: https://pay.example.com:8443/invoices/42?x=1
+file: Account: bank:account-1
+file: Settles: December 2, 2026 at 2:30:05 PM UTC
+file: Reference:
+file: > Rent for December
+file: Message:
+file: > Dear Ana,
+file: >
+file: > 	the rent of December.
+file: File: 18,204 bytes that this page does not show, SHA-256 ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad
+file: New text: Blank
+file: Patch: Blank
+file: Not given: Note, Fee
+file: Reason: Not this month.
+file: Agent: Assistant
+file: Browser: Firefox on Linux
+file: Time: December 2, 2026 at 2:30:05 PM UTC
+file:
+file: The site signed only the lines below. Anyone can check this file at /proof.
+file:
+file: The signed lines
 cards: ok
 events of rsauthnz-account: failed, signedout
 events of rsauthnz-agent: approved, denied, reviewed
@@ -45,6 +75,7 @@ events of rsauthnz-approval: approved, denied, failed, reviewed, signedin, signe
 events of rsauthnz-cli: approved, denied, failed, reviewed
 events of rsauthnz-consent: approved, denied, reviewed
 events of rsauthnz-invitation: failed, signedin
+events of rsauthnz-proof: failed
 events of rsauthnz-recovery: failed, signedin
 events of rsauthnz-sign-in: failed, signedin, signedout
 assertion recovery: one repeat after refusal and none after a lost reply: ok

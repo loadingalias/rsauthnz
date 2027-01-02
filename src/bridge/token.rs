@@ -1172,6 +1172,10 @@ impl Bridge {
         let entry = store.read(&entry_key).await.map_err(Failure::Store)?;
         let request = Value::Array(vec![authority.to_cbor(), Value::Bytes(key.as_bytes())]);
         let mut proposal = self.proposal(OperationId::random(random), REUSE, &request, holder, now)?;
+        let named = identity
+            .as_ref()
+            .and_then(|identity| Identity::parse(holder.agent, identity, self.grants.limits));
+        proposal.agent = named.map(|identity| identity.name.into());
         if let Some(read) = read {
             proposal.read(read)?;
         }

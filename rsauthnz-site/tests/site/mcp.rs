@@ -233,7 +233,7 @@ impl Agent {
 }
 
 /// The text value of the member `name` of the JSON `text`.
-fn member<'a>(text: &'a str, name: &str) -> &'a str {
+pub(super) fn member<'a>(text: &'a str, name: &str) -> &'a str {
     let value = text.split_once(&format!(r#""{name}":""#));
     assert!(value.is_some(), "no {name} in {text}");
     value.and_then(|(_, value)| value.split('"').next()).expect("its end")

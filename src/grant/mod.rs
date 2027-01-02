@@ -35,7 +35,7 @@ use core::time::Duration;
 use rscrypto::ChaCha20Rng;
 
 use crate::account::Fresh;
-use crate::agent::{self, Agents};
+use crate::agent::{self, Agents, Identity};
 use crate::authz::{self, Permit, Policy};
 use crate::cbor::{self, Value};
 use crate::crypto;
@@ -766,6 +766,7 @@ impl Grants {
         let action = if revising.record.is_some() { CHANGE } else { ISSUE };
         let mut proposal = self.proposal(OperationId::random(random), principal, action, &revising.key, now)?;
         fresh.gate(&mut proposal)?;
+        proposal.agent = Some(identity.name.into());
         proposal.read(Dependency::Version(self.agents.agent_key(agent), identity.version))?;
         authz::dependencies(&reads).try_for_each(|read| proposal.read(read))?;
         let (grant, plan) = self
@@ -1040,7 +1041,7 @@ impl Grants {
     /// approval requests of that revision. The proposal reads the session, so a revocation from a session that ended
     /// refuses.
     ///
-    /// Cost class: [`Verify`](crate::limits::Class::Verify). One keyed lookup, and its commit.
+    /// Cost class: [`Verify`](crate::limits::Class::Verify). One read of two keys, and its commit.
     ///
     /// # Errors
     ///
@@ -1056,13 +1057,17 @@ impl Grants {
         random: &mut ChaCha20Rng,
     ) -> Result<(Proposal, Plan), Failure<S::Error>> {
         let owner = access.session().account();
-        let key = key(&self.authority, owner, agent);
-        let record = read(store, &key).await?.ok_or(Error::NoGrant)?;
+        let (key, identity_key) = (key(&self.authority, owner, agent), self.agents.agent_key(agent));
+        let read = store.read_keys([&key, &identity_key]).await;
+        let [record, identity] = read.map_err(Failure::Store)?;
+        let record = record.ok_or(Error::NoGrant)?;
         let grant = Grant::parse(&record, self.limits)
             .filter(|grant| grant.agent == *agent && grant.owner == *owner)
             .ok_or(Error::Record)?;
         let actor = Principal::Human(owner.clone());
         let mut proposal = self.proposal(OperationId::random(random), actor, REVOKE, &key, now)?;
+        let identity = identity.and_then(|identity| Identity::parse(agent, &identity, self.limits));
+        proposal.agent = identity.map(|identity| identity.name.into());
         access.gate(&mut proposal)?;
         proposal.end(key, record.version)?;
         proposal.event(Type::GrantRevoked, &[("user", owner), ("application", agent)]);

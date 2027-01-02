@@ -16,6 +16,7 @@ server for HTTP/3, HTTP/2, and HTTP/1.1.
 | `/sign-up/…`, `/sign-in/…`, `/sign-out` | [Passkeys](passkeys.md) |
 | `/session`, `/sessions…` | [Browser sessions](sessions.md) |
 | `/account…`, `/passkeys/…`, `/activity`, `/invitation…` | [Accounts](accounts.md) |
+| `/activity/…` | [Proofs](proofs.md) of what a person decided |
 | `/recovery-code`, `/recover/…` | [Recovery](recovery.md) |
 | `/provider/…` | [Identity providers](provider-sign-in.md) and [their APIs](provider-api.md) |
 | `/agents…`, `/grants…`, `/grant-requests…` | [Agents](agent-enrollment.md) and [grants](grants.md) |
@@ -25,11 +26,11 @@ server for HTTP/3, HTTP/2, and HTTP/1.1.
 | `/backend` | [Your backend in another process](backend.md) |
 | `/access/v1/…`, `/.well-known/authzen-configuration` | [Decisions for another service](authorization.md#decide-for-another-service) |
 | `/ssf/…`, `/.well-known/ssf-configuration` | [Security events](events.md) |
-| `/audit/…` | [Receipts of the audit log](receipts.md) |
+| `/audit/…` | [Receipts of the audit log](receipts.md), and the keys that check them and each [proof](proofs.md) |
 | `/issuer/rotate` | [The rotation of the issuer key](custody.md#rotate-the-issuer-key) |
 
-- **Bodies.** Your framework reads the body first. It must accept 16 KiB. A [backend](backend.md) needs 64 KiB, and a
-  [provider API](provider-api.md) needs 1 MiB.
+- **Bodies.** Your framework reads the body first. It must accept 16 KiB. A [backend](backend.md) and the check of a
+  [proof](proofs.md) need 64 KiB, and a [provider API](provider-api.md) needs 1 MiB.
 - **Proxies.** A proxy must pass `Origin`, `Sec-Fetch-Site`, and the cookies unchanged. The origin of the site comes from your
   builder, never from a request.
 - **Cookies.** Each cookie is a `__Host-` cookie with `Secure`, `HttpOnly`, and `SameSite=Lax`. So a link in an email opens a

@@ -11,6 +11,7 @@ pub mod host;
 mod json;
 pub mod mcp;
 mod pages;
+pub mod proof;
 
 use core::fmt;
 use core::time::Duration;

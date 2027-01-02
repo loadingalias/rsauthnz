@@ -170,8 +170,9 @@ Only `origin` and `name` are necessary. This file has each field:
 - A change serves after the next start. A change of `rules` also stops the access of each agent, until its owner gives it
   again.
 
-A person has two pages. `/` shows what waits for a decision, and what each agent can do alone. `/settings` has the account. A
-link opens each other page: `/join`, `/recover`, `/cli`, `/agent`, `/approve`, or `/oauth/authorize`.
+A person has two pages. `/` shows what waits for a decision, what each agent can do alone, and the last changes. `/settings` has
+the account. A link opens each other page: `/join`, `/recover`, `/cli`, `/agent`, `/approve`, `/oauth/authorize`, or `/proof`,
+which checks a [proof](proofs.md) that a person saved.
 
 ## Serve the site
 

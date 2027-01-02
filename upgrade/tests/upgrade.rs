@@ -166,12 +166,14 @@ impl Person {
 
     /// Uses each credential of the person with no new approval: the session, the passkey, which gives the next session,
     /// the CLI, and the agent with its grant. The application captures the open hold, and the agent takes the next one.
-    /// The next time, another server answers each request.
+    /// The person reads the activity, which has the changes of each server. The next time, another server answers each
+    /// request.
     async fn act(&mut self) {
         self.site.next.store(self.hold, Ordering::SeqCst);
         let session = self.request("GET", "/session", "").await;
         assert_eq!(member(&session, "name"), self.name);
         self.sign_in().await;
+        self.request("GET", "/activity", "").await;
         assert!(self.call().await);
         self.signed("/doc-1").await;
         self.post("/published", self.operation()).await;

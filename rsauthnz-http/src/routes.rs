@@ -30,6 +30,9 @@
 //! | `POST /backend` | CBOR `[credential, proof, call]` of a backend in another process | The answer to the call, in CBOR: the assertion keys, the check of the request of an agent, or the hold of a budget for its operation, its capture, its void, or its lookup. [`Backend`](crate::Backend) is the client. At most [`BACKEND_BYTES_MAX`] bytes. Needs [`Builder::workloads`](rsauthnz::auth::Builder::workloads) |
 //! | `POST /sessions/renew` | `{}` | `{}`, and the cookie of the next identifier when the renewal is due. So two tabs of a browser renew one time |
 //! | `GET /account` | | The members of `GET /session`, `"passkeys":[{"id":…,"name":…,"provider":…,"client":…,"created":…,"used":…,"synced":…,"retired":…}]` with each ID in base64url, the provider of its AAGUID or `null`, the client label and the time of its registration, the day of its last use, whether its provider syncs it, and `retired` for a passkey of a retired algorithm, the first page of `GET /sessions`, and `"retired":[…]`: the name of each primitive that the site retired |
+//! | `GET /activity`, or `GET /activity?after=…` with the `next` of the page before | | `{"activity":[{"key","action","time","client","agent","name","decision"}],"next":…}`: one page of the changes of the access of the account, the newest first ([`Auth::activity`]). `"name"` is the name of the agent at the change. `"decision"` is the answer of the person to an operation of the agent: its `"status"`, `"approved"` or `"denied"`, the `"reason"` of a denial, and the members of an item of `GET /approvals`. Each member after `"time"` can be `null` |
+//! | `POST /activity/proof` | `{"key":…}` | `{"proof":…}`: the text of the proof of this change, which the site signs now ([`Auth::activity_proof`]) |
+//! | `POST /activity/check` | `{"proof":…}`, a text with a proof, of at most [`PROOF_BYTES_MAX`] bytes | `{"account","name","signed","activity"}`: what the site signed ([`proof_json`]). Needs no session |
 //! | `POST /passkeys/add/options` | `{}` | The creation options of another passkey. Needs a fresh user verification. The first passkey of an account needs only a [recent sign-in](rsauthnz::account::Recent) at a provider |
 //! | `POST /passkeys/add/finish` | `credential.toJSON()` | `{}` after the commit of the passkey |
 //! | `POST /passkeys/rename` | `{"id":…,"name":…}` | `{}`: the passkey has the new name |
@@ -102,7 +105,7 @@
 //! | `POST /ssf/poll` | The poll request of RFC 8936 with that secret | `{"sets":{…},"moreAvailable":…}` at once ([`Auth::poll_events`]) |
 //! | `GET /audit/receipt?txn=…` | | The receipt of the commit of a security event, as `application/cbor` ([`Auth::receipt`]), or `204` with `Retry-After` before the first checkpoint that covers it. `&size=…` as below. Needs [`Builder::receipts`](rsauthnz::auth::Builder::receipts) and the secret of an auditor as a bearer token |
 //! | `GET /audit/checkpoint` | | The last checkpoint ([`Auth::checkpoint`]), with that secret. `?size=…`, the number of records of an earlier checkpoint, adds the proof that the log extends it |
-//! | `GET /audit/keys` | | The `COSE_KeySet` of the keys that sign the checkpoints ([`Auth::receipt_keys`]) |
+//! | `GET /audit/keys` | | The `COSE_KeySet` of the keys that sign the checkpoints and the proofs of the activity ([`Auth::receipt_keys`]). Needs only [`Builder::issuer`](rsauthnz::auth::Builder::issuer) |
 //!
 //! Each other path gets `404` with no body. A browser change passes [`Site::check_change`] with at most [`BODY_BYTES_MAX`] bytes.
 //! Back-channel logout needs a signed token and at most [`rsauthnz::oidc::LOGOUT_BYTES_MAX`] bytes. It ignores cookies.
@@ -124,7 +127,7 @@ use std::sync::Arc;
 
 use http::header::{CACHE_CONTROL, HeaderValue, WWW_AUTHENTICATE};
 use http::{HeaderMap, Method, Request, Response, StatusCode, Uri};
-use rsauthnz::account::{self, Account, Activity, Name};
+use rsauthnz::account::{self, Account, Name};
 use rsauthnz::auth::Auth;
 use rsauthnz::auth::issuer::{LEAD_DEFAULT, Rotation};
 use rsauthnz::client::Client;
@@ -138,6 +141,7 @@ use rsauthnz::transition::{Key, Recovery};
 use rscodec::base64::Profile::Url;
 use rscodec::json::{self, Profile::Rfc8259, Slot};
 
+mod activity;
 mod agents;
 mod approvals;
 mod audit;
@@ -147,6 +151,7 @@ mod decisions;
 mod events;
 mod providers;
 
+pub use self::activity::{PROOF_BYTES_MAX, proof_json};
 pub use self::approvals::{DECISION_WAIT_MAX, DECISION_WAITS_MAX};
 pub use self::backend::BACKEND_BYTES_MAX;
 pub use self::decisions::{DECISION_METADATA, EVALUATION, EVALUATIONS, EVALUATIONS_MAX};
@@ -283,6 +288,8 @@ impl<S: Store + Journal + Clone> Routes<S> {
             "/sessions/renew" => boxed(|| self.renew(&request)).await,
             "/account" if get => boxed(|| self.account_page(&request)).await,
             "/activity" if get => boxed(|| self.activity(&request)).await,
+            "/activity/proof" => boxed(|| self.activity_proof(&request)).await,
+            "/activity/check" => boxed(|| self.activity_check(&request)).await,
             "/passkeys/add/options" => boxed(|| self.add_passkey_options(&request)).await,
             "/passkeys/add/finish" => boxed(|| self.add_passkey(&request)).await,
             "/passkeys/rename" => boxed(|| self.rename_passkey(&request)).await,
@@ -467,19 +474,6 @@ impl<S: Store + Journal + Clone> Routes<S> {
         })
     }
 
-    async fn activity<B>(&self, request: &Request<B>) -> Answer {
-        let after = after(request)?;
-        let (access, _) = self.session(request).await?;
-        let page = self.auth.activity(&access, after.as_ref()).await;
-        let (changes, after) = page?;
-        reply(|place| {
-            place.object(|object| {
-                object.member("activity").array(|items| activity(items, &changes))?;
-                next(object, after.as_ref())
-            })
-        })
-    }
-
     async fn revoke<B: AsRef<[u8]>>(&self, request: &Request<B>) -> Answer {
         let [session] = fields(self.site.json_change(request, BODY_BYTES_MAX)?, ["key"])?;
         let session = key(&session)?;
@@ -641,7 +635,7 @@ impl<S: Store + Journal + Clone> Routes<S> {
                     .array(|items| agents::listed(items, &export.agents))?;
                 object
                     .member("activity")
-                    .array(|items| activity(items, &export.activity))?;
+                    .array(|items| activity::activity(items, &export.activity))?;
                 next(object, export.next.as_ref())
             })
         })
@@ -899,23 +893,6 @@ fn sessions(items: &mut json::Array<'_>, sessions: &[Session], access: &Access) 
     Ok(())
 }
 
-/// The items of `changes`: `{"action":…,"time":…,"client":…,"agent":…}`. The last two are null for a change with none.
-fn activity(items: &mut json::Array<'_>, changes: &[Activity]) -> Result<(), json::Error> {
-    for change in changes {
-        items.item().object(|item| {
-            item.member("action").str(&change.action.to_string())?;
-            item.member("time").u64(change.time.as_secs())?;
-            let mut label = |name, label: Option<String>| match label {
-                Some(label) => item.member(name).str(&label),
-                None => item.member(name).null(),
-            };
-            label("client", change.client.map(|client| client.to_string()))?;
-            label("agent", change.agent.as_ref().map(ToString::to_string))
-        })?;
-    }
-    Ok(())
-}
-
 /// The client label of the `User-Agent` field of `request`: [`Client::UNKNOWN`] for no field, or a field that names no
 /// browser and no system of the set.
 fn client<B>(request: &Request<B>) -> Client {
@@ -942,15 +919,20 @@ fn done() -> Response<Vec<u8>> {
     json_reply(b"{}".to_vec())
 }
 
-/// A JSON answer that `value` writes. It writes again into a buffer of twice the size until the answer fits
-/// [`REPLY_BYTES_MAX`]. A route writes it after its commit, so a refused write gives [`Recovery::Lookup`].
+/// A JSON answer that `value` writes ([`written`]).
 pub(crate) fn reply(value: impl Fn(json::Place<'_>) -> Result<(), json::Error>) -> Answer {
+    written(value).map(json_reply)
+}
+
+/// The JSON that `value` writes. It writes again into a buffer of twice the size until the JSON fits [`REPLY_BYTES_MAX`]. A
+/// route writes it after its commit, so a refused write gives [`Recovery::Lookup`].
+fn written(value: impl Fn(json::Place<'_>) -> Result<(), json::Error>) -> Result<Vec<u8>, Problem> {
     let mut out = vec![0; 4 * 1024];
     loop {
         match json::write(&mut out, &value) {
             Ok(len) => {
                 out.truncate(len);
-                return Ok(json_reply(out));
+                return Ok(out);
             }
             Err(error) if error.kind() == json::ErrorKind::Full && out.len() < REPLY_BYTES_MAX => {
                 out = vec![0; 2 * out.len()];

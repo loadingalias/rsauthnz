@@ -171,6 +171,7 @@ guides! {
         let (alice, bob, host): (Principal, Principal, Principal) = any();
     }
     #[cfg(feature = "tokio")] postgresql { let (store_password, journal_password): (String, String) = any(); }
+    proofs { use receipt::Verifier; let (keys, file): (Vec<u8>, String) = any(); }
     provider_api {}
     provider_sign_in {
         use oidc::*;

@@ -244,7 +244,7 @@ impl Keys {
 
     /// Each key that verifies an agent credential or a token, with the end of that trust: the longest lifetime of one
     /// after the start of the next key, or `None` for the newest key.
-    fn unpinned(&self) -> impl Iterator<Item = (&Entry, Option<Duration>)> {
+    pub(super) fn unpinned(&self) -> impl Iterator<Item = (&Entry, Option<Duration>)> {
         let ends = self
             .entries
             .iter()

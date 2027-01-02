@@ -140,7 +140,7 @@ impl<S: Store + Journal + Clone> Routes<S> {
             place.object(|out| {
                 out.member("approvals").array(|items| {
                     let mut pending = instances.iter();
-                    pending.try_for_each(|pending| items.item().object(|out| instance(out, pending)))
+                    pending.try_for_each(|pending| items.item().object(|out| waiting(out, pending)))
                 })?;
                 out.member("requests").array(|items| {
                     let mut pending = requests.iter();
@@ -170,7 +170,7 @@ impl<S: Store + Journal + Clone> Routes<S> {
                 out.member("set").str(&set.text())?;
                 out.member("operations").array(|items| {
                     let mut pending = instances.iter();
-                    pending.try_for_each(|pending| items.item().object(|out| instance(out, pending)))
+                    pending.try_for_each(|pending| items.item().object(|out| waiting(out, pending)))
                 })?;
                 out.member("options").object(|options| {
                     options.member("challenge").base64url(&challenge)?;
@@ -310,17 +310,26 @@ fn preferred_wait(headers: &HeaderMap) -> Duration {
     Duration::from_secs(wait.flatten().unwrap_or(0))
 }
 
-/// The members of a pending instance: `{"instance","agent","audience","permissions","operation","expires"}`, with each
-/// permission as `{"resource","action"}` and the [`card`] of its operation.
-fn instance(out: &mut json::Object<'_>, instance: &Instance) -> Result<(), json::Error> {
-    let request = &instance.request;
-    out.member("instance").str(&instance.id.text())?;
+fn waiting(out: &mut json::Object<'_>, pending: &Instance) -> Result<(), json::Error> {
+    instance(out, &pending.id, &pending.request, pending.expires)
+}
+
+/// The members of the instance `id` of `request` with the end `expires`:
+/// `{"instance","agent","audience","permissions","operation","expires"}`, with each permission as `{"resource","action"}`
+/// and the [`card`] of its operation.
+pub(super) fn instance(
+    out: &mut json::Object<'_>,
+    id: &InstanceId,
+    request: &approval::Request,
+    expires: Duration,
+) -> Result<(), json::Error> {
+    out.member("instance").str(&id.text())?;
     out.member("agent").str(&request.agent.to_string())?;
     out.member("audience").str(&request.audience.to_string())?;
     out.member("permissions")
         .array(|items| named(items, &request.permissions))?;
     out.member("operation").object(|out| card(out, &request.operation))?;
-    out.member("expires").u64(instance.expires.as_secs())
+    out.member("expires").u64(expires.as_secs())
 }
 
 /// The members of a pending grant request: `{"request","agent","name","reason","deadline","expires","permissions"}`.

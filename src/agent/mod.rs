@@ -1633,6 +1633,7 @@ impl Agents {
                 ("change_type", &"update"),
             ],
         );
+        proposal.agent = Some(identity.name.into());
         let plan = Plan {
             replaced: vec![key],
             ..Plan::default()
@@ -1700,6 +1701,7 @@ impl Agents {
             }
         }
         proposal.event(Type::AgentRevoked, &[("user", owner), ("application", agent)]);
+        proposal.agent = Some(identity.name.as_str().into());
         Ok(())
     }
 
@@ -1933,6 +1935,7 @@ impl Agents {
                 ("parent", &parent),
             ],
         );
+        proposal.agent = Some(identity.name.as_str().into());
         grant::enter(
             proposal,
             &self.authority,

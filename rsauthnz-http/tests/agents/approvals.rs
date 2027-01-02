@@ -312,12 +312,21 @@ fn an_owner_finds_each_decision_that_waits_and_only_those() {
         list(&mut alice),
         format!(r#"{{"approvals":[{second},{third}],"requests":[]}}"#)
     );
-    let decisions = [("approval.deny", decided + 1), ("approval.approve", decided)].map(|(action, time)| {
-        format!(r#"{{"action":"rsauthnz:{action}","time":{time},"client":"A browser","agent":"{agent}"}}"#)
-    });
     let activity = site.send(&mut alice, "GET", "/activity", b"").1;
-    let newest = format!(r#"{{"activity":[{},"#, decisions.join(","));
-    assert!(activity.starts_with(&newest), "{activity}");
+    let mut items = activity.split(r#"{"key":""#).skip(1);
+    for (action, time, decision) in [
+        ("deny", decided + 1, "null}"),
+        ("approve", decided, r#"{"status":"approved","instance":"#),
+    ] {
+        let (_, item) = items
+            .next()
+            .and_then(|item| item.split_once(r#"","#))
+            .expect("a change");
+        let expected = format!(
+            r#""action":"rsauthnz:approval.{action}","time":{time},"client":"A browser","agent":"{agent}","name":"build-agent","decision":{decision}"#
+        );
+        assert!(item.starts_with(&expected), "{item}");
+    }
     site.advance(WAIT_DEFAULT.as_secs());
     assert_eq!(list(&mut alice), nothing);
 }

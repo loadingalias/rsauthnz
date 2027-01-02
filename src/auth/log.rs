@@ -169,21 +169,20 @@ impl<S: Store + Journal + Clone> Auth<S> {
         Ok(self.head().await?.extending(&mut self.store(), first).await?)
     }
 
-    /// The keys that sign the checkpoints, as a `COSE_KeySet` for [`Verifier::new`](crate::receipt::Verifier::new): the
-    /// issuer key that signs, the key before it, and the next key of a routine rotation.
+    /// The keys that sign the checkpoints and the proofs, as a `COSE_KeySet` for
+    /// [`Verifier::new`](crate::receipt::Verifier::new): each issuer key that the site trusts. A routine rotation keeps the
+    /// key that it replaces for 365 days. An emergency rotation removes each earlier key.
     ///
     /// Cost class: [`Verify`](crate::limits::Class::Verify). One keyed lookup, and one check of a point for each key.
     ///
     /// # Errors
     ///
-    /// [`Error::Receipt`] with [`receipt::Error::Off`](Refused::Off) for a site that makes no receipts,
-    /// [`Error::Issuer`] for a record with no valid form, and [`Error::Store`] if the read fails.
+    /// [`Error::NoIssuer`] for a site with no issuer key, [`Error::Issuer`] for a record with no valid form, and
+    /// [`Error::Store`] if the read fails.
     pub async fn receipt_keys(&self) -> Result<Vec<u8>, Error<<S as Store>::Error>> {
-        self.receipts()?;
-        let now = self.now();
-        let loaded = self.signing(now).await?;
-        let near = loaded.keys.near(now);
-        let keys = near.map(|(entry, _)| entry.public_key().try_into().map(PublicKey::MlDsa65EcdsaP256));
+        let loaded = self.signing(self.now()).await?;
+        let trusted = loaded.keys.unpinned();
+        let keys = trusted.map(|(entry, _)| entry.public_key().try_into().map(PublicKey::MlDsa65EcdsaP256));
         let keys: Vec<PublicKey<'_>> = keys.collect::<Result<_, _>>().map_err(|_| Error::Issuer)?;
         Ok(cose::key_set(&keys))
     }

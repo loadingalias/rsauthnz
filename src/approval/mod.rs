@@ -61,6 +61,10 @@
 //! instance read it at one version, so one of them commits. Thus a flood of requests stops at two limits, and a denied
 //! agent cannot ask again at once.
 //!
+//! The commit of a decision also keeps it in the [activity](crate::account::Activity) of the owner: the complete request,
+//! and for an approval the signature of the passkey over the set ([`Decision`]). The owner can save each one as a
+//! [`Proof`](crate::receipt::Proof), which another person checks with only the public keys of the site.
+//!
 //! An instance and its approval serve only under the grant revision that they bind, and a grant request only while its
 //! agent does. After the end of an agent, and after a change or the end of a grant, one more commit ends each request
 //! that waits for nothing now, also of a child agent, and frees its slots ([`Approvals::prune`]). The first commit does
@@ -85,10 +89,12 @@ use rscodec::base64::Profile::Url;
 use rscrypto::ChaCha20Rng;
 
 mod ask;
+mod decision;
 mod operation;
 
 use ask::GRANTED_FORM;
 pub use ask::{Ask, Asked, ask_statement};
+pub use decision::{Answer, Decision};
 
 pub use operation::{
     CHOICES_MAX, DECIMALS_MAX, DESCRIPTOR_BYTES_MAX, Declaration, FIELD_NAME_BYTES_MAX, FIELDS_MAX, Field, FieldKind,
@@ -493,12 +499,7 @@ impl Approved {
         else {
             return None;
         };
-        let set = set.iter().map(|digest| match digest {
-            Value::Bytes(digest) => (*digest).try_into().ok(),
-            _ => None,
-        });
-        let set: Box<[[u8; 32]]> = set.collect::<Option<_>>()?;
-        let digest = (*digest).try_into().ok()?;
+        let (set, digest) = (digests(set)?, (*digest).try_into().ok()?);
         ((1..=PENDING_MAX).contains(&set.len()) && set.contains(&digest)).then_some(())?;
         Some(Self {
             instance: Instance::from_cbor(instance)?,
@@ -649,6 +650,15 @@ pub fn digest(
         Value::Bytes(request),
     ]))?;
     Ok(crypto::sha256(&form))
+}
+
+/// The digests of the CBOR values `set`, or `None` for another value.
+fn digests(set: &[Value<'_>]) -> Option<Box<[[u8; 32]]>> {
+    let digests = set.iter().map(|digest| match digest {
+        Value::Bytes(digest) => (*digest).try_into().ok(),
+        _ => None,
+    });
+    digests.collect()
 }
 
 /// The bytes of the form `value`, or [`Error::Form`] if it is not within [`Limits::default`].
@@ -1238,6 +1248,7 @@ impl Approvals {
         let verified = evidence.user_verified();
         verified.ok_or(Error::Passkey(passkey::Error::UserVerification))?;
         let possible_clone = evidence.possible_clone();
+        let signature = asserted.signature(assertion, limits)?;
         (*asserted.account() == owner).ok_or(Error::Owner)?;
         let identity_key = self.grants.agents.agent_key(&agent);
         let grant_key = grant::key(authority, &owner, &agent);
@@ -1326,6 +1337,15 @@ impl Approvals {
         .try_for_each(|read| proposal.read(read))?;
         asserted.propose(rp, &mut proposal, driver)?;
         proposal.until(grant.deadline);
+        proposal.agent = Some(current.name.into());
+        let decisions = receipts.iter().map(|Approved { instance, set, .. }| {
+            let (set, signature) = (set.clone(), signature.clone());
+            (
+                instance.id,
+                Some(Decision::new(instance, Answer::Approved { set, signature })),
+            )
+        });
+        proposal.decided = decisions.collect();
         let end = time.saturating_add(APPROVAL_LIFETIME);
         for ((instance, version, _), receipt) in approved.iter().zip(&receipts) {
             let data = receipt.record()?;
@@ -1346,7 +1366,7 @@ impl Approvals {
     /// the owner and the denied instances, with the action `rsauthnz:approval.deny`. No audit and no event has the reason.
     ///
     /// Cost class: [`Verify`](crate::limits::Class::Verify). The text check of the reason, one keyed read of each
-    /// instance, at most [`PENDING_MAX`], one keyed read of the cool-down record, and the commit.
+    /// instance, at most [`PENDING_MAX`], one read of two keys, and the commit.
     ///
     /// # Errors
     ///
@@ -1385,8 +1405,10 @@ impl Approvals {
         let holders = || held.iter().map(|(placed, _)| placed.holder());
         holders().all(|holder| holder.owner == owner).ok_or(Error::Owner)?;
         holders().all(|holder| holder.agent == agent).ok_or(Error::Set)?;
-        let cool_key = self.cool_down_key(agent);
-        let cooling = store.read(&cool_key).await.map_err(Failure::Store)?;
+        let (cool_key, identity_key) = (self.cool_down_key(agent), self.grants.agents.agent_key(agent));
+        let read = store.read_keys([&cool_key, &identity_key]).await;
+        let [cooling, identity] = read.map_err(Failure::Store)?;
+        let identity = identity.and_then(|identity| Identity::parse(agent, &identity, self.grants.limits));
         let audit = Audit::of(Principal::Human(owner.clone()), DENY_ACTION, now);
         let value = Value::Array(holders().map(|holder| Value::Bytes(holder.id.as_bytes())).collect());
         let mut proposal = Proposal::new(OperationId::random(random), audit, &value, self.grants.limits)?;
@@ -1398,6 +1420,15 @@ impl Approvals {
             Value::Unsigned(until.as_secs()),
         ]);
         proposal.write(cool_key, previous, self.next(previous, &cool)?, Some(until), cool)?;
+        proposal.agent = identity.map(|identity| identity.name.into());
+        let decisions = held.iter().map(|(placed, _)| {
+            let decision = match placed {
+                Placed::Pending(instance) => Some(Decision::new(instance, Answer::Denied(reason.map(Into::into)))),
+                Placed::Asked(_) => None,
+            };
+            (*placed.holder().id, decision)
+        });
+        proposal.decided = decisions.collect();
         for (holder, (_, version)) in holders().zip(&held) {
             let mut denied = vec![Value::Text(DENIED_FORM), Value::Bytes(holder.id.as_bytes())];
             denied.extend(reason.map(Value::Text));

@@ -140,6 +140,17 @@ fn member<'a>(json: &'a str, name: &str) -> &'a str {
     rest.split_once('"').expect("the end of the member").0
 }
 
+/// Each change of an agent in the activity `json`, as its action and the name of the agent, in the order of that text.
+fn agent_changes(json: &str) -> Vec<String> {
+    let items = json.split(r#"{"key":""#).skip(1);
+    let items = items.filter(|item| !item.contains(r#""agent":null"#));
+    let mut changes: Vec<_> = items
+        .map(|item| format!("{} of {}", member(item, "action"), member(item, "name")))
+        .collect();
+    changes.sort_unstable();
+    changes
+}
+
 /// The value of the parameter `name` of the query of the address `location`.
 fn parameter<'a>(location: &'a str, name: &str) -> &'a str {
     let (_, query) = location.split_once('?').expect("a query");
@@ -1256,7 +1267,7 @@ fn a_retirement_through_auth_signs_out_the_sessions_of_its_algorithm() {
 
 /// Contract: an OAuth client that the owner approves on the consent page gets a token that the site checks. The
 /// metadata names the site, a second use of the code refuses and revokes the grant, and the next token request of the
-/// client refuses.
+/// client refuses. The activity of the owner names the client in each of these changes.
 #[test]
 fn an_oauth_client_that_its_owner_approves_calls_the_site_until_a_second_use_of_its_code() {
     let site = Site::new("bridge");
@@ -1344,6 +1355,10 @@ fn an_oauth_client_that_its_owner_approves_calls_the_site_until_a_second_use_of_
         refused,
         "the grant changed after the token"
     );
+    let (_, activity) = site.send(&mut browser, "GET", "/activity", b"");
+    let changes =
+        ["approve", "approve", "approve", "reuse"].map(|action| format!("rsauthnz:bridge.{action} of An MCP client"));
+    assert_eq!(agent_changes(&activity), changes);
 }
 
 /// Contract: a code exchange, or the revocation after a second use of a code or of a refresh token, that a crash of the
@@ -1801,3 +1816,8 @@ fn the_fetch_over_the_limit_gets_503_and_a_dropped_request_frees_its_place() {
     );
     assert_eq!(host.fetches(), DOCUMENT_FETCHES_MAX + 1);
 }
+
+// `cfg(test)` marks the helpers of the proof tests as test code for Clippy.
+#[cfg(test)]
+#[path = "agents/proofs.rs"]
+mod proofs;

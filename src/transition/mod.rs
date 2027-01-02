@@ -56,7 +56,7 @@ use core::time::Duration;
 
 use rscrypto::{ChaCha20Rng, SecretVec};
 
-use crate::approval::Waiting;
+use crate::approval::{Decision, InstanceId, Waiting};
 use crate::cbor::{self, Value};
 use crate::client::Client;
 use crate::crypto;
@@ -511,6 +511,10 @@ pub struct Proposal {
     /// The browser of the session of the person who acts, for the activity of the account
     /// ([`Activity`](crate::account::Activity)).
     pub(crate) client: Option<Client>,
+    /// The name of the agent that the change concerns, for the same activity: its identity ends with it.
+    pub(crate) agent: Option<Box<str>>,
+    /// Each request of the agent that its owner decided, for the same activity. `None` for a request for a grant.
+    pub(crate) decided: Box<[(InstanceId, Option<Decision>)]>,
     /// The record of the short secret that authenticated the agent of [`Audit::actor`], which the audit record names.
     pub(crate) secret: Option<Key>,
     intents: Vec<Intent>,
@@ -559,6 +563,8 @@ impl Proposal {
             earlier: Vec::new(),
             events: Vec::new(),
             client: None,
+            agent: None,
+            decided: Box::default(),
             secret: None,
             intents: Vec::new(),
             artifact: None,
@@ -773,7 +779,7 @@ impl Proposal {
 
     /// The proposal that a restore commits again for an in-doubt consumption: the operation of the consumption entry,
     /// with its request binding, so that the outcome record answers the request of the first attempt.
-    pub(crate) const fn again(operation: Operation, audit: Audit, limits: Limits) -> Self {
+    pub(crate) fn again(operation: Operation, audit: Audit, limits: Limits) -> Self {
         Self {
             operation,
             audit,
@@ -785,6 +791,8 @@ impl Proposal {
             earlier: Vec::new(),
             events: Vec::new(),
             client: None,
+            agent: None,
+            decided: Box::default(),
             secret: None,
             intents: Vec::new(),
             artifact: None,

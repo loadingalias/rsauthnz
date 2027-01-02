@@ -470,6 +470,7 @@ impl ClientAgent {
     ) -> Result<(), transition::Error> {
         match self {
             Self::Live(identity, version) => {
+                proposal.agent = Some(identity.name.as_str().into());
                 proposal.read(Dependency::Version(agents.agent_key(&identity.agent), version.clone()))?;
                 let anchor_key = agents.anchor_key(&identity.owner);
                 proposal.read(Dependency::Version(anchor_key, anchor.version().clone()))
