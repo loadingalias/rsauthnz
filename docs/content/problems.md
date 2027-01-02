@@ -24,7 +24,13 @@ The agent gives `page` to its owner, and sends the same operation again after th
 ## approval-denied
 
 The owner denied an approval of the agent. After the denial itself, the recovery is `refuse`: the agent stops the
-operation. During the cool-down after a denial, the recovery is `restart`: the agent can ask again after it ends.
+operation. If the owner gave a reason, the member `reason` has their text. During the cool-down after a denial, the recovery is
+`restart`: the agent can ask again after it ends.
+
+## approvals-full
+
+Too many requests of the agent, or of its owner, wait for the owner. The recovery is `restart`. The agent sends the operation
+again after one of them ends ([When a request refuses](operation-approval.md#when-a-request-refuses)).
 
 ## budget-spent
 

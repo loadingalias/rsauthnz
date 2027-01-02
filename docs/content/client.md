@@ -14,7 +14,7 @@ let custody = FileCustody::open(&directory, Isolation::User)?;
 let mut random = rsauthnz::random::system();
 let key = custody.enroll(KeyId::random(&mut random), Algorithm::default(), &mut random).await?;
 
-let http = reqwest::Client::builder().timeout(Duration::from_secs(10)).build()?;
+let http = reqwest::Client::builder().timeout(Duration::from_secs(60)).build()?;
 let send = move |request: Request<Vec<u8>>| {
     let http = http.clone();
     async move {
@@ -30,7 +30,8 @@ let client = Client::new("https://app.example", Arc::new(custody), key, clock, r
 ```
 
 - Save `key.id()` and `key.public_key()`. At the next start, `Handle::new` gives `key` again.
-- `send` gives `None` when no complete answer came. It must send each request one time.
+- `send` gives `None` when no complete answer came. It must send each request one time. A request that waits for an approval
+  has its answer after at most 50 seconds.
 - `clock` is the clock of the [quickstart](quickstart.md#the-server).
 
 ## Enroll an agent
@@ -64,6 +65,25 @@ Sign just before you send, and send the request once. The client gets a new cred
 
 Other sites can recognize the agent by [another signature](agent-enrollment.md#sign-requests-to-other-sites). For a program that
 cannot sign, `client.short_secret` gives a [short secret](short-secret.md).
+
+## Wait for an approval
+
+Some operations [need an approval](operation-approval.md) of the owner. The site then refuses the operation, and its answer names
+the approval page:
+
+```rust
+if let Some(waiting) = Problem::of(&response).as_ref().and_then(Problem::waiting) {
+    println!("Approve this on {}", waiting.page);
+    let decision = loop {
+        match client.approval_status(&waiting.instance).await? {
+            Status::Pending => sleep(Duration::from_secs(1)).await,
+            decision => break decision,
+        }
+    };
+}
+```
+
+After `Status::Approved`, sign and send the operation again. `Status::Denied` has the reason of the owner, if they gave one.
 
 ## Connect a CLI
 

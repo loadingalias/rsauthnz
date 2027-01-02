@@ -286,7 +286,7 @@ impl Stage {
         site.commit_rules(&auth).await?;
         // A new store takes no signed request in its first 32 seconds.
         clock.1.store(60, Ordering::SeqCst);
-        let routes = Routes::new(auth)?;
+        let routes = Routes::new(auth)?.with_timer(tokio::time::sleep);
         Ok(Self {
             origin,
             address,

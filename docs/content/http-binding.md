@@ -34,6 +34,9 @@ server for HTTP/3, HTTP/2, and HTTP/1.1.
   builder, never from a request.
 - **Cookies.** Each cookie is a `__Host-` cookie with `Secure`, `HttpOnly`, and `SameSite=Lax`. So a link in an email opens a
   signed-in page. For `SameSite=Strict`, give `routes.with_site(…)` a [`Site`](../../rsauthnz-http/src/lib.rs) with it.
+- **Open requests.** With `routes.with_timer(tokio::time::sleep)`, an agent waits for
+  [the decision of its owner](operation-approval.md#when-the-operation-needs-an-approval) in one request of at most 50 seconds.
+  Let each proxy keep a request open for 60 seconds.
 - **Caches.** Each response has `Cache-Control: no-store`, with two exceptions. A cache can keep the
   [public key of an agent](agent-enrollment.md#sign-requests-to-other-sites) for 60 seconds. A browser keeps each script, and
   asks at each load whether it changed (`ETag`).

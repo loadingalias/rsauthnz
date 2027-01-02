@@ -167,11 +167,16 @@ impl Person {
         }
     }
 
-    /// Approves the operation of the page of the answer `asked`, and gives the review that the page shows.
-    fn approve(&self, asked: &str) -> String {
+    /// The review that the page of the answer `asked` shows.
+    fn review(&self, asked: &str) -> String {
         let (_, instance) = asked.split_once("/approve?").expect("a page");
         let query = instance.split(['"', '\\']).next().expect("its end");
-        let review = self.post("/approvals/review", format!(r#"{{"query":"?{query}"}}"#).as_bytes());
+        self.post("/approvals/review", format!(r#"{{"query":"?{query}"}}"#).as_bytes())
+    }
+
+    /// Approves the operation of the page of the answer `asked`, and gives its review.
+    fn approve(&self, asked: &str) -> String {
+        let review = self.review(asked);
         let mut challenge = [0; 64];
         let challenge = Url
             .decode(member(&review, "challenge").as_bytes(), &mut challenge)
@@ -528,6 +533,52 @@ fn the_tool_of_dev_asks_for_an_approval_and_has_one_record() {
     assert!(agents.contains(r#""sum":4900"#), "{agents}");
     let over = silent.call("place_order", r#"{"article":"cup","price":1.01}"#, "");
     assert!(over.contains("over the budget"), "{over}");
+}
+
+/// Contract: a person has the time that the type of the operation gives them. After its last turn, a call gives its model the
+/// address of the request, and the next call after the approval runs. A denial ends a call that waits, with the reason of the
+/// person. Then the agent can ask for nothing for some minutes.
+#[test]
+fn a_late_approval_serves_the_next_call_and_a_denial_gives_its_reason() {
+    let directory = scratch("late");
+    let title = r#""title": "Order","#;
+    write(
+        &directory,
+        &EXAMPLE.replacen(title, &format!(r#"{title} "wait": "30m","#), 1),
+    );
+    let program = Program::dev(&directory, Some("site.jsonc"), port());
+    let person = Person::new(program.browser.port);
+    let agent = person.connect(
+        "shop:order.place",
+        r#"[{"resource":"shop:orders","action":"shop:order.place","budget":{"unit":"iso4217:EUR","limit":9000,"threshold":2000}}]"#,
+    );
+    let shoes = r#"{"article":"shoes","price":24}"#;
+    let asked = agent.call("place_order", shoes, "");
+    let last = answered(&asked).replacen(".0\"", ".6\"", 1);
+    let told = agent.call("place_order", shoes, &last);
+    assert!(told.contains(r#""isError":true"#), "{told}");
+    let review = person.approve(&told);
+    let (_, expires) = review.split_once(r#""expires":"#).expect("an end");
+    let expires = expires.split(',').next().and_then(|expires| expires.parse().ok());
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).expect("a time").as_secs();
+    assert!(expires.is_some_and(|expires: u64| expires > now + 25 * 60), "{review}");
+    let done = agent.call("place_order", shoes, "");
+    assert!(done.contains("Order: done."), "{done}");
+
+    let boots = r#"{"article":"boots","price":25}"#;
+    let asked = agent.call("place_order", boots, "");
+    let waiting = {
+        let (agent, state) = (agent.clone(), answered(&asked));
+        thread::spawn(move || agent.call("place_order", boots, &state))
+    };
+    let set = member(&person.review(&asked), "set").to_owned();
+    let denial = format!(r#"{{"set":"{set}","reason":"I have boots."}}"#);
+    person.post("/approvals/deny", denial.as_bytes());
+    for denied in [waiting.join().expect("an answer"), agent.call("place_order", boots, "")] {
+        assert!(denied.contains("Nothing ran. They say: “I have boots.”"), "{denied}");
+    }
+    let early = agent.call("place_order", shoes, "");
+    assert!(early.contains("again in some minutes"), "{early}");
 }
 
 /// Contract: a client selects its revision, corrects its request, and starts its sign-in from the answers of the specification

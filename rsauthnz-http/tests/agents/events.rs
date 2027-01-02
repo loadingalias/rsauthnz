@@ -546,8 +546,10 @@ fn a_change_of_the_policy_and_of_a_relation_gives_its_event() {
 
 /// Contract: each operation that waits for the approval of its owner gives one event, and so does each grant request, also
 /// after a second send. A receiver that polls and a receiver of pushed events each get it. It holds the identity, the end,
-/// and the address of the approval page of the site, and no nonce, challenge, value, or reason. The address approves
-/// nothing: in the session of the owner, another passkey refuses, and the passkey of the owner approves.
+/// the title of the operation, and the address of the approval page of the site, and no nonce, challenge, value, or reason.
+/// The address approves nothing: in the session of the owner, another passkey refuses, and the passkey of the owner
+/// approves. An approval, a denial, and the end of the grant each give one event with their outcome, so a notice can go
+/// away. It has no reason of a denial, and only a decision of the owner is in their activity.
 #[test]
 fn a_request_that_waits_gives_one_event_whose_page_needs_the_passkey_of_the_owner() {
     let sent = Arc::new(Mutex::new(Vec::new()));
@@ -603,7 +605,10 @@ fn a_request_that_waits_gives_one_event_whose_page_needs_the_passkey_of_the_owne
     .map(|([id, page], name, end, kind, action)| {
         let end = end.to_string();
         assert_eq!(page, format!("{ORIGIN}/agents/decide?{name}={id}"));
-        let members = [(name, id), ("page", page), ("expires", &end)];
+        let mut members = vec![(name, id), ("page", page), ("expires", &end)];
+        if name == "instance" {
+            members.insert(2, ("title", "Publish"));
+        }
         claims(&(&subject, kind, &members, &format!("rsauthnz:{action}")), time)
     });
     assert_eq!(polls.next(&site), expected);
@@ -611,9 +616,14 @@ fn a_request_that_waits_gives_one_event_whose_page_needs_the_passkey_of_the_owne
         ready(site.routes.auth().push_events("https://es256.example")),
         Ok(false)
     );
-    let sent = sent.lock().expect("a lock");
-    let sent = sent.iter().map(|token| pushed.claims(&site, &jti(token), token));
-    assert_eq!(sent.collect::<Vec<_>>(), expected);
+    let sent: Vec<_> = {
+        let sent = sent.lock().expect("a lock");
+        let claims = sent.iter().map(|token| pushed.claims(&site, &jti(token), token));
+        claims.collect()
+    };
+    assert_eq!(sent, expected);
+    let waiting = site.ask(&key, &credential, "8", 0, 3);
+    assert_eq!(polls.next(&site).len(), 1);
 
     let (_, query) = member(&expected[0], "page").split_once('?').expect("a query");
     let review = format!(r#"{{"query":"?{query}"}}"#);
@@ -624,6 +634,32 @@ fn a_request_that_waits_gives_one_event_whose_page_needs_the_passkey_of_the_owne
     assert_ne!(refused, StatusCode::OK, "another passkey approves nothing");
     let approved = format!(r#"{{"instances":["{instance}"]}}"#);
     assert_eq!(site.post(&mut alice, &approve, &by(&passkey)), approved);
+
+    let request = member(&requested, "request");
+    let denial = format!(r#"{{"request":"{request}","reason":"Ask Bob."}}"#);
+    site.post(&mut alice, "/grant-requests/deny", denial.as_bytes());
+    site.revoke(
+        &mut alice,
+        "/grants/revoke",
+        format!(r#"{{"agent":"{agent}"}}"#).as_bytes(),
+    );
+    let waiting = waiting.instance.text();
+    let expected = [
+        ("instance", &*instance, "approved", "approve"),
+        ("request", request, "denied", "deny"),
+        ("instance", &*waiting, "ended", "end"),
+    ]
+    .map(|(name, id, outcome, action)| {
+        let members = [(name, id), ("outcome", outcome)];
+        let action = format!("rsauthnz:approval.{action}");
+        claims(&(&subject, "approval-ended-1", &members, &action), time)
+    });
+    let mut ended = polls.next(&site);
+    ended.retain(|event| event.contains("approval-ended-1"));
+    assert_eq!(ended, expected);
+    let (_, activity) = site.send(&mut alice, "GET", "/activity", b"");
+    let decided = ["approval.approve", "approval.deny", "approval.end"].map(|action| activity.contains(action));
+    assert_eq!(decided, [true, true, false], "{activity}");
 }
 
 /// Contract: an event with no answer comes again with its identifier, from each server of the site. An answer to a later

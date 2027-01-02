@@ -142,11 +142,13 @@ An enrolled agent can ask for its first grant, for more access, or for more time
 
    A page of your own sends `{"request":"…"}` with `change` to `/grant-requests/review`, and then to `/grant-requests/approve` or
    `/grant-requests/deny`. For less access, it adds `deadline` and `permissions` to the approval.
-5. The agent reads `{"status":"pending"}`, `"granted"`, or `"denied"` from `POST /grant-requests/status` with
-   `{"request":"…"}`. After `granted`, it gets a credential.
+5. The agent sends `{"request":"…"}` to `POST /grant-requests/status`, and waits for the decision
+   [as for an operation](operation-approval.md#when-the-operation-needs-an-approval). After `{"status":"granted"}`, it gets a
+   credential.
 
-A request ends after 24 hours, or with its agent. After a denial, each new request of the agent refuses for 5 minutes. Grant
-requests and [operation approvals](operation-approval.md) share these limits, so an agent cannot fill the page of its owner.
+A request ends after 24 hours, at the `deadline` that it asks for, or with its agent. After a denial, each new request of the
+agent refuses for 5 minutes. Grant requests and [operation approvals](operation-approval.md#when-a-request-refuses) share these
+limits, so an agent cannot fill the page of its owner.
 
 ## Let an agent enroll child agents
 

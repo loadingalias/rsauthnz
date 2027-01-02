@@ -20,8 +20,8 @@ use rsasync::clock::PhysicalClock;
 #[cfg(not(target_os = "linux"))]
 const STATED_BOUND: Duration = Duration::from_secs(1);
 
-/// The longest wait for one answer of the bank.
-const ANSWER_TIMEOUT: Duration = Duration::from_secs(10);
+/// The longest wait for one answer of the bank. A request for the status of an approval stays open for 50 seconds.
+const ANSWER_TIMEOUT: Duration = Duration::from_secs(60);
 
 const USAGE: &str = "Use: payment-agent pair, with the pairing code on standard input, or payment-agent pay AMOUNT PAYEE, with AMOUNT in euros.";
 
@@ -79,7 +79,7 @@ async fn main() -> Result<(), Error> {
             let mut answer = agent.pay(&payment).await?;
             if let Answer::Asked(asked) = &answer {
                 println!("The payment is over the threshold. Approve it on {}", asked.page);
-                agent.wait(&asked.instance).await?;
+                agent.wait(asked).await?;
                 answer = agent.pay(&payment).await?;
             }
             match answer {

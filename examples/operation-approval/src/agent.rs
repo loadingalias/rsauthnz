@@ -1,6 +1,6 @@
 //! The payment agent: it pairs with a code of its owner and sends payments. For a payment over the threshold of its
 //! budget, the bank asks the owner for an approval, and the agent waits for it and sends the payment again. Its key
-//! stays in file custody, and each request to the bank carries an HTTP message signature with its credential.
+//! stays in file custody, and each payment carries an HTTP message signature with its credential.
 
 #[path = "../../shared/native.rs"]
 mod native;
@@ -10,17 +10,18 @@ use core::time::Duration;
 use std::path::Path;
 
 use http::{Request, StatusCode, header};
-use rsauthnz::approval::{InstanceId, LIFETIME_MAX, Waiting};
+use rsauthnz::approval::{Status, WAIT_MAX, Waiting};
 use rsauthnz::id::{Agent as AgentId, Id};
-use rsauthnz_http::Problem;
+use rsauthnz::transition::Recovery;
 use rsauthnz_http::client::Client;
+use rsauthnz_http::{Problem, ProblemKind};
 use rscodec::json;
 
-use super::{Clock, Error, ORIGIN, PAYMENTS, Payment, strings};
+use super::{Clock, Error, ORIGIN, PAYMENTS, Payment};
 pub use native::Connection;
 
-/// The time between two reads of the status of an approval.
-const POLL_INTERVAL: Duration = Duration::from_secs(2);
+/// The pause between two requests for the status of an approval. The bank keeps each one open until the decision.
+const PAUSE: Duration = Duration::from_secs(1);
 
 /// The name of the file of the identity of the agent in the directory of the agent.
 const AGENT_FILE: &str = "agent";
@@ -96,23 +97,25 @@ impl Agent {
         Ok(Self { id, client, connection })
     }
 
-    /// Waits until the owner approves the instance `instance`, for at most the lifetime of an instance.
+    /// Waits until the owner approves the payment that `waiting` names.
     ///
     /// # Errors
     ///
-    /// An instance that the owner denied, an instance that ended with no approval, and the errors of the bank.
-    pub async fn wait(&self, instance: &InstanceId) -> Result<(), Error> {
-        let polls = LIFETIME_MAX.as_secs() / POLL_INTERVAL.as_secs() + 1;
-        for _ in 0..polls {
-            let body = object(&[("instance", &instance.text())])?;
-            let answer = self.connection.send(json_request("/approvals/status", body)?).await?;
-            (answer.status() == StatusCode::OK).ok_or("the approval ended: ask again")?;
-            let [state] = strings(answer.body(), ["status"]).ok_or("the answer has no status")?;
-            match &*state {
-                "approved" => return Ok(()),
-                "denied" => return Err("the owner denied the payment".into()),
-                _ => tokio::time::sleep(POLL_INTERVAL).await,
+    /// A payment that the owner denied, with their reason, and a payment that waited until its end.
+    pub async fn wait(&self, waiting: &Waiting) -> Result<(), Error> {
+        for _ in 0..WAIT_MAX.as_secs() {
+            match self.client.approval_status(&waiting.instance).await {
+                Ok(Status::Approved) => return Ok(()),
+                Ok(Status::Denied(None)) => return Err("the owner denied the payment".into()),
+                Ok(Status::Denied(Some(reason))) => {
+                    return Err(format!("the owner denied the payment: {reason}").into());
+                }
+                Ok(Status::Pending) => {}
+                // The bank gave no answer.
+                Err(problem) if problem.kind() == ProblemKind::Recovery(Recovery::Wait) => {}
+                Err(_) => break,
             }
+            tokio::time::sleep(PAUSE).await;
         }
         Err("the owner did not approve in time".into())
     }

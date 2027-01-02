@@ -45,6 +45,7 @@ use std::time::Instant;
 use http::header::{CONTENT_TYPE, HeaderValue};
 use http::{Request, Response, StatusCode};
 use rsauthnz::agent::DeviceCode;
+use rsauthnz::approval::{InstanceId, Status};
 use rsauthnz::cbor::{self, Value};
 use rsauthnz::cli::{Call, Challenge};
 use rsauthnz::credential::{self, Serial};
@@ -59,7 +60,9 @@ use rsauthnz::{auth, grant, httpsig};
 use rscodec::json;
 use rscrypto::{ChaCha20Rng, SecretString};
 
-use crate::routes::{ANSWER, BODY_BYTES_MAX, WEB_KEYS, base64url, fields_within, invalid, refuse, timed};
+use crate::routes::{
+    ANSWER, BODY_BYTES_MAX, WEB_KEYS, base64url, fields_within, invalid, optional_fields, refuse, timed,
+};
 use crate::{Problem, ProblemKind, SignedBody, sign_request};
 
 /// The path of the address of a [`Listener`].
@@ -356,6 +359,30 @@ impl Client {
             &mut random,
         );
         Ok(signed.await?)
+    }
+
+    /// The status of the operation `id` that waits for the owner of the agent ([`Problem::waiting`]): the decision, or
+    /// [`Status::Pending`] after at most [`DECISION_WAIT_MAX`](crate::routes::DECISION_WAIT_MAX). So the HTTP client of the
+    /// program must wait longer than that for an answer. Ask again after [`Status::Pending`], with a pause of one second.
+    /// After [`Status::Approved`], sign and send the operation again.
+    ///
+    /// Cost class: [`External`](rsauthnz::limits::Class::External). One request.
+    ///
+    /// # Errors
+    ///
+    /// The refusal of the site, such as for a request that ended, and [`Recovery::Wait`] for no answer.
+    pub async fn approval_status(&self, id: &InstanceId) -> Result<Status, Problem> {
+        let mut request = self.request("/approvals/status", &[("instance", Member::Text(&id.text()))])?;
+        let wait = HeaderValue::from_static("wait=50");
+        request.headers_mut().insert("prefer", wait);
+        let answer = self.answer(request, AGAIN).await?;
+        let [status, reason] = optional_fields(answer.body(), &ANSWER, ["status", "reason"])?;
+        match status.as_deref() {
+            Some("pending") => Ok(Status::Pending),
+            Some("approved") => Ok(Status::Approved),
+            Some("denied") => Ok(Status::Denied(reason.map(Into::into))),
+            _ => Err(refuse()),
+        }
     }
 
     /// A short secret of `agent` for `permissions`, each a resource and an action, with its end, for a program that

@@ -16,7 +16,7 @@ use rsauthnz::oidc::FetchError;
 use rsauthnz::random::system;
 use rsauthnz::store::{Journal, Store};
 use rsauthnz::transition::{Cause, OperationId, Recovery};
-use rsauthnz_http::routes::BACKEND_BYTES_MAX;
+use rsauthnz_http::routes::{BACKEND_BYTES_MAX, DECISION_WAIT_MAX};
 use rsauthnz_http::{Problem, ProblemKind, Routes, json, machine_json};
 use rsauthnz_rsnetwork::fetch::Fetch;
 use rscodec::base64::Profile::Url;
@@ -24,7 +24,7 @@ use rscodec::json::Limits;
 use rscrypto::Sha256;
 use rsnetwork_tokio::client::Dialer;
 use tokio::sync::{Mutex, Semaphore};
-use tokio::time::{Instant, sleep, timeout};
+use tokio::time::{Instant, timeout};
 
 use crate::config::{Error, Field, Object};
 use crate::json::{Node, object};
@@ -45,18 +45,15 @@ const LISTING: Duration = Duration::from_secs(10);
 /// The most parts of the list of a server.
 const PARTS_MAX: usize = 16;
 
-/// Clients end a request after one minute. So a call waits for its person in turns of this time, and the minute of the server
-/// starts with the next turn.
-const TURN: Duration = Duration::from_secs(45);
+/// The turns in which a call waits for its person: 5 minutes. Clients end a request after one minute, so each turn is a request
+/// of [`DECISION_WAIT_MAX`]. The approval can come later than the last one.
+const TURNS: u8 = 6;
 
-/// The time between two looks at an approval that waits.
-const POLL: Duration = Duration::from_secs(1);
+/// After a longer wait, a call with its approval takes one more turn. So its server has the minute of a new request.
+const SHORT: Duration = Duration::from_secs(5);
 
 /// The time of a server for its answer to a call.
 const ANSWER: Duration = Duration::from_secs(50);
-
-/// The calls that wait for a person at one time. Each one holds its body of at most 64 KiB.
-const WAITING_MAX: usize = 1024;
 
 /// The calls on their way to a server at one time. Each one has a connection of [`Fetch`], and some are left for the lists.
 const CALLS_MAX: usize = 240;
@@ -650,7 +647,6 @@ pub struct Endpoint {
     /// The list of each server, with the time at which the site reads it again.
     lists: Vec<Mutex<(Instant, Arc<List>)>>,
     log: Box<dyn Fn(fmt::Arguments<'_>) + Send + Sync>,
-    waiting: Semaphore,
     calls: Semaphore,
 }
 
@@ -689,7 +685,6 @@ impl Site {
                 .map(|_| Mutex::new((Instant::now(), Arc::default())))
                 .collect(),
             log: Box::new(log),
-            waiting: Semaphore::new(WAITING_MAX),
             calls: Semaphore::new(CALLS_MAX),
         })
     }
@@ -931,7 +926,8 @@ impl Endpoint {
                 if matches!(action, Some("decline" | "cancel")) {
                     return Err(Stop::failed("The person did not open the approval page. Nothing ran."));
                 }
-                self.decided(routes, state.text().unwrap_or_default()).await?
+                let title = tool.operation.title();
+                self.decided(routes, state.text().unwrap_or_default(), title).await?
             }
         };
         if self.definition(tool).await.is_none() {
@@ -993,34 +989,48 @@ impl Endpoint {
         }
     }
 
-    /// Waits until the owner decided on the instance of `state`, for [`TURN`] at most, and gives the identity of its operation.
-    /// That is `state` itself, so each copy of a call with one approval is one operation.
-    async fn decided<S: Store + Journal + Clone>(&self, routes: &Routes<S>, state: &str) -> Result<OperationId, Stop> {
-        let instance = state.split_once('.').map(|(instance, _)| InstanceId::parse(instance));
-        let (Some(Ok(instance)), Ok(id)) = (instance, OperationId::new(state.as_bytes())) else {
+    /// Waits for one turn until the owner decides on the operation `title` of `state`, and gives its identity: `state` with no
+    /// number of the turn. So each copy of a call with one approval is one operation.
+    async fn decided<S: Store + Journal + Clone>(
+        &self,
+        routes: &Routes<S>,
+        state: &str,
+        title: &str,
+    ) -> Result<OperationId, Stop> {
+        let (operation, turn) = state.rsplit_once('.').unwrap_or_default();
+        let instance = InstanceId::parse(operation.split_once('.').unwrap_or_default().0);
+        let (Ok(instance), Ok(turn), Ok(id)) = (instance, turn.parse(), OperationId::new(operation.as_bytes())) else {
             return Err(Stop::invalid(INVALID_PARAMS, "`requestState` is not one of this site"));
         };
-        let Ok(_place) = self.waiting.try_acquire() else {
-            return Err(Stop::failed(BUSY));
+        let wait = if turn < TURNS {
+            DECISION_WAIT_MAX
+        } else {
+            Duration::ZERO
+        };
+        // The client calls again at once.
+        let again = |turn: u8| {
+            let state = format!("{operation}.{turn}");
+            Err(Stop::Waiting(
+                object! { "resultType" => "input_required", "requestState" => state },
+            ))
         };
         let start = Instant::now();
-        loop {
-            match routes.auth().approval_status(&instance).await {
-                Ok(Status::Pending) if start.elapsed() < TURN => sleep(POLL).await,
-                // The client calls again at once, with a new minute.
-                Ok(Status::Approved) if start.elapsed() < POLL => return Ok(id),
-                Ok(_) => {
-                    return Err(Stop::Waiting(
-                        object! { "resultType" => "input_required", "requestState" => state },
-                    ));
-                }
-                // An instance that is not there can have run. Then the commit finds its operation.
-                Err(auth::Error::Approval(approval::Error::Instance)) => return Ok(id),
-                Err(auth::Error::Approval(approval::Error::Expired)) => {
-                    return Err(Stop::failed("The person did not decide in time. Nothing ran."));
-                }
-                Err(error) => return Err(self.refused(error.into())),
+        match routes.approval_status(&instance, wait).await {
+            Ok(Status::Approved) if start.elapsed() < SHORT => Ok(id),
+            Ok(Status::Approved) => again(turn),
+            Ok(Status::Denied(reason)) => Err(Stop::failed(denied(reason.as_deref()))),
+            Ok(Status::Pending) if start.elapsed() >= DECISION_WAIT_MAX => again(turn.saturating_add(1)),
+            // This was the last turn, or too many others wait.
+            Ok(Status::Pending) => {
+                let page = format!("{}?instance={}", routes.auth().approval_page(), instance.text());
+                Err(later(title, &page))
             }
+            // An instance that is not there can have run. Then the commit finds its operation.
+            Err(auth::Error::Approval(approval::Error::Instance)) => Ok(id),
+            Err(auth::Error::Approval(approval::Error::Expired)) => {
+                Err(Stop::failed("The person did not decide in time. Nothing ran."))
+            }
+            Err(error) => Err(self.refused(error.into())),
         }
     }
 
@@ -1029,10 +1039,7 @@ impl Endpoint {
     fn ask(&self, waiting: &Waiting, title: &str, opens: bool) -> Stop {
         let page = &*waiting.page;
         if !opens {
-            return Stop::failed(format!(
-                "“{title}” needs the approval of the person who owns this agent. Nothing ran. Show them this address: {page}\n\
-                 After the approval, call this tool again with the same arguments."
-            ));
+            return later(title, page);
         }
         let message = format!("“{title}” at {} needs your approval.", self.name);
         let params = object! { "mode" => "url", "url" => page, "message" => message };
@@ -1040,7 +1047,7 @@ impl Endpoint {
         Stop::Waiting(object! {
             "resultType" => "input_required",
             "inputRequests" => object! { "approval" => asked },
-            "requestState" => format!("{}.{}", waiting.instance.text(), waiting.expires.as_secs()),
+            "requestState" => format!("{}.{}.0", waiting.instance.text(), waiting.expires.as_secs()),
         })
     }
 
@@ -1049,11 +1056,13 @@ impl Endpoint {
         let text = match problem.kind() {
             ProblemKind::Unauthorized { .. } => return Stop::Http(problem),
             ProblemKind::Caused(_, Cause::BudgetSpent) => "This call is over the budget of this agent. Nothing ran.",
-            ProblemKind::Caused(_, Cause::ApprovalDenied) => {
-                return Stop::Failed(
-                    "The person who owns this agent denied it. Nothing ran.".into(),
-                    Some(problem),
-                );
+            ProblemKind::Caused(Recovery::Refuse, Cause::ApprovalDenied) => {
+                return Stop::Failed(denied(problem.reason()), Some(problem));
+            }
+            ProblemKind::Caused(_, Cause::ApprovalDenied | Cause::ApprovalsFull) => {
+                let text = "The person who owns this agent denied a call a moment ago, or too many calls wait for them. Nothing \
+                            ran. Call this tool again in some minutes.";
+                return Stop::Failed(text.into(), Some(problem));
             }
             ProblemKind::Recovery(Recovery::Wait | Recovery::Restart) => {
                 return Stop::Failed(BUSY.into(), Some(problem));
@@ -1067,6 +1076,20 @@ impl Endpoint {
         let text = format!("{text} The person who owns it can change that at {}", self.origin);
         Stop::Failed(text, Some(problem))
     }
+}
+
+/// The refusal of a call that its person denied, with their reason.
+fn denied(reason: Option<&str>) -> String {
+    let reason = reason.map_or_else(String::new, |reason| format!(" They say: “{reason}”"));
+    format!("The person who owns this agent denied it. Nothing ran.{reason}")
+}
+
+/// The answer to a call of the operation `title` whose approval on `page` can come after the end of the call.
+fn later(title: &str, page: &str) -> Stop {
+    Stop::failed(format!(
+        "“{title}” needs the approval of the person who owns this agent. Nothing ran. Show them this address: {page}\n\
+         In the 5 minutes after the approval, call this tool again with the same arguments."
+    ))
 }
 
 /// The refusal of a call that the site has no room for.

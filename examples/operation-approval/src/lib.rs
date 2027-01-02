@@ -240,7 +240,7 @@ impl Bank {
             .operation(payment_type())
             .events(vec![notifier])
             .build(store, &*custody, move || clock());
-        let routes = Routes::new(build.await?)?;
+        let routes = Routes::new(build.await?)?.with_timer(tokio::time::sleep);
         Ok(Self { routes })
     }
 
@@ -342,7 +342,7 @@ fn private_directory(directory: &Path) -> std::io::Result<()> {
 /// The string members `names` of the JSON object `json`, in their order, or `None` for a missing member or another
 /// form.
 #[must_use]
-pub fn strings<const N: usize>(json: &[u8], names: [&str; N]) -> Option<[String; N]> {
+fn strings<const N: usize>(json: &[u8], names: [&str; N]) -> Option<[String; N]> {
     let mut scratch = [Slot::EMPTY; 64];
     let found = json::read(json, &JSON, Rfc8259, &mut scratch, |reader| {
         let mut found: [Option<String>; N] = [const { None }; N];

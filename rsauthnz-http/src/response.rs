@@ -1,5 +1,5 @@
 //! The responses of the binding. Each one has `Cache-Control: no-store`, except the scripts. A problem body holds only
-//! its recovery, its type, and the approval that an operation waits for.
+//! its recovery, its type, the approval that an operation waits for, and the reason of a denial.
 
 use core::fmt;
 use std::sync::Arc;
@@ -255,6 +255,7 @@ impl Refusal {
 pub struct Problem {
     kind: ProblemKind,
     waiting: Option<Arc<Waiting>>,
+    reason: Option<Arc<str>>,
     source: Option<Arc<dyn core::error::Error + Send + Sync>>,
 }
 
@@ -308,24 +309,36 @@ impl Problem {
         self.waiting.as_deref()
     }
 
+    /// The reason that the owner of the agent gave for the denial of its operation, or `None`. The response has it. Give it
+    /// to the agent as the words of a person.
+    #[must_use]
+    pub fn reason(&self) -> Option<&str> {
+        self.reason.as_deref()
+    }
+
     /// The response: [`Refusal::response`] of a refusal, [`problem`] of a recovery, and for [`ProblemKind::SignedOut`] the
     /// response of [`Recovery::SignIn`] that clears the cookie ([`Site::clear_cookie`]) and the assertion cookie.
     /// [`ProblemKind::Unauthorized`] gives `401` with the challenge of the site. The body of an operation that waits for its
-    /// approval ([`Self::waiting`]) also has `instance`, `expires` in seconds since the Unix epoch, and `page`. The
-    /// extensions of the response hold the problem.
+    /// approval ([`Self::waiting`]) also has `instance`, `expires` in seconds since the Unix epoch, and `page`. The body of a
+    /// denial with a reason ([`Self::reason`]) also has `reason`. The extensions of the response hold the problem.
     #[must_use]
     pub fn response(self, site: &Site) -> Response<Vec<u8>> {
         let mut response = self.kind.response(site);
-        let members = |waiting: &Waiting| {
+        let members = || {
             reply(|place| {
                 place.object(|out| {
-                    out.member("instance").str(&waiting.instance.text())?;
-                    out.member("expires").u64(waiting.expires.as_secs())?;
-                    out.member("page").str(&waiting.page)
+                    if let Some(waiting) = self.waiting() {
+                        out.member("instance").str(&waiting.instance.text())?;
+                        out.member("expires").u64(waiting.expires.as_secs())?;
+                        out.member("page").str(&waiting.page)?;
+                    }
+                    self.reason().map_or(Ok(()), |reason| out.member("reason").str(reason))
                 })
             })
         };
-        if let Some(Ok(members)) = self.waiting().map(members) {
+        if (self.waiting.is_some() || self.reason.is_some())
+            && let Ok(members) = members()
+        {
             let body = response.body_mut();
             body.pop();
             body.push(b',');
@@ -337,7 +350,8 @@ impl Problem {
 
     /// The problem of the response `response` of a site ([`Self::response`]), for an agent program or a backend, or `None`
     /// for an accepted request and for the response of another server, such as a proxy. [`Self::waiting`] gives the
-    /// approval that the operation of an agent waits for. A cause that this version does not know gives its recovery.
+    /// approval that the operation of an agent waits for, and [`Self::reason`] the reason of a denial. A cause that this
+    /// version does not know gives its recovery.
     ///
     /// Cost class: [`Parse`](rsauthnz::limits::Class::Parse).
     #[must_use]
@@ -351,8 +365,8 @@ impl Problem {
                 .then_some(ProblemKind::Unauthorized { token });
             return kind.map(Self::from);
         }
-        let names = ["recovery", "type", "instance", "page"];
-        let ([name, kind, instance, page], expires) = timed(response.body(), &ANSWER, names, "expires").ok()?;
+        let names = ["recovery", "type", "instance", "page", "reason"];
+        let ([name, kind, instance, page, reason], expires) = timed(response.body(), &ANSWER, names, "expires").ok()?;
         let recovery = [
             Recovery::Restart,
             Recovery::Lookup,
@@ -380,7 +394,11 @@ impl Problem {
             (_, Some(cause)) => ProblemKind::Caused(recovery, cause),
             (_, None) => ProblemKind::Recovery(recovery),
         };
-        Some(Self { waiting, ..kind.into() })
+        Some(Self {
+            waiting,
+            reason: reason.map(Arc::from),
+            ..kind.into()
+        })
     }
 }
 
@@ -447,6 +465,7 @@ impl From<ProblemKind> for Problem {
         Self {
             kind,
             waiting: None,
+            reason: None,
             source: None,
         }
     }
@@ -466,9 +485,10 @@ impl<E: Recover + core::error::Error + Send + Sync + 'static> From<E> for Proble
             (recovery, Some(cause)) => ProblemKind::Caused(recovery, cause),
             (recovery, None) => ProblemKind::Recovery(recovery),
         };
-        let waiting = error.waiting().cloned().map(Arc::new);
+        let (waiting, reason) = (error.waiting().cloned().map(Arc::new), error.reason().map(Arc::from));
         Self {
             waiting,
+            reason,
             ..Self::new(kind, error)
         }
     }

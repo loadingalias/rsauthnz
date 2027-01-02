@@ -23,7 +23,7 @@ use http::StatusCode;
 use operation_approval::agent::{Agent, Answer, Connection};
 use operation_approval::notifier::Notifier;
 use operation_approval::{Bank, Clock, NOTIFIER_SECRET, ORIGIN, Payment, PaymentId};
-use rsauthnz::approval::LIFETIME_MAX;
+use rsauthnz::approval::WAIT_DEFAULT;
 use rsauthnz::crypto::Algorithm;
 use rsauthnz::time::{Reading, ReadingSource};
 use rscrypto::ChaCha20Rng;
@@ -154,10 +154,10 @@ async fn a_payment_under_the_threshold_needs_no_approval_and_one_over_it_needs_t
     let instance = &*asked.instance.text();
     assert_eq!(asked.page, format!("{ORIGIN}/approve?instance={instance}"));
     let now = Duration::from_secs(site.seconds.load(Ordering::SeqCst));
-    let ended = notifier().await.pages(now + LIFETIME_MAX).await;
+    let ended = notifier().await.pages(now + WAIT_DEFAULT).await;
     assert_eq!(ended.expect("a poll"), [""; 0]);
     let mut notifier = notifier().await;
-    assert_eq!(notifier.pages(now).await.expect("a poll"), [asked.page]);
+    assert_eq!(notifier.pages(now).await.expect("a poll"), [&*asked.page]);
     assert_eq!(notifier.pages(now).await.expect("a poll"), [""; 0]);
     let review = site.owner.review(&site.router, instance).await;
     // The card of the review shows the payment from the declared type: its title, and each label with its value.
@@ -174,7 +174,7 @@ async fn a_payment_under_the_threshold_needs_no_approval_and_one_over_it_needs_t
         site.owner.browser.accepted(&site.router, &approve, &approval).await,
         format!(r#"{{"instances":["{instance}"]}}"#)
     );
-    agent.wait(&asked.instance).await.expect("the approval");
+    agent.wait(&asked).await.expect("the approval");
 
     let more = Payment {
         cents: 12_100,
@@ -247,9 +247,9 @@ async fn two_concurrent_payments_cannot_both_spend_the_last_unit_of_the_budget()
     assert_eq!(site.spent().await, 10_000);
 }
 
-/// Contract: the owner denies a payment over the threshold on the approval page. The agent that waits learns the denial,
-/// the bank charges nothing, and the next payment of the agent over the threshold refuses until the end of the
-/// cool-down.
+/// Contract: the owner denies a payment over the threshold on the approval page, with a reason. The request of the agent
+/// that stays open gives it the reason, the bank charges nothing, and the next payment of the agent over the threshold
+/// refuses until the end of the cool-down.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_owner_denies_a_payment_and_the_agent_stops() {
     let mut site = Site::start("denial").await;
@@ -261,14 +261,19 @@ async fn the_owner_denies_a_payment_and_the_agent_stops() {
     };
     let instance = &*asked.instance.text();
     let review = site.owner.review(&site.router, instance).await;
-    let body = format!(r#"{{"set":"{}"}}"#, member(&review, "set"));
-    let denied = site
-        .owner
-        .browser
-        .accepted(&site.router, "/approvals/deny", body.as_bytes());
-    assert_eq!(denied.await, "{}");
-    let stopped = agent.wait(&asked.instance).await.expect_err("a denial");
-    assert_eq!(stopped.to_string(), "the owner denied the payment");
+    let body = format!(
+        r#"{{"set":"{}","reason":"This invoice is paid."}}"#,
+        member(&review, "set")
+    );
+    let (waited, denied) = tokio::join!(agent.wait(&asked), async {
+        // The agent waits now.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let browser = &mut site.owner.browser;
+        browser.accepted(&site.router, "/approvals/deny", body.as_bytes()).await
+    });
+    assert_eq!(denied, "{}");
+    let stopped = waited.expect_err("a denial").to_string();
+    assert_eq!(stopped, "the owner denied the payment: This invoice is paid.");
     assert_eq!(site.spent().await, 0);
     let again = payment(&mut random, "130.00");
     let refused = agent.pay(&again).await.expect("an answer");

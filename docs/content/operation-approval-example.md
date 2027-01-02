@@ -59,7 +59,8 @@ Run each command from the root of the repository.
    5 minutes after the request.
 9. The agent sends the payment again, and prints `The bank paid:`. The page of the bank shows `160.00 EUR spent`.
 
-To deny the payment, select **Deny** in step 8. The bank charges nothing. For 5 minutes, the agent cannot ask you again.
+To deny the payment, select **Deny** in step 8, or **Deny with a reason**. The agent prints your reason. The bank charges
+nothing. For 5 minutes, the agent cannot ask you again.
 
 To change the budget, select **Change** beside the agent, type the amounts, and select **Give this access**. The sum of
 the current week stays. A week starts at the first budget, not on a calendar day.

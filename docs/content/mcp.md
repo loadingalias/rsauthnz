@@ -19,7 +19,8 @@ This needs no server of your own.
    ```
 
 3. Enter `/mcp` in Claude Code, and sign in to `shop`. The page shows the access that the client asks for. Give it.
-4. Ask the agent to order shoes for 30 EUR. The client opens a page with the order. Approve it with your passkey.
+4. Ask the agent to order shoes for 30 EUR. The client opens a page with the order. Approve it with your passkey, or deny it
+   with a reason for the agent.
 
 An order of at most 20 EUR runs at once. The first page of the site shows what the agent can still do alone. There you can also
 end its access.
@@ -125,7 +126,9 @@ After a lost answer of your server, the agent learns that the call can have run.
 
 ## Limits
 
-- A person has 5 minutes for a decision. A client that cannot open a page gets its address for the person.
+- A call waits 5 minutes for its person. With a longer [`wait`](site.md#write-the-file-of-your-site) in the operation, the person
+  can decide later. The model then gets the address of the page, and calls the tool again in the 5 minutes after the approval.
+- A client that cannot open a page gets its address for the person.
 - A card shows at most 8 KiB, with at most 4 KiB for each argument. A call with more refuses.
 - A call has at most 64 KiB. An answer has at most 1 MiB, and arrives in 50 seconds.
 - Only tools pass, with no resource, prompt, or question of your server.

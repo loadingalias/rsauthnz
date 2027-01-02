@@ -254,7 +254,8 @@ impl Host {
             }
             None => host::Host::plain(Limits::DEFAULT, problems),
         };
-        let app = Arc::new((site, endpoint, Routes::new(auth).map_err(in_part("the routes"))?));
+        let routes = Routes::new(auth).map_err(in_part("the routes"))?.with_timer(sleep);
+        let app = Arc::new((site, endpoint, routes));
         let server = host
             .tokio(self.listen, move |request| answer(Arc::clone(&app), request))
             .await;

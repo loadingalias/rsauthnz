@@ -82,6 +82,8 @@ Only `origin` and `name` are necessary. This file has each field:
     ],
     // The field that a budget counts.
     "cost": "price",
+    // The time of a person for a decision, 24 hours at most. The default is 5 minutes.
+    "wait": "8h",
   }],
 
   // The access that a person can give to an agent on the pages. This is the start, and the person can change each amount: at

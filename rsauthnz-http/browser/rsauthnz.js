@@ -265,8 +265,9 @@ export async function approvalApprove(review, { signal } = {}) {
   return change(`/approvals/approve?set=${review.set}`, credential.toJSON(), { signal });
 }
 
-/** Denies `review`. Each new request of the agent refuses until the end of its cool-down. */
-export const approvalDeny = (review, init) => change("/approvals/deny", { set: review.set }, init);
+/** Denies `review`. The agent gets the text `reason`, and asks again only later. */
+export const approvalDeny = (review, { reason, ...init } = {}) =>
+  change("/approvals/deny", { set: review.set, reason }, init);
 
 /** Recovers the account `name` with a new passkey, and signs in. Each other passkey and session ends, and the code too:
  * give the person a new one. */

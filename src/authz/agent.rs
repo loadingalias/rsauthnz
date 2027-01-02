@@ -639,6 +639,11 @@ impl Granted {
         self.deadline
     }
 
+    /// The end of the grant. The credential of the agent can end before.
+    pub(crate) const fn ends(&self) -> Duration {
+        self.grant.1.deadline
+    }
+
     /// The key of the record of the grant.
     pub(crate) const fn grant_key(&self) -> &Key {
         &self.grant.0

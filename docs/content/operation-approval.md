@@ -33,6 +33,9 @@ use another kind where you can. For a content, such as a file, it shows only the
 
 A new label or field needs a new version. Declare each version that a route still runs.
 
+A request for an approval waits for 5 minutes. For a decision that can come later, such as the one on a release, declare another
+time of at most 24 hours: `.with_wait(Duration::from_secs(24 * 60 * 60))?`. A new time needs no new version.
+
 ## Execute the operation in your route
 
 One call charges the budget, consumes the approval, and keeps the audit record:
@@ -74,12 +77,15 @@ The agent then does this:
 
 1. It gives `page` to its owner. A notifier can do it too, from the event
    [`approval-requested-1`](events.md#approval-requested-1).
-2. It sends `{"instance":"…"}` to `POST /approvals/status` until the answer is `{"status":"approved"}`. After
-   `{"status":"denied"}`, it stops the operation.
-3. It sends the same operation again before `expires`, which is 5 minutes after the first request. After a lost answer, it
-   does this again with the same `id`.
+2. It sends `{"instance":"…"}` to `POST /approvals/status` with the field `Prefer: wait=50`. The answer comes with the decision,
+   or after 50 seconds. After `{"status":"pending"}`, it waits for one second and asks again, until `expires`.
+3. After `{"status":"approved"}`, it sends the same operation again in the next 5 minutes. After a lost answer, it does this
+   again with the same `id`. After `{"status":"denied"}`, it stops. A `reason` in this answer has the words of the owner.
 
-In Rust, `Problem::of(&response)` reads this answer, and `problem.waiting()` gives its three members.
+An agent in Rust [does this with its client](client.md#wait-for-an-approval).
+
+Give the timer of your runtime to the routes: `Routes::new(auth)?.with_timer(tokio::time::sleep)`. Without it, and while 256 other
+requests are open in the process, each answer comes at once. The owner can decide at another server of the site.
 
 ## Show the approval page
 
@@ -98,7 +104,8 @@ The [element](components.md) shows each operation with **Approve with a passkey*
 it, and a signed-out owner signs in there. For a page with your own cards, call the
 [browser adapter](browser-adapter.md#agents-oauth-clients-and-clis).
 
-After **Deny**, each new request of the agent for an approval refuses for 5 minutes.
+After **Deny**, each new request of the agent for an approval refuses for 5 minutes. With **Deny with a reason**, the owner also
+tells the agent why.
 
 ### List what waits for the owner
 
@@ -122,9 +129,12 @@ One passkey assertion approves the set. The agent then sends each operation agai
 | `403`, type `#approval-required` | The operation waits for its owner | Gives `page` to the owner, and sends the operation again after the approval |
 | `403`, type `#approval-denied` | The owner denied the operation | Stops the operation |
 | `409`, type `#approval-denied` | The owner denied a request in the last 5 minutes | Waits, then sends the operation again |
-| `409` | Too many requests wait: 8 of one agent, or 16 for one owner | Sends it again after one of them ends |
+| `409`, type `#approvals-full` | Too many requests wait | Sends it again after one of them ends |
 
-An instance ends 5 minutes after the request. These events end it earlier, also after its approval:
+At most 8 requests of one agent wait, and at most 16 for one owner. An agent asks only while fewer of its own requests wait than
+its owner has free. So one agent cannot keep the others from their owner.
+
+A request ends at `expires`, and an approval 5 minutes after the decision. These events end both earlier:
 
 | Event | What ends |
 | --- | --- |
@@ -132,7 +142,7 @@ An instance ends 5 minutes after the request. These events end it earlier, also 
 | The agent ends | The same, and each [grant request](grants.md#let-an-agent-ask-for-a-grant) of the agent |
 | A restore of the store | Each instance and each grant request |
 
-The owner then no longer finds these requests in the list, and other agents can ask in their places.
+The owner then no longer finds these requests in the list, and other agents can ask.
 
 ## What an approval proves
 

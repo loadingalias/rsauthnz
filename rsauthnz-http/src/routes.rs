@@ -82,15 +82,15 @@
 //! | `POST /oauth/token` | The form of a token request | The token response, or the error of OAuth with its code |
 //! | `POST /oauth/introspect` | The form `token=…`, with the HTTP Basic credentials of a resource of reference tokens | The introspection answer of RFC 7662, or `401` with `WWW-Authenticate: Basic` |
 //! | `GET /approvals` | | What waits for the decision of the account, each in the order of its end: `{"approvals":[…],"requests":[…]}`, with at most [`OWNER_PENDING_MAX`](rsauthnz::approval::OWNER_PENDING_MAX) items together. Each approval has the members of an operation of `POST /approvals/review`, and each request has the members of `POST /grant-requests/review` with no `"held"` |
-//! | `POST /approvals/status` | JSON of an agent: `{"instance":…}` | `{"status":"pending"}`, `{"status":"approved"}`, or `{"status":"denied"}`, and `409` for an instance that ended. The identity of the instance is a capability for its status |
+//! | `POST /approvals/status` | JSON of an agent: `{"instance":…}` | `{"status":"pending"}`, `{"status":"approved"}`, or `{"status":"denied"}` with the `"reason"` of the owner if there is one, and `409` for an instance that ended. With the field `Prefer: wait=50`, the answer comes with the decision, or after that number of seconds, at most [`DECISION_WAIT_MAX`] ([`Routes::with_timer`]). The identity of the instance is a capability for its status |
 //! | `POST /approvals/review` | `{"query":"?instance=…&instance=…"}`, the query of the approval page | The pending instances of one agent for their owner, at most [`PENDING_MAX`](rsauthnz::approval::PENDING_MAX): `{"agent","expires","set","operations","options"}`, with each operation `{"instance","audience","permissions","operation","expires"}` and its card data, and the request options of the passkey assertion over the challenge of the set |
 //! | `POST /approvals/approve?set=…` | `credential.toJSON()` | `{"instances":[…]}` after the commit of the approval of the set of a review by the owner, with user verification: each approved instance |
-//! | `POST /approvals/deny` | `{"set":…}` | `{}` after the commit of the denial of the set of a review by the owner. Each new request of the agent refuses with `409` until the end of [`COOL_DOWN`](rsauthnz::approval::COOL_DOWN) |
+//! | `POST /approvals/deny` | `{"set":…}`, or `{"set","reason"}` with a text of the owner for the agent | `{}` after the commit of the denial of the set of a review by the owner. Each new request of the agent refuses with `409` until the end of [`COOL_DOWN`](rsauthnz::approval::COOL_DOWN) |
 //! | `POST /grant-requests` | JSON of an agent with no credential: `{"agent","key","deadline","permissions","reason","nonce","proof"}`, whose proof covers `approval::ask_statement` for the audience of the site | `{"request","expires","page"}` after the commit, with the address of the approval page for it. The request shares the slots, the denial, and the cool-down of `/approvals` |
-//! | `POST /grant-requests/status` | JSON of an agent: `{"request":…}` | `{"status":"pending"}`, `{"status":"granted"}`, or `{"status":"denied"}` |
+//! | `POST /grant-requests/status` | JSON of an agent: `{"request":…}` | As `POST /approvals/status`, with `{"status":"granted"}` for an approval |
 //! | `POST /grant-requests/review` | `{"request":…}` | `{"request","agent","name","reason","deadline","expires","permissions","allowance","held"}`: `"held"` lists the permissions that the owner holds now, the only ones that an approval grants. The approval keeps `"allowance"`, what the agent can give child agents now, or null |
 //! | `POST /grant-requests/approve` | `{"request":…}`, or `{"request","deadline","permissions"}` for a narrower grant | The grant, as for `POST /grants`. Needs a fresh user verification |
-//! | `POST /grant-requests/deny` | `{"request":…}` | `{}` after the commit of the denial |
+//! | `POST /grant-requests/deny` | `{"request":…}`, or `{"request","reason"}` | `{}` after the commit of the denial |
 //! | `GET /.well-known/oauth-authorization-server` and `GET /.well-known/oauth-protected-resource…` | | The metadata of the bridge |
 //! | `GET /.well-known/jwks.json` | | The JWK set of the keys that sign the JWT access tokens and the security events ([`Auth::key_set`]) |
 //! | `POST /access/v1/evaluation` and `POST /access/v1/evaluations` | The evaluation request of AuthZEN 1.0, with the secret of an enforcement point as a bearer token | `{"decision":…}`, or `{"evaluations":[{"decision":…}]}`: the decision of the authorization policy for each evaluation, at most [`EVALUATIONS_MAX`]. Needs [`Builder::enforcement`](rsauthnz::auth::Builder::enforcement) |
@@ -120,6 +120,8 @@
 
 use core::pin::Pin;
 use core::time::Duration;
+use std::sync::Arc;
+
 use http::header::{CACHE_CONTROL, HeaderValue, WWW_AUTHENTICATE};
 use http::{HeaderMap, Method, Request, Response, StatusCode, Uri};
 use rsauthnz::account::{self, Account, Activity, Name};
@@ -145,6 +147,7 @@ mod decisions;
 mod events;
 mod providers;
 
+pub use self::approvals::{DECISION_WAIT_MAX, DECISION_WAITS_MAX};
 pub use self::backend::BACKEND_BYTES_MAX;
 pub use self::decisions::{DECISION_METADATA, EVALUATION, EVALUATIONS, EVALUATIONS_MAX};
 pub use self::events::TRANSMITTER_METADATA;
@@ -197,6 +200,7 @@ type Answer = Result<Response<Vec<u8>>, Problem>;
 pub struct Routes<S> {
     auth: Auth<S>,
     site: Site,
+    timer: Option<Arc<approvals::Timer>>,
 }
 
 impl<S: Store + Journal + Clone> Routes<S> {
@@ -211,7 +215,11 @@ impl<S: Store + Journal + Clone> Routes<S> {
             site = site.resource(&resource.uri);
         }
         providers::check_callbacks(&auth)?;
-        Ok(Self { auth, site })
+        Ok(Self {
+            auth,
+            site,
+            timer: None,
+        })
     }
 
     /// The routes with the site `site`, such as one with `SameSite=Strict` cookies.
@@ -325,7 +333,7 @@ impl<S: Store + Journal + Clone> Routes<S> {
             "/oauth/approve" => boxed(|| self.approve_client(&request)).await,
             "/oauth/deny" => boxed(|| self.deny_client(&request)).await,
             "/approvals" if get => boxed(|| self.approval_list(&request)).await,
-            "/approvals/status" => boxed(|| self.approval_status(&request)).await,
+            "/approvals/status" => boxed(|| self.instance_status(&request)).await,
             "/approvals/review" => boxed(|| self.approval_review(&request)).await,
             "/approvals/approve" => boxed(|| self.approval_approve(&request)).await,
             "/approvals/deny" => boxed(|| self.approval_deny(&request)).await,

@@ -36,7 +36,7 @@ card: Patch = Blank
 card: Not given = Note, Fee
 card: Payment, Transfer, each labelled by its own title
 card: This request ends at December 2, 2026 at 2:35:00 PM UTC. The agent wrote each text in quotes.
-card: Approve with a passkey, Deny
+card: Approve with a passkey, Deny, Deny with this reason
 cards: ok
 events of rsauthnz-account: failed, signedout
 events of rsauthnz-agent: approved, denied, reviewed

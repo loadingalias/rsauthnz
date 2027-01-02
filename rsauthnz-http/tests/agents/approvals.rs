@@ -2,14 +2,16 @@
 //! owner reviews a set of them and approves the set with one passkey assertion, and each operation consumes its own
 //! approval in its own commit.
 
+use core::future::poll_fn;
 use core::pin::Pin;
 
-use rsauthnz::approval::{self, Field, FieldKind, FieldValue, Operation, PENDING_MAX, Type, Waiting};
+use rsauthnz::approval::{self, Field, FieldKind, FieldValue, Operation, PENDING_MAX, Type, WAIT_DEFAULT, Waiting};
 use rsauthnz::authz::Granted;
 use rsauthnz::grant::DEADLINE_DEFAULT;
 use rsauthnz::id::{OperationType, Unit};
 use rsauthnz::transition;
 use rsauthnz_http::TYPES;
+use rsauthnz_http::routes::DECISION_WAITS_MAX;
 
 use super::holds::operation;
 use super::*;
@@ -316,43 +318,170 @@ fn an_owner_finds_each_decision_that_waits_and_only_those() {
     let activity = site.send(&mut alice, "GET", "/activity", b"").1;
     let newest = format!(r#"{{"activity":[{},"#, decisions.join(","));
     assert!(activity.starts_with(&newest), "{activity}");
-    site.advance(approval::LIFETIME_MAX.as_secs());
+    site.advance(WAIT_DEFAULT.as_secs());
     assert_eq!(list(&mut alice), nothing);
 }
 
-/// Contract: a request that serves nothing keeps no place of its owner. An agent and its child hold each of the 16
-/// places, also with an approved operation, so another agent of the owner cannot ask. The end of the child, the end or a
-/// change of the grant, the end of the agent, and the one stop each end the requests that they cover: the list of the
-/// owner has none of them, and other agents ask at once in each freed place. A grant request serves while its agent does.
+/// Contract: an agent gets the decision of its owner in two seconds or less, also when the owner decides at another server
+/// of the site. Its request for the status stays open until then. With no decision, it ends after the time that it
+/// prefers, at most 50 seconds, before a proxy ends it. Over 256 open requests, the next one has its answer at once, so the
+/// requests that wait never take each connection of the host.
 #[test]
-fn the_end_of_an_agent_or_a_change_of_its_grant_frees_the_places_of_its_requests() {
+fn an_open_request_for_a_status_gets_the_decision_that_another_server_takes() {
+    let site = publishing("status-wait");
+    let passkey = Passkey::new(Algorithm::Ed25519, -8, 1);
+    let (mut alice, handle) = site.signed_in("alice", &passkey);
+    let key = AgentKey::new(9);
+    let (_, credential) = site.granted(&mut alice, &key, PERMISSIONS);
+    site.advance(60);
+    let peer = site.peer(2, |build| build.operation(publish_type()));
+    // Each pause of the second server ends with the clock of the site.
+    let seconds = Arc::clone(&site.seconds);
+    let routes = peer.routes.clone().with_timer(move |pause: Duration| {
+        let seconds = Arc::clone(&seconds);
+        let end = seconds.load(Ordering::SeqCst) + pause.as_secs();
+        poll_fn(move |_| match end.checked_sub(seconds.load(Ordering::SeqCst)) {
+            None | Some(0) => Poll::Ready(()),
+            Some(_) => Poll::Pending,
+        })
+    });
+    let [approved, denied, pending] = [1, 2, 3].map(|nonce| site.ask(&key, &credential, &nonce.to_string(), 0, nonce));
+    let open = |waiting: &Waiting, prefer: &[&str]| {
+        let mut request = Request::post("/approvals/status").header("content-type", "application/json");
+        for preference in prefer {
+            request = request.header("prefer", *preference);
+        }
+        let body = format!(r#"{{"instance":"{}"}}"#, waiting.instance.text());
+        Box::pin(routes.serve(request.body(body.into_bytes()).expect("a request")))
+    };
+
+    let mut waits = [&approved, &denied].map(|waiting| open(waiting, &["wait=50"]));
+    for _ in 0..30 {
+        assert!(waits.iter_mut().all(|open| poll(open).is_none()), "no decision");
+        site.advance(1);
+    }
+    let reviewed = site.cards(&mut alice, &approved);
+    site.approve(&mut alice, (&passkey, handle), &reviewed);
+    let set = member(&site.cards(&mut alice, &denied), "set").to_owned();
+    let denial = format!(r#"{{"set":"{set}","reason":"Never on a Friday."}}"#);
+    site.post(&mut alice, "/approvals/deny", denial.as_bytes());
+    site.advance(2);
+    let decisions = waits.map(|mut open| {
+        let answer = poll(&mut open).expect("the decision");
+        String::from_utf8(answer.into_body()).expect("text")
+    });
+    assert_eq!(
+        decisions,
+        [
+            r#"{"status":"approved"}"#,
+            r#"{"status":"denied","reason":"Never on a Friday."}"#
+        ]
+    );
+
+    let waited = |prefer: &[&str]| {
+        let mut open = open(&pending, prefer);
+        (0..60).find(|_| {
+            let answer = poll(&mut open);
+            let ended = answer.is_some_and(|answer| *answer.body() == br#"{"status":"pending"}"#);
+            (!ended).then(|| site.advance(1)).is_none()
+        })
+    };
+    for (prefer, seconds) in [
+        (&[][..], 0),
+        (&["wait=2"], 2),
+        (&["respond-async, Wait = \"3\"; for=me"], 3),
+        (&["return=minimal", "wait=1, wait=9"], 1),
+        (&["wait=soon"], 0),
+        (&["wait=600"], 50),
+    ] {
+        assert_eq!(waited(prefer), Some(seconds), "{prefer:?}");
+    }
+    let mut full: Vec<_> = (0..DECISION_WAITS_MAX).map(|_| open(&pending, &["wait=50"])).collect();
+    assert!(full.iter_mut().all(|open| poll(open).is_none()));
+    assert_eq!(waited(&["wait=2"]), Some(0), "too many others wait");
+    full.pop();
+    assert_eq!(waited(&["wait=2"]), Some(2), "one of them ended");
+}
+
+/// Contract: the agent gets the words that its owner gives with the denial of an operation or of a grant request. Words that
+/// a page shows as another text refuse, and the request still waits. The program of the agent also reads them from the
+/// refusal of the same operation.
+#[test]
+fn a_denial_gives_the_agent_the_reason_of_its_owner() {
+    const JSON: &str = "application/json";
+    let site = publishing("denial-reason");
+    let (mut alice, _) = site.signed_in("alice", &Passkey::new(Algorithm::Ed25519, -8, 1));
+    let (key, other) = (AgentKey::new(9), AgentKey::new(10));
+    let (_, credential) = site.granted(&mut alice, &key, PERMISSIONS);
+    let (agent, _) = site.granted(&mut alice, &other, PERMISSIONS);
+    site.advance(60);
+    let asked = site.ask(&key, &credential, "7", 0, 1);
+    let reviewed = site.cards(&mut alice, &asked);
+    let (_, requested) = site.machine("/grant-requests", JSON, site.ask_body(&other, &agent, 2).as_bytes());
+    let request = format!(r#""request":"{}""#, member(&requested, "request"));
+    let instance = format!(r#""instance":"{}""#, asked.instance.text());
+    let set = format!(r#""set":"{}""#, member(&reviewed, "set"));
+    for (path, asks, denies) in [
+        ("/approvals", instance, set),
+        ("/grant-requests", request.clone(), request),
+    ] {
+        let status = || {
+            let body = format!("{{{asks}}}");
+            site.machine(&format!("{path}/status"), JSON, body.as_bytes()).1
+        };
+        let mut deny = |reason: &str| {
+            let body = format!(r#"{{{denies},"reason":"{reason}"}}"#);
+            site.send(&mut alice, "POST", &format!("{path}/deny"), body.as_bytes())
+                .0
+        };
+        // A page shows the digits after the character from right to left.
+        assert_eq!(deny("Pay \u{202e}001"), StatusCode::FORBIDDEN, "{path}");
+        assert_eq!(status(), r#"{"status":"pending"}"#, "{path}");
+        assert_eq!(deny("Invoice 7 is paid."), StatusCode::OK, "{path}");
+        let denied = r#"{"status":"denied","reason":"Invoice 7 is paid."}"#;
+        assert_eq!(status(), denied, "{path}");
+    }
+    let scope = &mut site.limited(&key, &credential, 3);
+    let refused = site.publish(scope, "publish-1", "7", 0).expect_err("a denial");
+    let response = Problem::from(refused).response(site.routes.site());
+    let problem = Problem::of(&response).expect("the problem of the site");
+    let denied = ProblemKind::Caused(Recovery::Refuse, transition::Cause::ApprovalDenied);
+    assert_eq!((problem.kind(), problem.reason()), (denied, Some("Invoice 7 is paid.")));
+}
+
+/// Contract: a request that serves nothing keeps no slot of its owner. An agent, its child, and three other agents hold
+/// each of the 16 slots, so a sixth agent cannot ask. The end of the child, the end or a change of the grant, the end of
+/// the agent, and the one stop each end the requests that they cover: the list of the owner has none of them, and other
+/// agents ask at once in each freed slot. A grant request serves while its agent does.
+#[test]
+fn the_end_of_an_agent_or_a_change_of_its_grant_frees_the_slots_of_its_requests() {
     const JSON: &str = "application/json";
     // The requests that the agent with `key` and `credential` places until one refuses.
-    let ask = |site: &Site, key: &AgentKey, credential: &[u8]| -> Vec<Waiting> {
-        let placed = (1..).map_while(|nonce: u8| {
+    let ask = |site: &Site, key: &AgentKey, credential: &[u8]| {
+        let placed = (1..).take_while(|&nonce: &u8| {
             let scope = &mut site.limited(key, credential, nonce);
-            waits(site.publish(scope, "publish-1", &nonce.to_string(), 0))
+            waits(site.publish(scope, "publish-1", &nonce.to_string(), 0)).is_some()
         });
-        placed.collect()
+        placed.count()
     };
-    let others = |site: &Site, owner: &mut Browser, seeds: [u8; 2]| {
+    // The requests that new agents of the owner of `owner` place, each with the key of a seed of `seeds`.
+    let others = |site: &Site, owner: &mut Browser, seeds: core::ops::Range<u8>| {
         let asked = seeds.map(|seed| {
             let key = AgentKey::new(seed);
             let (_, credential) = site.granted(owner, &key, PERMISSIONS);
-            ask(site, &key, &credential).len()
+            ask(site, &key, &credential)
         });
-        asked.iter().sum::<usize>()
+        asked.sum::<usize>()
     };
     for (name, path, waits, freed) in [
-        ("end-child", "/agents/child/end", [6, 1], 8),
-        ("end-grant", "/grants/revoke", [0, 1], 15),
-        ("change-grant", "/grants", [0, 1], 15),
-        ("end-agent", "/agents/revoke", [0, 0], 16),
+        ("end-child", "/agents/child/end", [11, 1], 4),
+        ("end-grant", "/grants/revoke", [4, 1], 11),
+        ("change-grant", "/grants", [4, 1], 11),
+        ("end-agent", "/agents/revoke", [4, 0], 12),
         ("end-agents", "/agents/stop", [0, 0], 16),
     ] {
         let site = publishing(name);
-        let passkey = Passkey::new(Algorithm::Ed25519, -8, 1);
-        let (mut alice, handle) = site.signed_in("alice", &passkey);
+        let (mut alice, _) = site.signed_in("alice", &Passkey::new(Algorithm::Ed25519, -8, 1));
         let (key, worker) = (AgentKey::new(9), AgentKey::new(10));
         let (agent, _) = site.granted(&mut alice, &key, PERMISSIONS);
         let grant = format!(
@@ -369,11 +498,13 @@ fn the_end_of_an_agent_or_a_change_of_its_grant_frees_the_places_of_its_requests
         site.advance(60);
         let (status, _) = site.machine("/grant-requests", JSON, site.ask_body(&key, &agent, 8).as_bytes());
         assert_eq!(status, StatusCode::OK);
-        let asked = ask(&site, &key, &parent);
-        assert_eq!((asked.len(), ask(&site, &worker, &worked).len()), (7, 8));
-        assert_eq!(others(&site, &mut alice, [20, 21]), 0, "each place has a request");
-        let reviewed = site.cards(&mut alice, &asked[0]);
-        site.approve(&mut alice, (&passkey, handle), &reviewed);
+        let asked = [ask(&site, &key, &parent), ask(&site, &worker, &worked)];
+        assert_eq!(asked, [7, 4], "each agent leaves slots for the next one");
+        assert_eq!(
+            others(&site, &mut alice, 20..24),
+            4,
+            "the last one of four agents finds no slot"
+        );
 
         if path == "/agents/child/end" {
             let (status, _) = site.machine(path, JSON, site.end_body(&key, &agent, child, 9).as_bytes());
@@ -389,7 +520,7 @@ fn the_end_of_an_agent_or_a_change_of_its_grant_frees_the_places_of_its_requests
         let (_, list) = site.send(&mut alice, "GET", "/approvals", b"");
         let listed = [r#""title":"#, r#""reason":"#].map(|member| list.matches(member).count());
         assert_eq!(listed, waits, "{name}: {list}");
-        assert_eq!(others(&site, &mut alice, [22, 23]), freed, "{name}");
+        assert_eq!(others(&site, &mut alice, 30..35), freed, "{name}");
     }
 }
 

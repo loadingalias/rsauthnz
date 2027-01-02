@@ -1,9 +1,8 @@
 //! The activity of an account: each committed change of its access, for the person to check.
 //!
-//! The commit of a change writes one record for the account that its [security events](crate::event) name, and for an
-//! owner who approves or denies a request of an agent, which gives no event. An operation of an agent, a renewal, and a
-//! check of a session write none. A record ends after [`ACTIVITY_LIFETIME`], or with the erasure of its account
-//! ([`Records::purge`](super::Records::purge)). It is not an anchor.
+//! The commit of a change writes one record for the account that its [security events](crate::event) name. An operation
+//! of an agent, a renewal, and a check of a session write none. A record ends after [`ACTIVITY_LIFETIME`], or with the
+//! erasure of its account ([`Records::purge`](super::Records::purge)). It is not an anchor.
 
 use alloc::borrow::ToOwned;
 use alloc::collections::BTreeMap;
@@ -88,9 +87,6 @@ pub(crate) fn note(proposal: &mut Proposal) -> Result<(), transition::Error> {
             let agent = || event.member("application").map(ToOwned::to_owned);
             accounts.entry(user.to_owned()).or_insert_with(agent);
         }
-    }
-    if let Some(agent) = &proposal.decided {
-        accounts.insert(person.clone(), Some(agent.to_string()));
     }
     // A sign-in also ends the session of another account in the same browser, which is no change by that account.
     if accounts.contains_key(&person) {

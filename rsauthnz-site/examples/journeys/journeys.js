@@ -440,9 +440,15 @@ const journeys = {
     await shows("approval", "Price7.00 EUR");
     await check();
     await press("approval", "Order");
-    await press("approval", "Deny");
+    await until(() => find("approval", "Deny"), "review");
+    await check();
+    // The agent gets the reason as the person sees it: "é" in one form, and the two emoji with no joiner.
+    await press("approval", "Deny with a reason");
+    await fill("approval", "Reason for the agent", "Not for Jose\u0301 \u{1F468}\u200D\u{1F469}");
+    await press("approval", "Deny with this reason");
     await shows("approval", "Denied.");
-    equal((await order("2", 700)).recovery, "refuse");
+    const { recovery, reason } = await order("2", 700);
+    equal(`${recovery}: ${reason}`, "refuse: Not for Jos\u00E9 \u{1F468}\u{1F469}");
     await open("/approve?instance=AAAA");
     await shows("approval", "This request ended, or it is for another account.");
   },

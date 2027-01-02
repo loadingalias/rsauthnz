@@ -17,6 +17,7 @@ use alloc::string::ToString as _;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::fmt;
+use core::time::Duration;
 
 use crate::cbor::{self, Value};
 use crate::crypto;
@@ -25,7 +26,7 @@ use crate::limits::Limits;
 use crate::passkey;
 use crate::text;
 
-use super::Error;
+use super::{Error, WAIT_DEFAULT, WAIT_MAX};
 
 /// The most fields of a type.
 pub const FIELDS_MAX: usize = 16;
@@ -284,16 +285,26 @@ impl Field {
 /// assert_eq!(wrong.err(), Some(approval::Error::Value(1)));
 /// # Ok::<(), Box<dyn core::error::Error>>(())
 /// ```
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct Type {
     id: Id<OperationType>,
     version: u64,
     title: Box<str>,
     fields: Box<[Field]>,
     cost: Option<usize>,
+    wait: Duration,
     descriptor: Box<[u8]>,
     digest: [u8; 32],
 }
+
+/// Two types are equal when an approval of one is an approval of the other. The [wait](Type::with_wait) does not count.
+impl PartialEq for Type {
+    fn eq(&self, other: &Self) -> bool {
+        (&self.id, self.version, &self.descriptor) == (&other.id, other.version, &other.descriptor)
+    }
+}
+
+impl Eq for Type {}
 
 impl Type {
     /// The type `id` at `version`, with the title `title`, the fields `fields` in their order, and the cost field of the
@@ -356,9 +367,23 @@ impl Type {
             title: title.into(),
             fields: fields.into_boxed_slice(),
             cost,
+            wait: WAIT_DEFAULT,
             descriptor: descriptor.into_boxed_slice(),
             digest,
         })
+    }
+
+    /// The type, but a request for an approval of its operation waits for the owner for `wait`, and not for [`WAIT_DEFAULT`].
+    /// The end of the grant ends a request earlier. A change of the wait needs no new version.
+    ///
+    /// Cost class: [`Parse`](crate::limits::Class::Parse).
+    ///
+    /// # Errors
+    ///
+    /// [`Declaration::Wait`] for less than one second, or more than [`WAIT_MAX`].
+    pub fn with_wait(self, wait: Duration) -> Result<Self, Declaration> {
+        (Duration::from_secs(1) <= wait && wait <= WAIT_MAX).ok_or(Declaration::Wait)?;
+        Ok(Self { wait, ..self })
     }
 
     /// The type `id` at `version` of the descriptor `descriptor` of a record, or `None` for bytes that are not the
@@ -428,6 +453,12 @@ impl Type {
     #[must_use]
     pub fn cost(&self) -> Option<&Field> {
         self.cost.and_then(|at| self.fields.get(at))
+    }
+
+    /// The time that a request for an approval of its operation waits for the owner.
+    #[must_use]
+    pub const fn wait(&self) -> Duration {
+        self.wait
     }
 
     /// The display descriptor: the canonical CBOR form `["rsauthnz.descriptor.1", title, [[name, label, kind], ...],
@@ -587,7 +618,7 @@ impl Operation {
     }
 }
 
-/// The cause of a refused declaration of a type ([`Type::new`]).
+/// The cause of a refused declaration of a type ([`Type::new`], [`Type::with_wait`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Declaration {
     /// The type has more than [`FIELDS_MAX`] fields.
@@ -604,6 +635,8 @@ pub enum Declaration {
     Cost,
     /// The descriptor is longer than [`DESCRIPTOR_BYTES_MAX`].
     Size,
+    /// The wait is less than one second, or more than [`WAIT_MAX`].
+    Wait,
 }
 
 impl fmt::Display for Declaration {
@@ -615,6 +648,7 @@ impl fmt::Display for Declaration {
             Self::Kind => "a kind of a field is out of its bounds",
             Self::Cost => "the cost names no amount or count that each operation has",
             Self::Size => "the descriptor is too long",
+            Self::Wait => "the wait is less than one second or more than 24 hours",
         })
     }
 }

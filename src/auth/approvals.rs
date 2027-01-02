@@ -9,7 +9,7 @@ use alloc::vec::Vec;
 use super::{Auth, Error, PROPOSALS_MAX, Slot};
 use crate::account::{FRESH_MAX, Fresh};
 use crate::approval::{
-    self, Approvals, Approved, Ask, Asked, Instance, InstanceId, LIFETIME_MAX, Operation, Set, Status, Type, Waiting,
+    self, Approvals, Approved, Ask, Asked, Instance, InstanceId, Operation, Set, Status, Type, Waiting,
 };
 use crate::authz::Granted;
 use crate::cbor::Value;
@@ -140,43 +140,52 @@ impl<S: Store + Journal + Clone> Auth<S> {
     }
 
     /// The denial of the pending instances or grant requests `ids` of one agent by their owner, the account of
-    /// `access`. It ends each one that is still pending and frees its slots, and each new request of the agent refuses
-    /// until the end of [`COOL_DOWN`](approval::COOL_DOWN). The next status read of the agent gives
-    /// [`approval::Error::Denied`].
+    /// `access`, with the reason `reason` for the agent or with none. It ends each one that is still pending and frees its
+    /// slots, and each new request of the agent refuses until the end of [`COOL_DOWN`](approval::COOL_DOWN). The next status
+    /// read of the agent gives [`Status::Denied`] with the reason.
     ///
     /// Cost class: [`Mutate`](crate::limits::Class::Mutate). The reads of [`Approvals::deny`] and one commit.
     ///
     /// # Errors
     ///
     /// [`Error::Approval`] for each refusal of [`Approvals::deny`], such as [`approval::Error::Owner`] for a session of
-    /// another account than the owner, and [`approval::Error::Instance`] for an instance that an approval ended. The
-    /// errors of [`Auth::slot`] and [`Slot::commit`](super::Slot::commit).
-    pub async fn approval_deny(&self, access: &Access, ids: &[InstanceId]) -> Result<(), Error<<S as Store>::Error>> {
+    /// another account than the owner, [`approval::Error::Instance`] for an instance that an approval ended, and
+    /// [`approval::Error::Reason`] for a reason that fails the text check. The errors of [`Auth::slot`] and
+    /// [`Slot::commit`](super::Slot::commit).
+    pub async fn approval_deny(
+        &self,
+        access: &Access,
+        ids: &[InstanceId],
+        reason: Option<&str>,
+    ) -> Result<(), Error<<S as Store>::Error>> {
         let now = self.now();
         let mut slot = self.take(None, now).await?;
         let (store, _, random) = slot.parts();
         let owner = access.session().account();
-        let (mut proposal, plan) = self.approvals().deny(store, owner, ids, now, random).await?;
+        let approvals = self.approvals();
+        let deny = approvals.deny(store, owner, ids, reason, now, random);
+        let (mut proposal, plan) = deny.await?;
         proposal.client = Some(access.session().client());
         slot.commit(proposal, plan, now).await?;
         Ok(())
     }
 
     /// The grant request `ask` of an agent with no credential ([`Approvals::ask`]), after its commit. Send its owner to
-    /// [`Self::approval_page`]. The agent reads the outcome with [`Auth::grant_request_status`].
+    /// [`Self::approval_page`]. The agent reads the outcome with [`Auth::approval_status`]. After an approval, it asks for a
+    /// credential.
     ///
     /// Cost class: [`Mutate`](crate::limits::Class::Mutate). The checks and reads of [`Approvals::ask`] and one commit.
     ///
     /// # Errors
     ///
     /// [`Error::Approval`] for each refusal of [`Approvals::ask`], such as [`approval::Error::Reason`] for a reason that
-    /// fails the text check, [`approval::Error::Pending`] for an agent that holds each slot, and
+    /// fails the text check, [`approval::Error::Pending`] for an agent that holds its share of the slots, and
     /// [`approval::Error::CoolDown`] after a denial. The errors of [`Auth::slot`] and [`Slot::commit`](super::Slot::commit).
     pub async fn grant_request(&self, ask: &Ask<'_>) -> Result<Asked, Error<<S as Store>::Error>> {
         let now = self.now();
         let mut slot = self.take(None, now).await?;
-        let (store, _, random) = slot.parts();
-        let (proposal, plan, asked) = self.approvals().ask(store, *ask, now, random).await?;
+        let (store, ..) = slot.parts();
+        let (proposal, plan, asked) = self.approvals().ask(store, *ask, now).await?;
         slot.commit(proposal, plan, now).await?;
         Ok(asked)
     }
@@ -244,28 +253,15 @@ impl<S: Store + Journal + Clone> Auth<S> {
         Ok(grant)
     }
 
-    /// The status of the grant request `id`, for the agent that waits ([`Approvals::ask_status`]):
-    /// [`Status::Approved`] after the approval of its owner. Then ask for a credential.
-    ///
-    /// Cost class: [`Verify`](crate::limits::Class::Verify). One keyed read.
-    ///
-    /// # Errors
-    ///
-    /// [`Error::Approval`] for each refusal of [`Approvals::ask_status`], such as [`approval::Error::Denied`].
-    /// [`Error::Store`] if the read fails.
-    pub async fn grant_request_status(&self, id: &InstanceId) -> Result<Status, Error<<S as Store>::Error>> {
-        Ok(self.approvals().ask_status(&mut self.store(), id, self.now()).await?)
-    }
-
-    /// The status of the instance `id`, for the agent that waits for the approval of its owner
+    /// The status of the instance or the grant request `id`, for the agent that waits for its owner
     /// ([`Approvals::status`]).
     ///
-    /// Cost class: [`Verify`](crate::limits::Class::Verify). The reads of [`Approvals::status`].
+    /// Cost class: [`Verify`](crate::limits::Class::Verify). The read of [`Approvals::status`].
     ///
     /// # Errors
     ///
-    /// [`Error::Approval`] for each refusal of [`Approvals::status`], such as [`approval::Error::Instance`] for an
-    /// instance that ended. [`Error::Store`] if a read fails.
+    /// [`Error::Approval`] for each refusal of [`Approvals::status`], such as [`approval::Error::Instance`] for a request
+    /// that ended. [`Error::Store`] if the read fails.
     pub async fn approval_status(&self, id: &InstanceId) -> Result<Status, Error<<S as Store>::Error>> {
         Ok(self.approvals().status(&mut self.store(), id, self.now()).await?)
     }
@@ -275,7 +271,8 @@ impl<S: Store + Journal + Clone> Auth<S> {
     /// approval that the operation needs, and keeps the audit record.
     ///
     /// When the operation needs an approval and has none, the call asks the owner and refuses with [`Error::Waiting`].
-    /// Answer the agent with it. After the approval, the agent sends the same request again.
+    /// Answer the agent with it. In the time [`APPROVAL_LIFETIME`](approval::APPROVAL_LIFETIME) after the approval, the agent
+    /// sends the same request again.
     ///
     /// The same operation under the same identity gives the receipt of the first commit, also when that commit took the
     /// last units of the budget or the approval. So after a lost answer the agent sends the same operation again, and
@@ -292,7 +289,8 @@ impl<S: Store + Journal + Clone> Auth<S> {
     ///
     /// Cost class: [`Mutate`](crate::limits::Class::Mutate). The read of [`Granted::charge`], and one commit. An approval adds
     /// the read of [`Approvals::consume`]. Each conflict with another operation adds the same reads and one commit. A refusal
-    /// adds one read, and a request to the owner adds the reads and the commit of [`Approvals::request`].
+    /// adds one read, and a request to the owner adds the reads and the commit of [`Approvals::request`], again after each
+    /// conflict.
     ///
     /// # Errors
     ///
@@ -367,7 +365,7 @@ impl<S: Store + Journal + Clone> Auth<S> {
     }
 
     /// [`Error::Waiting`] after a request in `slot` to the owner of `scope` for the approval of `operation`, when `refused`
-    /// is the absence of that approval. It gives each other error of the request, or `refused`.
+    /// says that no approval of it is usable. It gives each other error of the request, or `refused`.
     pub(super) async fn ask(
         &self,
         slot: &mut Slot<'_, S>,
@@ -375,29 +373,33 @@ impl<S: Store + Journal + Clone> Auth<S> {
         operation: &Operation,
         refused: Error<<S as Store>::Error>,
     ) -> Error<<S as Store>::Error> {
-        if !matches!(
-            refused,
-            Error::Approval(approval::Error::Approval | approval::Error::Expired)
-        ) {
+        use approval::Error::{Approval, Denied, Expired};
+        if !matches!(refused, Error::Approval(Approval | Expired | Denied(_))) {
             return refused;
         }
-        let asked = async {
-            let now = self.now();
-            let (store, _, random) = slot.parts();
-            let approvals = self.approvals();
-            let request = approvals.request(store, scope, operation, LIFETIME_MAX, now, random);
-            let (proposed, instance) = request.await?;
-            if let Some((proposal, plan)) = proposed {
-                slot.commit(proposal, plan, now).await?;
+        let approvals = self.approvals();
+        // Each conflict with another request of the owner took one slot.
+        for _ in 0..approval::OWNER_PENDING_MAX {
+            let asked = async {
+                let now = self.now();
+                let (store, _, random) = slot.parts();
+                let (proposed, instance) = approvals.request(store, scope, operation, now, random).await?;
+                if let Some((proposal, plan)) = proposed {
+                    slot.commit(proposal, plan, now).await?;
+                }
+                Ok(Waiting {
+                    instance: instance.id,
+                    expires: instance.expires,
+                    page: format!("{}?instance={}", self.approval_page(), instance.id.text()),
+                })
+            };
+            match asked.await {
+                Ok(waiting) => return Error::Waiting(Box::new(waiting)),
+                // Nothing committed.
+                Err(Error::Outcome(Recovery::Restart)) => {}
+                Err(error) => return error,
             }
-            Ok(Waiting {
-                instance: instance.id,
-                expires: instance.expires,
-                page: format!("{}?instance={}", self.approval_page(), instance.id.text()),
-            })
-        };
-        asked
-            .await
-            .map_or_else(|error| error, |waiting| Error::Waiting(Box::new(waiting)))
+        }
+        Error::Outcome(Recovery::Restart)
     }
 }

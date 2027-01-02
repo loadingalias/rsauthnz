@@ -559,7 +559,7 @@ impl Application<'_> {
 /// call checks both actions, and refuses with no request to the owner when the grant does not name the tag. For a push
 /// that needs an approval, it asks the owner once, and the approval page shows the operation that the application built
 /// and both permissions. After the approval, the client sends the same request again, and one call holds or executes the
-/// push once. A denial refuses the push, and starts the cool-down of the agent.
+/// push once. A denial refuses the push with the reason of the owner, and starts the cool-down of the agent.
 #[test]
 fn one_request_of_a_standard_client_takes_one_check_one_approval_and_one_hold_in_each_process() {
     const PUSH: &str = r#""resource":"test:doc-1","action":"test:doc.read""#;
@@ -626,11 +626,20 @@ fn one_request_of_a_standard_client_takes_one_check_one_approval_and_one_hold_in
         assert_eq!(kind(hold()), Ok(held), "{name}: a repeated hold");
         assert_eq!([execute("8"), execute("8")].map(kind), [Ok(true), Ok(false)], "{name}");
 
-        let deny = format!(r#"{{"set":"{}"}}"#, member(&denied, "set"));
+        let deny = format!(r#"{{"set":"{}","reason":"It has no notes."}}"#, member(&denied, "set"));
         site.post(&mut owner, "/approvals/deny", deny.as_bytes());
-        for (release, recovery) in [("9", Recovery::Refuse), ("10", Recovery::Restart)] {
-            let refused = ProblemKind::Caused(recovery, Cause::ApprovalDenied);
-            assert_eq!(kind(execute(release)), Err(refused), "{name}: {release}");
+        let refusals = [
+            ("9", Recovery::Refuse, Some("It has no notes.")),
+            ("10", Recovery::Restart, None),
+        ];
+        for (release, recovery, reason) in refusals {
+            let refused = execute(release).expect_err("a denial");
+            let caused = ProblemKind::Caused(recovery, Cause::ApprovalDenied);
+            assert_eq!(
+                (refused.kind(), refused.reason()),
+                (caused, reason),
+                "{name}: {release}"
+            );
         }
         let (_, agents) = site.send(&mut owner, "GET", "/agents", b"");
         assert!(agents.contains(r#""sum":120"#), "{name}: {agents}");

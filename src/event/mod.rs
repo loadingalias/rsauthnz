@@ -115,6 +115,7 @@ types! {
     AccountPurged = "https://schemas.openid.net/secevent/risc/event-type/account-purged",
     ApprovalRequested = "https://github.com/loadingalias/rsauthnz/blob/main/docs/content/events.md#approval-requested-1",
     GrantRequested = "https://github.com/loadingalias/rsauthnz/blob/main/docs/content/events.md#grant-requested-1",
+    ApprovalEnded = "https://github.com/loadingalias/rsauthnz/blob/main/docs/content/events.md#approval-ended-1",
 }
 
 /// The URI of each type of event that a receiver can ask for. Each stream also gives the verification event of SSF 1.0
@@ -263,7 +264,7 @@ impl Owed {
                         match &**name {
                             name if SUBJECT.contains(&name) => {}
                             "expires" => event.member(name).u64(text.parse().unwrap_or_default())?,
-                            "instance" | "request" => {
+                            "instance" | "request" if !self.event.is(Type::ApprovalEnded) => {
                                 event.member(name).str(text)?;
                                 event.member("page").str(&format!("{page}?{name}={text}"))?;
                             }

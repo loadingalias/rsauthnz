@@ -13,7 +13,7 @@ use operation_approval::agent::Connection;
 use operation_approval::notifier::Notifier;
 use operation_approval::{Error, NOTIFIER_SECRET, directory};
 
-/// The time between two polls. An approval waits for at most 5 minutes.
+/// The time between two polls. A payment waits for 5 minutes.
 const POLL_INTERVAL: Duration = Duration::from_secs(1);
 
 /// The longest wait for one answer of the bank.

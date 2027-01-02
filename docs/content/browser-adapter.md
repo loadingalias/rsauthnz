@@ -79,7 +79,7 @@ default is the page of the call. Version 0.1.0 always opens `/`.
 | `grant(agent, terms)` * | Gives a grant, which replaces the earlier grant of the agent |
 | `revokeGrant(agent)`, `revokeAgent(agent)` | Ends the grant, or the agent. With `{ until, holds }`, an [open hold](budgets.md#wait-for-open-holds-after-a-revocation) can still commit |
 | `approvals()` | What [waits for the person](operation-approval.md#list-what-waits-for-the-owner): `{ approvals, requests }` |
-| `approvalReview()`, `approvalApprove(review)`, `approvalDeny(review)` | The review of an [operation](operation-approval.md) and the decision of its owner |
+| `approvalReview()`, `approvalApprove(review)`, `approvalDeny(review, { reason })` | The review of an [operation](operation-approval.md) and the decision of its owner. The agent gets the optional `reason` |
 | `authorization()` | The OAuth request of your [consent page](bearer-bridge.md#show-the-consent-page): `{ client, resource, requested }` |
 | `approveClient(terms)` *, `denyClient()` | Sends the browser back to the client, with a code or with a refusal |
 | `cliRequest(code)` | The [CLI](cli.md#enroll-the-cli-from-a-browser) of a user code, for the review of the person |

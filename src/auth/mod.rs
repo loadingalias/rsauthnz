@@ -2133,6 +2133,13 @@ impl<E> Recover for Error<E> {
             _ => None,
         }
     }
+
+    fn reason(&self) -> Option<&str> {
+        match self {
+            Self::Approval(error) => error.reason(),
+            _ => None,
+        }
+    }
 }
 
 impl<E: fmt::Display> fmt::Display for Error<E> {

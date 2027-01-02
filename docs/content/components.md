@@ -2,7 +2,7 @@
 
 The route set serves a module at `/rsauthnz-components.js`. It has one HTML element for each journey of a person, from the sign-in
 to the approval of an agent. An element shows the state of the server, runs each step, and tells the person each result. The module
-needs no build step and no other package, and it is about 19 KB with gzip. Version 0.1.0 does not have it.
+needs no build step and no other package, and it is about 20 KB with gzip. Version 0.1.0 does not have it.
 
 ```html
 <!doctype html>
@@ -32,7 +32,7 @@ A person makes an account on this page, and then manages it there. [`rsauthnz-si
 | `<rsauthnz-agent>` | Reviews a [new agent](agent-enrollment.md), and gives its first access | `/agent` |
 | `<rsauthnz-cli>` | Reviews a [new CLI](cli.md#prepare-the-site) | The page that your CLI opens, such as `/cli` |
 | `<rsauthnz-consent>` | Gives access to an [OAuth client](bearer-bridge.md#show-the-consent-page) | `/oauth/authorize` |
-| `<rsauthnz-approval>` | [Approves an operation](operation-approval.md#show-the-approval-page) or a grant request, and lists what waits | `/approve` |
+| `<rsauthnz-approval>` | [Approves an operation](operation-approval.md#show-the-approval-page) or a grant request, or denies it with a reason for the agent. Lists what waits | `/approve` |
 
 - A signed-out person gets one sign-in, and then the journey of the page. So a review page needs no `<rsauthnz-sign-in>`.
 - A change that needs a [recent sign-in](accounts.md#fresh-user-verification) asks for the passkey, and then runs. A person with

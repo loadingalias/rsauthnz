@@ -1096,6 +1096,19 @@ class Approval extends Component {
     return this.end(event, text, " ", el("a", { href: "?" }, t("Show what waits")));
   }
 
+  // The button that denies with `send`, and the closed part that denies with a reason.
+  #deny(send) {
+    const deny = async ({ reason } = {}) => {
+      // The agent gets what the person sees, so a character that shows nothing goes, such as the joiner of a family emoji.
+      await send(reason?.replace(/[\p{C}\p{DI}\u2028\u2029\u2800]/gu, "").normalize());
+      return this.#decided("denied", t("Denied."));
+    };
+    // The server takes 512 bytes, and each unit of this length has 3 at most.
+    const reason = { name: "reason", required: true, maxLength: 170, autocomplete: "off" };
+    return [this.button(t("Deny"), deny), more(t("Deny with a reason"),
+      this.form(t("Deny with this reason"), [field(t("Reason for the agent"), reason)], deny))];
+  }
+
   async #operations() {
     const [review, all] = await Promise.all([approvalReview(this.search), agents()]);
     // Each card is complete before it reaches the page, and the button approves only this review.
@@ -1103,6 +1116,7 @@ class Approval extends Component {
     const quoted = cards.some((card) => card.querySelector("q"));
     const ends = t("This request ends at {time}.", { time: when(review.expires, EXACT) });
     const name = nameOf(review.agent, all);
+    const [deny, reasoned] = this.#deny((reason) => approvalDeny(review, { reason }));
     return Object.assign([
       note(t("Your agent {name} asks for this:", { name })), ...cards,
       quiet(ends, quoted && ` ${t("The agent wrote each text in quotes.")}`),
@@ -1111,10 +1125,8 @@ class Approval extends Component {
         const [count, total] = [(await approvalApprove(review)).instances.length, cards.length];
         return this.#decided("approved", count === total ? t("Approved.")
           : t("Approved {count} of {total}. The others ended.", { count, total }));
-      }), this.button(t("Deny"), async () => {
-        await approvalDeny(review);
-        return this.#decided("denied", t("Denied."));
-      })),
+      }), deny),
+      reasoned,
     ], { asked: review });
   }
 
@@ -1126,6 +1138,7 @@ class Approval extends Component {
     const given = asked.held.map(capped);
     const terms = access(given, given, { until: deadline, latest: deadline, held });
     const missing = permissions.filter((wanted) => !given.some((one) => same(one, wanted))).map(named);
+    const [deny, reasoned] = this.#deny((reason) => change("/grant-requests/deny", { request, reason }));
     return Object.assign([
       el("h2", {}, t("{name} asks for access", { name })),
       facts(
@@ -1138,12 +1151,8 @@ class Approval extends Component {
       this.form(t("Approve"), terms.nodes, async () => {
         await change("/grant-requests/approve", { request, ...terms.read() });
         return this.#decided("approved", t("Approved."));
-      }, {
-        others: [this.button(t("Deny"), async () => {
-          await change("/grant-requests/deny", { request });
-          return this.#decided("denied", t("Denied."));
-        })],
-      }),
+      }, { others: [deny] }),
+      reasoned,
     ], { asked });
   }
 }

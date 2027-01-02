@@ -196,25 +196,31 @@ agent as `application`.
 | --- | --- |
 | `instance` | The identity of the request |
 | `page` | The address of the approval page |
-| `expires` | The end of the request in Unix seconds, at most 5 minutes after the request |
+| `title` | The title of the type of the operation, such as `Payment`. It has no text of the agent |
+| `expires` | The end of the request in Unix seconds |
 
 Send the owner a notice with the link `page`, and send none after `expires`. The `sub` of `user` is the account of the owner: find
 their phone or their chat with it. The notice approves nothing, because the page needs the session and the passkey of the owner.
 
-A notifier asks for only this type and `grant-requested-1`. The
+A notifier asks for only this type, `grant-requested-1`, and `approval-ended-1`. The
 [operation approval example](operation-approval-example.md) has one.
 
 ### grant-requested-1
 
 An agent asks its owner for a [grant](grants.md#let-an-agent-ask-for-a-grant). The claims are those of `approval-requested-1`,
-with `request` in place of `instance`. The request waits for at most 24 hours.
+with `request` in place of `instance`, and with no `title`.
+
+### approval-ended-1
+
+A request of an agent waits no more, so take its notice away. The subject is that of the request, and `instance` or `request`
+names it. `outcome` is `approved`, `denied`, or `ended`. A request ends when its agent or its grant ends or changes. A request
+that waits until its `expires` gives no event.
 
 ### Changes with no event
 
 - The end of a session, a grant, or a credential at its own time, and a renewal.
 - A new name of an account, a passkey, or an agent.
 - An invitation, and an agent or a CLI that waits for its enrollment.
-- The decision on a request, and its end with its agent or its grant.
 
 ## Push the events
 

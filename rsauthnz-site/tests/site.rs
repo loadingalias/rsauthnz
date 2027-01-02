@@ -357,6 +357,11 @@ fn a_wrong_site_file_names_its_field() {
         ),
         ("\"cost\": \"price\"", "\"cost\": \"article\"", "operations[0]: "),
         (
+            "\"cost\": \"price\"",
+            "\"cost\": \"price\", \"wait\": \"25h\"",
+            "operations[0]: the wait is",
+        ),
+        (
             "\"limit\": 5000",
             "\"limit\": -1",
             "permissions[0].budget.limit: it must be a whole number",

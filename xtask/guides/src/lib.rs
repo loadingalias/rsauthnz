@@ -121,9 +121,9 @@ guides! {
     }
     cli { let operation: [u8; 16] = any(); }
     client {
-        use agent::ENROLLMENT_LIFETIME;
+        use {agent::ENROLLMENT_LIFETIME, approval::Status};
         fn save(_: &Id<Agent>) -> io::Result<()> { any() }
-        let (code, operation): (String, [u8; 16]) = any();
+        let (code, operation, response): (String, [u8; 16], http::Response<Vec<u8>>) = any();
         let (listener, path): (Listener, std::path::PathBuf) = any();
     }
     credential_format {

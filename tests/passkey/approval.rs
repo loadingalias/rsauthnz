@@ -6,7 +6,7 @@ use core::ops::Range;
 
 use rsauthnz::approval::{
     self, Approvals, Approved, Ask, Asked, Declaration, FIELDS_MAX, Field, FieldKind, FieldValue, Instance, InstanceId,
-    LIFETIME_MAX, OWNER_PENDING_MAX, Operation, PENDING_MAX, Request, Set, Type,
+    Operation, PENDING_MAX, Request, Set, Status, Type, WAIT_MAX,
 };
 use rsauthnz::crypto::Primitive;
 use rsauthnz::grant::Window;
@@ -14,7 +14,7 @@ use rsauthnz::id::{OperationType, Unit};
 use rsauthnz::passkey::{self, Assertion};
 use rsauthnz::retire::Retirement;
 use rsauthnz::store::{self, Progress};
-use rsauthnz::transition::{Recover as _, Recovery};
+use rsauthnz::transition::{Cause, Recover as _, Recovery};
 use rsauthnz_conformance::suite::Fault;
 use rscodec::base64::Profile::Url;
 
@@ -25,7 +25,7 @@ use super::child::allowance;
 use super::*;
 
 /// The type `acme:deploy` at `version` that the application declares, whose environment field has the label
-/// `environment`: the repository, the reference, and the environment.
+/// `environment`: the repository, the reference, and the environment. Its request waits for one minute.
 fn deploy_type(version: u64, environment: &str) -> Type {
     let id = Id::<OperationType>::new("acme", "deploy").expect("a type identifier");
     let fields = vec![
@@ -37,7 +37,8 @@ fn deploy_type(version: u64, environment: &str) -> Type {
             FieldKind::Choice(["Staging".into(), "Production".into()].into()),
         ),
     ];
-    Type::new(id, version, "Deploy", fields, None).expect("a type")
+    let declared = Type::new(id, version, "Deploy", fields, None).expect("a type");
+    declared.with_wait(Duration::from_mins(1)).expect("a wait")
 }
 
 /// The deploy of `repo-x` at `reference` to the environment of the index `environment`, of the type `declared`.
@@ -81,9 +82,6 @@ fn one(instance: &Instance) -> Set {
     Set::new(core::slice::from_ref(instance)).expect("a set of one")
 }
 
-/// A pending instance lasts one minute in these tests.
-const MINUTE: Duration = Duration::from_secs(60);
-
 /// The permission of the deploy of `repo-x`, which needs the approval of the owner.
 fn deploy() -> Permission {
     Permission {
@@ -103,25 +101,16 @@ impl Grantor {
         grantor
     }
 
-    /// The instance of the approval of `operation` for `scope`, which ends after `lifetime`, at `seconds`, and its
-    /// change when it is new.
+    /// The instance of the approval of `operation` for `scope` at `seconds`, and its change when it is new.
     fn ask(
         &mut self,
         scope: &Granted,
         operation: &Operation,
-        lifetime: Duration,
         seconds: u64,
     ) -> Result<(Option<(Proposal, Plan)>, Instance), approval::Error> {
         let approvals = Approvals::new(self.grants.clone());
         let site = &mut self.world.site;
-        let request = approvals.request(
-            &mut site.node.memory,
-            scope,
-            operation,
-            lifetime,
-            at(seconds),
-            &mut site.random,
-        );
+        let request = approvals.request(&mut site.node.memory, scope, operation, at(seconds), &mut site.random);
         ready(request).map_err(|failure| match failure {
             approval::Failure::Refused(error) => error,
             approval::Failure::Store(error) => panic!("the read failed: {error}"),
@@ -150,7 +139,7 @@ impl Grantor {
 
     /// The pending instance of the approval of `operation` for `scope`, committed at `seconds`.
     fn committed_of(&mut self, scope: &Granted, operation: &Operation, seconds: u64) -> Instance {
-        let (change, instance) = self.ask(scope, operation, MINUTE, seconds).expect("a request");
+        let (change, instance) = self.ask(scope, operation, seconds).expect("a request");
         let change = change.expect("a new instance");
         assert!(matches!(self.world.commit(change), Outcome::Accepted(_)));
         instance
@@ -227,16 +216,17 @@ impl Grantor {
         })
     }
 
-    /// The proposal of the denial of the instances `ids` by `owner` at `seconds`.
+    /// The proposal of the denial of the instances `ids` by `owner` with the reason `reason` at `seconds`.
     fn deny(
         &mut self,
         owner: &Id<Human>,
         ids: &[InstanceId],
+        reason: Option<&str>,
         seconds: u64,
     ) -> Result<(Proposal, Plan), approval::Error> {
         let approvals = Approvals::new(self.grants.clone());
         let site = &mut self.world.site;
-        let deny = approvals.deny(&mut site.node.memory, owner, ids, at(seconds), &mut site.random);
+        let deny = approvals.deny(&mut site.node.memory, owner, ids, reason, at(seconds), &mut site.random);
         ready(deny).map_err(|failure| match failure {
             approval::Failure::Refused(error) => error,
             approval::Failure::Store(error) => panic!("the read failed: {error}"),
@@ -245,7 +235,7 @@ impl Grantor {
 
     /// Commits the denial of the instance `id` by alice at `seconds`.
     fn denied_by_alice(&mut self, id: &InstanceId, seconds: u64) {
-        let denial = self.deny(&super::alice(), &[*id], seconds).expect("a denial");
+        let denial = self.deny(&super::alice(), &[*id], None, seconds).expect("a denial");
         assert!(matches!(self.world.commit(denial), Outcome::Accepted(_)));
     }
 
@@ -274,8 +264,7 @@ impl Grantor {
             proof: &proof,
         };
         let (approvals, site) = (Approvals::new(self.grants.clone()), &mut self.world.site);
-        ready(approvals.ask(&mut site.node.memory, ask, at(seconds), &mut site.random)).map_err(|failure| match failure
-        {
+        ready(approvals.ask(&mut site.node.memory, ask, at(seconds))).map_err(|failure| match failure {
             approval::Failure::Refused(error) => error,
             approval::Failure::Store(error) => panic!("the read failed: {error}"),
         })
@@ -309,10 +298,10 @@ impl Grantor {
         node.run();
     }
 
-    /// The pending instance `id` at `seconds`.
-    fn pending(&mut self, id: &InstanceId, seconds: u64) -> Result<Instance, approval::Error> {
+    /// What the agent learns of the request `id` at `seconds`.
+    fn status(&mut self, id: &InstanceId, seconds: u64) -> Result<Status, approval::Error> {
         let approvals = Approvals::new(self.grants.clone());
-        let read = approvals.instance(&mut self.world.site.node.memory, id, at(seconds));
+        let read = approvals.status(&mut self.world.site.node.memory, id, at(seconds));
         ready(read).map_err(|failure| match failure {
             approval::Failure::Refused(error) => error,
             approval::Failure::Store(error) => panic!("the read failed: {error}"),
@@ -321,31 +310,31 @@ impl Grantor {
 }
 
 /// Contract: an agent has one instance of one operation. A second request for it gives the instance that waits and
-/// changes nothing, also after its approval, so its owner sees it one time. After its end the next request replaces it,
-/// with another nonce and another challenge, and the list of the owner has it one time.
+/// changes nothing, also after its approval, so its owner sees it one time. After the end of the approval the next request
+/// replaces it, with another nonce and another challenge, and the list of the owner has it one time.
 #[test]
 fn an_operation_has_one_instance_and_after_its_end_the_next_one_has_another_challenge() {
     let mut grantor = Grantor::deployer();
     let scope = grantor.check(API, "repo-x", "repo.deploy", 31).expect("a use");
     assert!(scope.needs_approval());
     let first = grantor.committed(&scope, 31);
-    assert_eq!(grantor.pending(&first.id, 32), Ok(first.clone()));
+    assert_eq!(grantor.review(&[first.id], 32), Ok((vec![first.clone()], one(&first))));
     let waits = |grantor: &mut Grantor, seconds| {
-        let (change, instance) = grantor.ask(&scope, &production(), MINUTE, seconds).expect("a request");
+        let (change, instance) = grantor.ask(&scope, &production(), seconds).expect("a request");
         assert!(change.is_none(), "a request at {seconds} asks the owner again");
         instance
     };
     assert_eq!(waits(&mut grantor, 32), first);
     grantor.approved_by_alice(&first, 33);
-    assert_eq!(waits(&mut grantor, 34), first);
+    assert_eq!(waits(&mut grantor, 331), first);
 
-    assert_eq!(grantor.approval(&first.id, 91).err(), Some(approval::Error::Expired));
-    let second = grantor.committed(&scope, 91);
+    assert_eq!(grantor.approval(&first.id, 333).err(), Some(approval::Error::Expired));
+    let second = grantor.committed(&scope, 333);
     assert_eq!((second.id, &second.request), (first.id, &first.request));
     assert_ne!(second.nonce, first.nonce);
     assert_ne!(one(&second).challenge(), one(&first).challenge());
     let approvals = Approvals::new(grantor.grants.clone());
-    let listed = ready(approvals.list(&mut grantor.world.site.node.memory, &super::alice(), at(92)));
+    let listed = ready(approvals.list(&mut grantor.world.site.node.memory, &super::alice(), at(334)));
     assert_eq!(listed.expect("a list").0, [second]);
 }
 
@@ -513,7 +502,10 @@ fn the_default_limits_hold_an_approval_of_the_largest_forms() {
     let mut grantor = Grantor::deployer();
     let mut scope = grantor.check(API, "repo-x", "repo.deploy", 31).expect("a use");
     let instance = grantor.committed_of(&scope, &largest, 31);
-    assert_eq!(grantor.pending(&instance.id, 31), Ok(instance.clone()));
+    assert_eq!(
+        grantor.review(&[instance.id], 31),
+        Ok((vec![instance.clone()], one(&instance)))
+    );
     grantor.approved_by_alice(&instance, 32);
     grantor.consume(&mut scope, &largest, 33).expect("a consumption");
 }
@@ -623,30 +615,66 @@ fn a_value_outside_its_kind_or_a_type_out_of_its_bounds_refuses() {
     }
 }
 
-/// Contract: a lifetime past [`LIFETIME_MAX`] or of zero refuses before any digest or commit, and a permission with no
-/// approval mark makes no instance. An instance never outlives its scope.
+/// Contract: a type cannot declare a wait under one second or past [`WAIT_MAX`], and a permission with no approval mark
+/// makes no instance. No request waits past the end of its grant.
 #[test]
-fn a_lifetime_out_of_its_bounds_refuses_and_an_instance_ends_with_its_scope() {
-    let mut grantor = Grantor::deployer();
-    let scope = grantor.check(API, "repo-x", "repo.deploy", 31).expect("a use");
-    for lifetime in [LIFETIME_MAX + Duration::from_secs(1), Duration::ZERO] {
-        assert_eq!(
-            grantor.ask(&scope, &production(), lifetime, 31).err(),
-            Some(approval::Error::Lifetime)
-        );
+fn a_wait_out_of_its_bounds_refuses_and_a_request_ends_with_its_grant() {
+    let second = Duration::from_secs(1);
+    for wait in [Duration::ZERO, Duration::from_millis(999), WAIT_MAX + second] {
+        let declared = deploy_type(1, "Environment").with_wait(wait);
+        assert_eq!(declared.err(), Some(Declaration::Wait));
     }
+    let mut grantor = Grantor::deployer();
     let read = grantor.check(API, "repo-x", "repo.read", 32).expect("a use");
     assert_eq!(
-        grantor.ask(&read, &production(), MINUTE, 32).err(),
+        grantor.ask(&read, &production(), 32).err(),
         Some(approval::Error::NotRequired)
     );
 
-    // The scope ends at the grant deadline, 3,600 seconds past the start.
+    // The grant ends 3,600 seconds past the start.
     let late = grantor.check(API, "repo-x", "repo.deploy", 3_590).expect("a use");
-    let (_, instance) = grantor
-        .ask(&late, &production(), LIFETIME_MAX, 3_590)
-        .expect("a request");
+    let (_, instance) = grantor.ask(&late, &production(), 3_590).expect("a request");
     assert_eq!(instance.expires, time(3_600));
+}
+
+/// Contract: a request waits for the time that its type declares, also after the end of the credential of its agent. An
+/// approval in the last second of a request serves after the end of that request. An approval after 23 hours runs its
+/// operation one time, and it refuses 6 minutes after it, when the request would still wait.
+#[test]
+fn a_request_waits_as_its_type_says_and_its_approval_serves_for_five_minutes() {
+    const HOUR: u64 = 3_600;
+    let mut grantor = Grantor::deployer();
+    let (_, fresh) = grantor.world.session();
+    grantor.issue(&fresh, &[deploy()], time(48 * HOUR), 31);
+    let mut scope = grantor.check(API, "repo-x", "repo.deploy", 32).expect("a use");
+    let short = grantor.committed(&scope, 32);
+    grantor.approved_by_alice(&short, 32 + 58);
+    grantor
+        .consume(&mut scope, &production(), 32 + 300)
+        .expect("a consumption after the end of the request");
+
+    let patient = deploy_type(1, "Environment").with_wait(WAIT_MAX).expect("a wait");
+    let patient = deploy_of(&patient, "v3", 1);
+    let instance = grantor.committed_of(&scope, &patient, 33);
+    assert_eq!(instance.expires, time(33 + 24 * HOUR));
+    let approved = 23 * HOUR;
+    assert!(scope.deadline() < time(approved), "the credential ends before");
+    grantor.approved_by_alice(&instance, approved);
+    let mut late = grantor
+        .check(API, "repo-x", "repo.deploy", approved + 360)
+        .expect("a use");
+    assert_eq!(
+        grantor.consume(&mut late, &patient, approved + 360),
+        Err(approval::Error::Expired)
+    );
+    let used = approved + 298;
+    let mut scope = grantor.check(API, "repo-x", "repo.deploy", used).expect("a use");
+    grantor.consume(&mut scope, &patient, used).expect("a consumption");
+    assert!(matches!(grantor.deploy(&scope, "deploy-1", used), Outcome::Accepted(_)));
+    assert_eq!(
+        grantor.consume(&mut scope, &patient, used),
+        Err(approval::Error::Approval)
+    );
 }
 
 /// Contract: an assertion for one instance cannot approve the next instance of the identical operation, and the approval
@@ -685,7 +713,7 @@ fn an_assertion_for_one_instance_cannot_approve_the_next_one_of_an_identical_ope
         grantor.approve(&one(&first), &again, 95).err(),
         Some(approval::Error::Instance)
     );
-    assert_eq!(grantor.pending(&first.id, 95).err(), Some(approval::Error::Instance));
+    assert_eq!(grantor.review(&[first.id], 95).err(), Some(approval::Error::Instance));
 }
 
 /// Contract: an approval whose passkey counter did not advance records the possible-clone signal in its receipt and in
@@ -965,7 +993,7 @@ fn another_agent_an_ended_approval_or_a_restore_refuses_the_consumption() {
     let instance = grantor.committed(&scope, 31);
     grantor.approved_by_alice(&instance, 32);
     assert_eq!(
-        grantor.consume(&mut scope, &production(), 31 + 60),
+        grantor.consume(&mut scope, &production(), 32 + 300),
         Err(approval::Error::Expired)
     );
 
@@ -1009,16 +1037,17 @@ fn a_revocation_or_a_change_of_the_mark_before_the_commit_conflicts() {
     grantor.approval(&instance.id, 38).unwrap();
 }
 
-/// Contract: an agent holds at most [`PENDING_MAX`] pending instances. The next request refuses with a typed error and
-/// recovery `Restart`, and a request of another agent of the owner commits.
+/// Contract: at most [`PENDING_MAX`] requests of an agent wait. The next one refuses with a typed error, the recovery
+/// `Restart`, and its cause, and a request of another agent of the owner commits.
 #[test]
 fn a_request_over_the_pending_limit_of_an_agent_refuses_and_another_agent_asks() {
     let mut grantor = Grantor::deployer();
     let scope = grantor.check(API, "repo-x", "repo.deploy", 31).expect("a use");
     grantor.waiting(&scope, 0..PENDING_MAX, 31);
-    let refused = grantor.ask(&scope, &production(), MINUTE, 32).err();
+    let refused = grantor.ask(&scope, &production(), 32).err();
     assert_eq!(refused, Some(approval::Error::Pending));
-    assert_eq!(refused.map(|error| error.recovery()), Some(Recovery::Restart));
+    let answer = refused.map(|error| (error.recovery(), error.cause()));
+    assert_eq!(answer, Some((Recovery::Restart, Some(Cause::ApprovalsFull))));
 
     grantor.agent = grantor.world.enrolled_at(4, 40);
     grantor.holder = 4;
@@ -1028,28 +1057,25 @@ fn a_request_over_the_pending_limit_of_an_agent_refuses_and_another_agent_asks()
     grantor.committed(&other, 46);
 }
 
-/// Contract: the consumption of an approval frees the slot of its instance, and the expiry pass frees the slot of each
-/// instance that ended. After each, the next request of the agent commits.
+/// Contract: the approval of an instance frees its slot, and the expiry pass frees the slot of each instance that ended.
+/// After each, the next request of the agent commits.
 #[test]
-fn a_consumption_or_the_end_of_an_instance_frees_its_slot() {
+fn an_approval_or_the_end_of_an_instance_frees_its_slot() {
     let mut grantor = Grantor::deployer();
-    let mut scope = grantor.check(API, "repo-x", "repo.deploy", 31).expect("a use");
+    let scope = grantor.check(API, "repo-x", "repo.deploy", 31).expect("a use");
     let first = grantor.committed(&scope, 31);
     grantor.waiting(&scope, 1..PENDING_MAX, 31);
     grantor.approved_by_alice(&first, 32);
-    grantor.consume(&mut scope, &production(), 33).expect("a consumption");
-    assert!(matches!(grantor.deploy(&scope, "deploy-1", 33), Outcome::Accepted(_)));
-    let scope = grantor.check(API, "repo-x", "repo.deploy", 34).expect("a use");
-    grantor.committed(&scope, 34);
+    grantor.committed_of(&scope, &release(PENDING_MAX), 33);
     assert_eq!(
-        grantor.ask(&scope, &release(PENDING_MAX), MINUTE, 34).err(),
+        grantor.ask(&scope, &release(PENDING_MAX + 1), 33).err(),
         Some(approval::Error::Pending)
     );
 
-    // The instances end at 91 and 94.
+    // The instances end at 91 and 93.
     grantor.expire(95);
     let scope = grantor.check(API, "repo-x", "repo.deploy", 95).expect("a use");
-    grantor.committed(&scope, 95);
+    grantor.committed_of(&scope, &release(PENDING_MAX + 1), 95);
 }
 
 /// Contract: concurrent requests of one agent commit at most [`PENDING_MAX`] instances. Of two requests that read the
@@ -1060,13 +1086,13 @@ fn concurrent_requests_at_the_limit_commit_at_most_the_limit() {
     let scope = grantor.check(API, "repo-x", "repo.deploy", 31).expect("a use");
     grantor.waiting(&scope, 1..PENDING_MAX, 31);
     let [first, second] = [PENDING_MAX, PENDING_MAX + 1].map(|at| {
-        let (change, _) = grantor.ask(&scope, &release(at), MINUTE, 32).expect("a request");
+        let (change, _) = grantor.ask(&scope, &release(at), 32).expect("a request");
         change.expect("a new instance")
     });
     assert!(matches!(grantor.world.commit(first), Outcome::Accepted(_)));
     assert!(matches!(grantor.world.commit(second), Outcome::Conflict));
     assert_eq!(
-        grantor.ask(&scope, &production(), MINUTE, 33).err(),
+        grantor.ask(&scope, &production(), 33).err(),
         Some(approval::Error::Pending)
     );
 }
@@ -1099,7 +1125,7 @@ fn an_operation_over_the_threshold_needs_an_approval_that_binds_its_cost() {
     assert!(!small.needs_approval());
     assert_eq!(grantor.enforce(&small, 31), Ok(()));
     assert_eq!(
-        grantor.ask(&small, &payment(50), MINUTE, 31).err(),
+        grantor.ask(&small, &payment(50), 31).err(),
         Some(approval::Error::NotRequired)
     );
     assert!(matches!(grantor.paid(&small, "pay-1", 31), Outcome::Accepted(_)));
@@ -1113,7 +1139,7 @@ fn an_operation_over_the_threshold_needs_an_approval_that_binds_its_cost() {
         Some(transition::Error::Approval)
     );
     assert_eq!(
-        grantor.ask(&large, &production(), MINUTE, 32).err(),
+        grantor.ask(&large, &production(), 32).err(),
         Some(approval::Error::Cost),
         "a type with no cost field pays no budget"
     );
@@ -1144,7 +1170,7 @@ fn a_denied_instance_cannot_be_approved_and_one_of_an_approval_and_a_denial_comm
     let [first, second] = [1, 2].map(|at| grantor.committed_of(&scope, &release(at), 31));
     let mallory = Id::new("acme", "mallory").expect("an identifier");
     assert_eq!(
-        grantor.deny(&mallory, &[first.id], 32).err(),
+        grantor.deny(&mallory, &[first.id], None, 32).err(),
         Some(approval::Error::Owner)
     );
 
@@ -1155,22 +1181,28 @@ fn a_denied_instance_cannot_be_approved_and_one_of_an_approval_and_a_denial_comm
     assert!(matches!(grantor.world.commit((approval, plan)), Outcome::Conflict));
     assert_eq!(
         grantor.approve(&one(&first), &assertion, 33).err(),
-        Some(approval::Error::Denied)
+        Some(approval::Error::Denied(None))
     );
-    assert_eq!(grantor.approval(&first.id, 33).err(), Some(approval::Error::Denied));
-    assert_eq!(grantor.pending(&first.id, 33).err(), Some(approval::Error::Denied));
     assert_eq!(
-        grantor.deny(&super::alice(), &[first.id], 33).err(),
-        Some(approval::Error::Denied)
+        grantor.approval(&first.id, 33).err(),
+        Some(approval::Error::Denied(None))
     );
-    assert_eq!(approval::Error::Denied.recovery(), Recovery::Refuse);
+    assert_eq!(
+        grantor.review(&[first.id], 33).err(),
+        Some(approval::Error::Denied(None))
+    );
+    assert_eq!(
+        grantor.deny(&super::alice(), &[first.id], None, 33).err(),
+        Some(approval::Error::Denied(None))
+    );
+    assert_eq!(approval::Error::Denied(None).recovery(), Recovery::Refuse);
 
     // The approval commits first, so a denial finds no pending instance.
-    let denial = grantor.deny(&super::alice(), &[second.id], 33).expect("a denial");
+    let denial = grantor.deny(&super::alice(), &[second.id], None, 33).expect("a denial");
     grantor.approved_by_alice(&second, 33);
     assert!(matches!(grantor.world.commit(denial), Outcome::Conflict));
     assert_eq!(
-        grantor.deny(&super::alice(), &[second.id], 34).err(),
+        grantor.deny(&super::alice(), &[second.id], None, 34).err(),
         Some(approval::Error::Instance)
     );
 }
@@ -1184,12 +1216,12 @@ fn a_denial_starts_the_cool_down_of_its_agent() {
     let scope = grantor.check(API, "repo-x", "repo.deploy", 31).expect("a use");
     let [first, second] = [1, 2].map(|at| grantor.committed_of(&scope, &release(at), 31));
     let others = grantor.waiting(&scope, 3..7, 31);
-    let (request, _) = grantor.ask(&scope, &production(), MINUTE, 32).expect("a request");
+    let (request, _) = grantor.ask(&scope, &production(), 32).expect("a request");
     grantor.denied_by_alice(&first.id, 32);
     let request = request.expect("a new instance");
     assert!(matches!(grantor.world.commit(request), Outcome::Conflict));
     let until = START + Duration::from_secs(32) + approval::COOL_DOWN;
-    let refused = grantor.ask(&scope, &production(), MINUTE, 33).err();
+    let refused = grantor.ask(&scope, &production(), 33).err();
     assert_eq!(refused, Some(approval::Error::CoolDown(until)));
     assert_eq!(refused.map(|error| error.recovery()), Some(Recovery::Restart));
     // Each later denial in the cool-down starts it again, whatever the order of the digests of the records.
@@ -1199,37 +1231,92 @@ fn a_denial_starts_the_cool_down_of_its_agent() {
     }
     let until = START + Duration::from_secs(34) + approval::COOL_DOWN;
     assert_eq!(
-        grantor.ask(&scope, &production(), MINUTE, 300).err(),
+        grantor.ask(&scope, &production(), 300).err(),
         Some(approval::Error::CoolDown(until))
     );
     grantor.committed(&scope, 334);
 }
 
-/// Contract: the pending instances of one owner stop at [`OWNER_PENDING_MAX`] across its agents. Of two agents that
-/// read the one free slot of their owner, one commits and the other conflicts. A denial frees the slot of its owner, so
-/// another agent of the owner asks again.
+/// Contract: the agent reads the reason of a denial in the status of its request and in the refusal of the same operation,
+/// and no text of the error names it. A reason that is empty, too long, or fails the text check refuses, and the request
+/// still waits. After the cool-down, the agent can ask for the same operation again.
 #[test]
-fn the_pending_instances_of_one_owner_stop_at_their_limit_and_a_denial_frees_one() {
+fn a_denial_gives_its_reason_to_the_agent_until_it_can_ask_again() {
+    let mut grantor = Grantor::deployer();
+    let mut scope = grantor.check(API, "repo-x", "repo.deploy", 31).expect("a use");
+    let instance = grantor.committed(&scope, 31);
+    let long = "a".repeat(approval::TEXT_BYTES_MAX + 1);
+    for reason in ["", "Approve\u{202E}", "one\ntwo", &long] {
+        let refused = grantor.deny(&super::alice(), &[instance.id], Some(reason), 32).err();
+        assert_eq!(refused, Some(approval::Error::Reason), "{reason:?}");
+    }
+    assert_eq!(grantor.status(&instance.id, 32), Ok(Status::Pending));
+
+    let reason = "Wait for the tests of v2.1.0";
+    let denial = grantor.deny(&super::alice(), &[instance.id], Some(reason), 33);
+    assert!(matches!(
+        grantor.world.commit(denial.expect("a denial")),
+        Outcome::Accepted(_)
+    ));
+    let denied = approval::Error::Denied(Some(reason.into()));
+    assert_eq!(
+        (denied.reason(), denied.to_string().contains("tests")),
+        (Some(reason), false)
+    );
+    // The request would end at 91, and the cool-down ends at 333.
+    for seconds in [34, 331] {
+        let status = grantor.status(&instance.id, seconds);
+        assert_eq!(status, Ok(Status::Denied(Some(reason.into()))));
+        let consumed = grantor.consume(&mut scope, &production(), seconds);
+        assert_eq!(consumed.err(), Some(denied.clone()));
+        assert_eq!(grantor.ask(&scope, &production(), seconds).err(), Some(denied.clone()));
+    }
+
+    let patient = deploy_type(1, "Environment").with_wait(WAIT_MAX).expect("a wait");
+    let later = deploy_of(&patient, "v3", 1);
+    let waits = grantor.committed_of(&scope, &later, 334);
+    let denial = grantor.deny(&super::alice(), &[waits.id], None, 335);
+    assert!(matches!(
+        grantor.world.commit(denial.expect("a denial")),
+        Outcome::Accepted(_)
+    ));
+    assert_eq!(grantor.status(&waits.id, 640), Ok(Status::Denied(None)));
+    let again = grantor.committed_of(&scope, &later, 640);
+    assert_eq!(again.id, waits.id);
+    assert_eq!(grantor.status(&again.id, 641), Ok(Status::Pending));
+}
+
+/// Contract: at most 16 requests wait for one owner across its agents, and an agent takes a slot only while it holds fewer
+/// than its owner has free. So four agents that ask without a pause leave a slot for a fifth one. Of two agents that read
+/// the slots at one time, one commits and the other conflicts. A denial frees the slot of its owner, so another agent of
+/// the owner asks again.
+#[test]
+fn four_agents_that_ask_without_a_pause_leave_a_slot_for_a_fifth_one() {
     let mut grantor = Grantor::deployer();
     let first = grantor.check(API, "repo-x", "repo.deploy", 31).expect("a use");
     let denied = grantor.committed(&first, 31);
     grantor.waiting(&first, 1..PENDING_MAX, 31);
-    let second = grantor.deploying_agent(4, 32);
-    grantor.waiting(&second, PENDING_MAX + 1..OWNER_PENDING_MAX, 34);
-    let third = grantor.deploying_agent(5, 35);
-    let fourth = grantor.deploying_agent(6, 38);
-    let [one, other] = [&third, &fourth].map(|scope| {
-        let (change, _) = grantor.ask(scope, &production(), MINUTE, 41).expect("a request");
+    for (holder, seconds, share) in [(4, 32, 4), (5, 35, 2), (6, 38, 1)] {
+        let scope = grantor.deploying_agent(holder, seconds);
+        grantor.waiting(&scope, 0..share, seconds + 2);
+        let refused = grantor.ask(&scope, &production(), seconds + 2).err();
+        assert_eq!(refused, Some(approval::Error::Pending), "the agent {holder}");
+    }
+    let fifth = grantor.deploying_agent(7, 41);
+    let sixth = grantor.deploying_agent(8, 44);
+    let [one, other] = [&fifth, &sixth].map(|scope| {
+        let (change, _) = grantor.ask(scope, &production(), 47).expect("a request");
         change.expect("a new instance")
     });
     assert!(matches!(grantor.world.commit(one), Outcome::Accepted(_)));
     assert!(matches!(grantor.world.commit(other), Outcome::Conflict));
-    let refused = grantor.ask(&fourth, &production(), MINUTE, 42).err();
+    let refused = grantor.ask(&sixth, &production(), 48).err();
     assert_eq!(refused, Some(approval::Error::OwnerPending));
-    assert_eq!(refused.map(|error| error.recovery()), Some(Recovery::Restart));
+    let answer = refused.map(|error| (error.recovery(), error.cause()));
+    assert_eq!(answer, Some((Recovery::Restart, Some(Cause::ApprovalsFull))));
 
-    grantor.denied_by_alice(&denied.id, 43);
-    grantor.committed(&fourth, 44);
+    grantor.denied_by_alice(&denied.id, 49);
+    grantor.committed(&sixth, 50);
 }
 
 /// Contract: a grant request and the approval instances of one agent share its [`PENDING_MAX`] slots, and the denial
@@ -1243,7 +1330,7 @@ fn a_grant_request_shares_the_slots_and_the_cool_down_of_approval_instances() {
     assert!(matches!(grantor.world.commit((proposal, plan)), Outcome::Accepted(_)));
     grantor.waiting(&scope, 1..PENDING_MAX, 31);
     assert_eq!(
-        grantor.ask(&scope, &production(), MINUTE, 32).err(),
+        grantor.ask(&scope, &production(), 32).err(),
         Some(approval::Error::Pending)
     );
     assert_eq!(grantor.ask_grant(2, 32).err(), Some(approval::Error::Pending));
@@ -1251,7 +1338,7 @@ fn a_grant_request_shares_the_slots_and_the_cool_down_of_approval_instances() {
     grantor.denied_by_alice(&asked.id, 33);
     let until = START + Duration::from_secs(33) + approval::COOL_DOWN;
     assert_eq!(
-        grantor.ask(&scope, &production(), MINUTE, 34).err(),
+        grantor.ask(&scope, &production(), 34).err(),
         Some(approval::Error::CoolDown(until))
     );
     assert_eq!(grantor.ask_grant(3, 34).err(), Some(approval::Error::CoolDown(until)));
@@ -1345,14 +1432,14 @@ fn an_instance_that_ended_before_the_approval_refuses_its_own_operation_and_no_o
     let receipts = grantor.set_approved_by_alice(&set, 33);
     let approved: Vec<InstanceId> = receipts.iter().map(|receipt| receipt.instance.id).collect();
     assert_eq!(approved, [ids[0], ids[2]]);
-    assert_eq!(grantor.approval(&ids[1], 34).err(), Some(approval::Error::Denied));
+    assert_eq!(grantor.approval(&ids[1], 34).err(), Some(approval::Error::Denied(None)));
     let mut scope = grantor.check(API, "repo-x", "repo.deploy", 34).expect("a use");
     grantor.consume(&mut scope, &operations[2], 34).expect("a consumption");
 
-    let denial = grantor.deny(&super::alice(), &ids[3..], 35).expect("a denial");
+    let denial = grantor.deny(&super::alice(), &ids[3..], None, 35).expect("a denial");
     assert!(matches!(grantor.world.commit(denial), Outcome::Accepted(_)));
     for id in &ids[3..] {
-        assert_eq!(grantor.pending(id, 36).err(), Some(approval::Error::Denied));
+        assert_eq!(grantor.status(id, 36), Ok(Status::Denied(None)));
     }
 }
 

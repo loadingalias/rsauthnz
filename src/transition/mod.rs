@@ -61,7 +61,7 @@ use crate::cbor::{self, Value};
 use crate::client::Client;
 use crate::crypto;
 use crate::event::{Event, Type};
-use crate::id::{Action, Agent, AuthorityVersion, Human, Id, Principal, Resource, Unit};
+use crate::id::{Action, AuthorityVersion, Human, Id, Principal, Resource, Unit};
 use crate::limits::{Limit, Limits};
 use crate::store::{self, Kind, Record};
 use crate::time::Reading;
@@ -511,9 +511,6 @@ pub struct Proposal {
     /// The browser of the session of the person who acts, for the activity of the account
     /// ([`Activity`](crate::account::Activity)).
     pub(crate) client: Option<Client>,
-    /// The agent whose request the owner who acts approves or denies. The decision has no event, so the activity of the
-    /// account takes it from here.
-    pub(crate) decided: Option<Id<Agent>>,
     /// The record of the short secret that authenticated the agent of [`Audit::actor`], which the audit record names.
     pub(crate) secret: Option<Key>,
     intents: Vec<Intent>,
@@ -562,7 +559,6 @@ impl Proposal {
             earlier: Vec::new(),
             events: Vec::new(),
             client: None,
-            decided: None,
             secret: None,
             intents: Vec::new(),
             artifact: None,
@@ -789,7 +785,6 @@ impl Proposal {
             earlier: Vec::new(),
             events: Vec::new(),
             client: None,
-            decided: None,
             secret: None,
             intents: Vec::new(),
             artifact: None,
@@ -1047,8 +1042,11 @@ pub enum Cause {
     /// The operation needs a one-use approval of the owner ([`crate::approval`]): send the owner to the approval page, and
     /// send the same request again after the approval ([`Recover::waiting`]).
     ApprovalRequired,
-    /// The owner denied an approval of the agent: stop the operation, or ask again after the cool-down.
+    /// The owner denied an approval of the agent ([`Recover::reason`]): stop the operation, or ask again after the
+    /// cool-down.
     ApprovalDenied,
+    /// The most requests of the agent, or of its owner, wait for the owner: ask again after the owner decided one.
+    ApprovalsFull,
     /// The cost is over the rest of the budget in its window: wait for the next window, or ask the owner.
     BudgetSpent,
     /// The grant or the credential of the agent ended: ask the owner for a new grant, or get a new credential.
@@ -1070,9 +1068,10 @@ pub enum Cause {
 
 impl Cause {
     /// Each cause.
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 10] = [
         Self::ApprovalRequired,
         Self::ApprovalDenied,
+        Self::ApprovalsFull,
         Self::BudgetSpent,
         Self::GrantEnded,
         Self::NameTaken,
@@ -1090,6 +1089,7 @@ impl Cause {
         match self {
             Self::ApprovalRequired => "approval-required",
             Self::ApprovalDenied => "approval-denied",
+            Self::ApprovalsFull => "approvals-full",
             Self::BudgetSpent => "budget-spent",
             Self::GrantEnded => "grant-ended",
             Self::NameTaken => "name-taken",
@@ -1117,6 +1117,12 @@ pub trait Recover {
     /// The approval that the refused operation waits for, or `None`.
     #[must_use]
     fn waiting(&self) -> Option<&Waiting> {
+        None
+    }
+
+    /// The reason that the owner gave for a denial, or `None`.
+    #[must_use]
+    fn reason(&self) -> Option<&str> {
         None
     }
 }

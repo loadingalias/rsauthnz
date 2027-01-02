@@ -17,7 +17,7 @@ use core::time::Duration;
 
 use http::Response;
 use rsauthnz::agent::{Binding, Platform};
-use rsauthnz::approval::{self, FieldKind, Type};
+use rsauthnz::approval::{self, FieldKind, Type, WAIT_DEFAULT};
 use rsauthnz::auth::{self, Auth, Builder, SignUp};
 use rsauthnz::authz::Requirements;
 use rsauthnz::bridge::{self, CONFIGURED_MAX, Client, Format, Scope};
@@ -487,7 +487,10 @@ fn operation(operation: &mut Object) -> Result<Type, Error> {
         })
     })?;
     let cost = operation.take("cost").map(Field::text).transpose()?;
-    Type::new(id, version, &title, fields, cost.as_deref()).map_err(|error| operation.error(error))
+    let wait = operation.take("wait").map_or(Ok(WAIT_DEFAULT), Field::duration)?;
+    Type::new(id, version, &title, fields, cost.as_deref())
+        .and_then(|declared| declared.with_wait(wait))
+        .map_err(|error| operation.error(error))
 }
 
 fn budget(budget: Field) -> Result<Budget, Error> {
