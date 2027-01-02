@@ -5,8 +5,11 @@
 //! between the two with its export and the same file. The guide "Run a site" gives each field of the file.
 
 mod config;
+mod draft;
 pub mod files;
 pub mod host;
+mod json;
+pub mod mcp;
 mod pages;
 
 use core::fmt;
@@ -17,6 +20,7 @@ use rsauthnz::agent::{Binding, Platform};
 use rsauthnz::approval::{self, FieldKind, Type};
 use rsauthnz::auth::{self, Auth, Builder, SignUp};
 use rsauthnz::authz::Requirements;
+use rsauthnz::bridge::{self, CONFIGURED_MAX, Client, Format, Scope};
 use rsauthnz::crypto::Algorithm;
 use rsauthnz::event::Receiver;
 use rsauthnz::id::{Action, Id, Principal, Resource, Unit, Workload};
@@ -33,6 +37,7 @@ use rsnetwork_tokio::client::Dialer;
 
 pub use config::Error;
 use config::{Field, ID, Object};
+use mcp::Tool;
 use pages::Pages;
 
 /// The time in which a replaced session identifier still serves the other tabs of its browser.
@@ -56,6 +61,10 @@ pub struct Site {
     receipts: Option<(Duration, Vec<[u8; 32]>)>,
     enforcement: Vec<[u8; 32]>,
     platforms: Vec<Trusted>,
+    clients: Vec<Client>,
+    /// The name and the address of each MCP server.
+    servers: Vec<(String, String)>,
+    tools: Vec<Tool>,
     pages: Pages,
 }
 
@@ -94,6 +103,8 @@ impl Trusted {
 struct Offer {
     resource: Id<Resource>,
     action: Id<Action>,
+    /// Whether each rule of the action needs an approval of each operation.
+    approval: bool,
     budget: Option<Budget>,
 }
 
@@ -176,14 +187,17 @@ impl Site {
         let operations = file.each("operations", operation)?;
         let offers = file.each("permissions", |offer| {
             let action = offer.need("action")?;
+            let action = action.checked(
+                ID,
+                |text| text.parse().ok(),
+                given,
+                "no rule has this action, so nobody can give it",
+            )?;
+            let mut rules = rules.iter().filter(|rule| rule.action == action);
             Ok(Offer {
                 resource: offer.need("resource")?.id()?,
-                action: action.checked(
-                    ID,
-                    |text| text.parse().ok(),
-                    given,
-                    "no rule has this action, so nobody can give it",
-                )?,
+                approval: rules.all(|rule| rule.requires.approval),
+                action,
                 budget: offer.take("budget").map(budget).transpose()?,
             })
         })?;
@@ -201,6 +215,18 @@ impl Site {
                     .parse("the fingerprint of the public key of the backend", |fingerprint| {
                         digest(fingerprint).map(|_| fingerprint.to_owned())
                     })?,
+            })
+        })?;
+        let servers = file.object("servers")?.rest().map(mcp::server);
+        let servers = servers.collect::<Result<Vec<_>, _>>()?;
+        let tools = file.each("tools", |tool| Tool::read(tool, &servers, &operations, &offers))?;
+        let clients = file.each("clients", |client| {
+            let redirects = client.need("redirects")?.list()?.into_iter().map(mcp::address);
+            Ok(Client {
+                id: client.need("id")?.text()?,
+                name: client.need("name")?.text()?,
+                redirects: redirects.collect::<Result<_, _>>()?,
+                jwks: None,
             })
         })?;
         let receivers = file.each("receivers", receiver)?;
@@ -228,9 +254,22 @@ impl Site {
             session,
             operations,
             backends,
+            clients,
+            servers,
+            tools,
             receivers,
         };
-        file.done().map(|()| site)
+        file.done()?;
+        let named = |(at, tool): (usize, &Tool)| site.tools.iter().take(at).any(|other| other.name == tool.name);
+        let cause = if site.tools.iter().enumerate().any(named) {
+            "two tools have one name".into()
+        } else if site.scopes().len() > CONFIGURED_MAX {
+            format!("the tools can have {CONFIGURED_MAX} actions")
+        } else {
+            return Ok(site);
+        };
+        let at = "tools".into();
+        Err(Error { at, cause })
     }
 
     /// The origin of the site, such as `https://auth.example.com`.
@@ -274,8 +313,39 @@ impl Site {
             let (fetch, keys) = (fetch.clone(), trusted.keys.clone());
             builder = builder.platform(platform, move || fetch.get(&keys));
         }
+        if let Some(uri) = self.mcp() {
+            let site = bridge::Resource {
+                uri,
+                audience: auth::audience(),
+                format: Format::Native,
+            };
+            let documents = fetch.clone();
+            builder = builder
+                .bridge(self.clients.clone(), vec![site], self.scopes())
+                .documents(move |url| documents.document(url));
+        }
         let fetch = fetch.clone();
         builder.push_events(move |push| fetch.push(push))
+    }
+
+    /// The address of the MCP endpoint ([`Self::endpoint`]), or `None` for a file with no tool.
+    #[must_use]
+    pub fn mcp(&self) -> Option<String> {
+        (!self.tools.is_empty()).then(|| format!("{}{}", self.origin, mcp::PATH))
+    }
+
+    /// The OAuth scopes of the tools: one for each action, with its text as the name.
+    fn scopes(&self) -> Vec<Scope> {
+        let mut scopes = Vec::<Scope>::new();
+        for Tool { action, .. } in &self.tools {
+            if !scopes.iter().any(|scope| scope.action == *action) {
+                scopes.push(Scope {
+                    name: action.to_string(),
+                    action: action.clone(),
+                });
+            }
+        }
+        scopes
     }
 
     /// Commits the rules of the file to the store of `auth`. Call it at each start of a server. Rules that the store holds

@@ -1,6 +1,6 @@
 //! Clients of metadata documents at the bearer bridge (draft-ietf-oauth-client-id-metadata-document-03): the rules of
 //! a document, a client of a document with no secret, a client that authenticates with `private_key_jwt`
-//! (RFC 7523), and the redirect URIs of loopback IP literals (RFC 8252, section 7.3).
+//! (RFC 7523), and the redirect URIs of loopback addresses (RFC 8252, section 7.3).
 
 use rsauthnz::bridge::{self, ASSERTION_TYPE, Document, DocumentError, Documents, Error as BridgeError, Refusal};
 use rsauthnz::jose;
@@ -253,11 +253,11 @@ fn a_private_key_jwt_client_needs_a_new_assertion_in_each_token_request() {
     mcp.token(exchange);
 }
 
-/// Contract: a loopback IP literal matches a redirect URI of the client with any port, and the redirect goes to that
-/// port. Another path, a 6-digit port, or a host that only starts with the literal refuses. The name `localhost`
-/// matches only as the same text.
+/// Contract: a redirect URI on a loopback address matches with any port, because a native application opens a free one, and
+/// the redirect goes to that port. Another path, a 6-digit port, or a host that only starts with the address refuses. The
+/// metadata document of Claude Code (2027-01-02) names `localhost` with no port.
 #[test]
-fn a_loopback_ip_redirect_matches_with_any_port_and_localhost_matches_exactly() {
+fn a_loopback_redirect_matches_with_any_port() {
     let mcp = Mcp::new();
     let at = |redirect: &str| mcp.bridge.authorization(&query_of(CLIENT, redirect, MCP, ""), None);
     let moved = at("http://127.0.0.1:50123/callback").expect("a request");
@@ -276,7 +276,7 @@ fn a_loopback_ip_redirect_matches_with_any_port_and_localhost_matches_exactly() 
 
     let document = body("").replace(
         &format!(r#""{REDIRECT}""#),
-        r#""http://[::1]:4000/cb","http://localhost:4000/cb""#,
+        r#""http://localhost/callback","http://127.0.0.1/callback","http://[::1]:4000/cb""#,
     );
     let documented = documented(&document);
     let at = |redirect: &str| {
@@ -285,9 +285,53 @@ fn a_loopback_ip_redirect_matches_with_any_port_and_localhost_matches_exactly() 
             .authorization(&query_of(URL, redirect, MCP, ""), documented.document.as_ref())
     };
     at("http://[::1]:5000/cb").unwrap();
-    at("http://localhost:4000/cb").unwrap();
-    assert_eq!(
-        at("http://localhost:4001/cb").err(),
-        Some(Refusal::Show(BridgeError::Redirect))
-    );
+    at("http://localhost:54545/callback").unwrap();
+    for redirect in [
+        "http://localhost:54545/other",
+        "http://localhost.evil.example:54545/callback",
+    ] {
+        assert_eq!(
+            at(redirect).err(),
+            Some(Refusal::Show(BridgeError::Redirect)),
+            "{redirect}"
+        );
+    }
+}
+
+/// Contract: the issuer and the resources of a bridge are `https://`, or `http://` on the computer of a developer. On each
+/// other `http://` address, another computer reads the codes and the tokens.
+#[test]
+fn a_bridge_refuses_an_address_that_another_computer_can_read() {
+    let grantor = Grantor::new();
+    let at = |issuer: &str, uri: &str| {
+        let resource = bridge::Resource {
+            uri: uri.into(),
+            audience: super::audience("mcp"),
+            format: bridge::Format::Native,
+        };
+        let grants = grantor.grants.clone();
+        bridge::Bridge::new(
+            grants,
+            issuer,
+            [7; 32],
+            Vec::new(),
+            vec![resource],
+            Vec::new(),
+            Documents::On,
+        )
+        .err()
+    };
+    assert_eq!(at("http://localhost:8080", "http://localhost:8080/mcp"), None);
+    for other in [
+        "http://app.example",
+        "http://localhost.evil.example",
+        "http://localhost@evil.example",
+    ] {
+        assert_eq!(at(other, MCP), Some(BridgeError::Issuer), "{other}");
+        assert_eq!(
+            at(ISSUER, &format!("{other}/mcp")),
+            Some(BridgeError::Config),
+            "{other}"
+        );
+    }
 }

@@ -28,7 +28,7 @@ use super::Error;
 /// The most fields of a type.
 pub const FIELDS_MAX: usize = 16;
 
-/// The most bytes of the name of a field: a lowercase ASCII letter, then lowercase ASCII letters, digits, and `_`.
+/// The most bytes of the name of a field: an ASCII letter, then ASCII letters, digits, `_`, and `-`.
 pub const FIELD_NAME_BYTES_MAX: usize = 32;
 
 /// The most bytes of a label: the title of a type, the label of a field, a label of a choice, and the label of a count.
@@ -202,8 +202,7 @@ impl FieldKind {
 /// A field of a type: its name, which a request uses, its label, which the card shows, and its kind.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Field {
-    /// The name: 1 to [`FIELD_NAME_BYTES_MAX`] bytes, a lowercase ASCII letter, then lowercase ASCII letters, digits,
-    /// and `_`.
+    /// The name: 1 to [`FIELD_NAME_BYTES_MAX`] bytes, an ASCII letter, then ASCII letters, digits, `_`, and `-`.
     pub name: Box<str>,
     /// The label: 1 to [`LABEL_BYTES_MAX`] bytes that pass the [text check](crate::text::check).
     pub label: Box<str>,
@@ -267,8 +266,8 @@ impl Type {
     ///
     /// # Errors
     ///
-    /// [`Declaration::Fields`] for no field or more than [`FIELDS_MAX`]. [`Declaration::Name`] for a name that is not
-    /// of its form, or that another field has. [`Declaration::Label`] for a title or a label that is empty, longer than
+    /// [`Declaration::Fields`] for more than [`FIELDS_MAX`] fields. [`Declaration::Name`] for a name that is not of its
+    /// form, or that another field has. [`Declaration::Label`] for a title or a label that is empty, longer than
     /// [`LABEL_BYTES_MAX`], or fails the [text check](crate::text::check). [`Declaration::Kind`] for a kind out of its
     /// bounds. [`Declaration::Cost`] if `cost` names no field, or a field that is not an amount or a count.
     /// [`Declaration::Size`] for a descriptor longer than [`DESCRIPTOR_BYTES_MAX`].
@@ -279,7 +278,7 @@ impl Type {
         fields: Vec<Field>,
         cost: Option<&str>,
     ) -> Result<Self, Declaration> {
-        (1..=FIELDS_MAX).contains(&fields.len()).ok_or(Declaration::Fields)?;
+        (fields.len() <= FIELDS_MAX).ok_or(Declaration::Fields)?;
         label(title)?;
         for (at, field) in fields.iter().enumerate() {
             let unique = !fields[..at].iter().any(|other| other.name == field.name);
@@ -537,7 +536,7 @@ impl Operation {
 /// The cause of a refused declaration of a type ([`Type::new`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Declaration {
-    /// The type has no field, or more than [`FIELDS_MAX`].
+    /// The type has more than [`FIELDS_MAX`] fields.
     Fields,
     /// A name of a field is not of its form, or another field has it.
     Name,
@@ -555,7 +554,7 @@ pub enum Declaration {
 impl fmt::Display for Declaration {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
-            Self::Fields => "the type has no field or too many fields",
+            Self::Fields => "the type has too many fields",
             Self::Name => "a field name is not valid or is not unique",
             Self::Label => "the title or a label is not valid",
             Self::Kind => "a kind of a field is out of its bounds",
@@ -573,13 +572,13 @@ fn label(text: &str) -> Result<(), Declaration> {
     valid.ok_or(Declaration::Label)
 }
 
-/// Whether `name` is the name of a field: a lowercase ASCII letter, then lowercase ASCII letters, digits, and `_`.
+/// Whether `name` is the name of a field: an ASCII letter, then ASCII letters, digits, `_`, and `-`.
 fn name_valid(name: &str) -> bool {
     (1..=FIELD_NAME_BYTES_MAX).contains(&name.len())
-        && name.bytes().next().is_some_and(|byte| byte.is_ascii_lowercase())
+        && name.starts_with(|first: char| first.is_ascii_alphabetic())
         && name
             .bytes()
-            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_')
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
 }
 
 /// Whether `text` is an IBAN in its electronic form, whose rearranged digits are 1 modulo 97 (ISO 7064 MOD 97-10).

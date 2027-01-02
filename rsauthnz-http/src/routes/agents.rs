@@ -32,7 +32,7 @@ use crate::bridge::{
     token, token_body, token_error,
 };
 use crate::{
-    Problem, ProblemKind, SignedBody, json as json_reply, machine_json, split_host, verify_signature, waiting,
+    Problem, ProblemKind, SignedBody, json as json_reply, machine_json, split_origin, verify_signature, waiting,
 };
 
 /// The path of the approval page of an agent, which the application serves: the agent opens it with its user code.
@@ -144,12 +144,42 @@ impl<S: Store + Journal + Clone> Routes<S> {
         checked.map_err(|error| refused(request, error))
     }
 
+    /// Which of `permissions`, each an action on a resource, the agent of `request` has now, in the same order. So a list for
+    /// an agent, such as the tools of an MCP server, shows only what it can use. An action that the owner limits is one of
+    /// them. The answer permits nothing: the request of each use has its own check.
+    ///
+    /// Cost class: [`Verify`](rsauthnz::limits::Class::Verify). The checks of [`Self::agent`], with its reads of the grant for
+    /// each permission.
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`Self::agent`], other than for an absent permission or a limited action.
+    pub async fn agent_permissions<B: SignedBody>(
+        &self,
+        request: &Request<B>,
+        permissions: &[(&Id<Action>, &Id<Resource>)],
+    ) -> Result<Vec<bool>, Problem> {
+        let evidence = self.evidence(request).await?;
+        let mut held = Vec::with_capacity(permissions.len());
+        for permission in permissions {
+            let checked = self.auth.agent_limited(&evidence, &[*permission]).await;
+            held.push(match checked {
+                Ok(_) => true,
+                Err(auth::Error::Grant(
+                    grant::Error::Permission | grant::Error::Authority | grant::Error::Unsigned,
+                )) => false,
+                Err(error) => return Err(refused(request, error)),
+            });
+        }
+        Ok(held)
+    }
+
     /// The evidence of the agent of `request`: its signature, its short secret, or its token.
     async fn evidence<B: SignedBody>(&self, request: &Request<B>) -> Result<Evidence, Problem> {
         if let Some(token) = dpop_token(request) {
             let resource = self.auth.resource().ok_or(REFUSED)?;
             // The URI of the request is the origin of the resource and the path: a proxy can change the authority.
-            let uri = format!("https://{}{}", split_host(&resource.uri).0, request.uri().path());
+            let uri = format!("{}{}", split_origin(&resource.uri).0, request.uri().path());
             let mut budget = SignatureBudget::new(&self.auth.limits());
             let method = request.method().as_str();
             let proof = dpop_proof(request)
@@ -586,7 +616,7 @@ impl<S: Store + Journal + Clone> Routes<S> {
     pub(super) fn resource_metadata(&self, path: &str) -> Answer {
         let bridge = self.auth.bridge()?;
         let address = self.site.metadata.as_deref();
-        let resource = if address.is_some_and(|address| split_host(address).1 == path) {
+        let resource = if address.is_some_and(|address| split_origin(address).1 == path) {
             self.auth.resource()
         } else {
             let suffix = path.strip_prefix(RESOURCE_METADATA).ok_or_else(refuse)?;
@@ -888,16 +918,19 @@ fn grant_terms<const N: usize>(body: &[u8], names: [&str; N]) -> Result<([Option
     Ok((found, terms))
 }
 
-/// The problem of the refused check `error` of the agent of `request`. An OAuth client gets a new token only after `401`, so
-/// this is the answer when a new token serves: after a change of the grant, and after an emergency rotation of the issuer
-/// key.
+/// The problem of the refused check `error` of the agent of `request`. An OAuth client starts again only after `401`, so
+/// this is the answer when a new token or a new consent serves: after a change or the end of the grant, after a change of the
+/// policy, and after an emergency rotation of the issuer key.
 fn refused<B, E: core::error::Error + Send + Sync + 'static>(request: &Request<B>, error: auth::Error<E>) -> Problem {
     match error {
-        auth::Error::Grant(grant::Error::Revision | grant::Error::IssuerRetired)
-            if request.headers().contains_key(AUTHORIZATION) =>
-        {
-            Problem::new(REFUSED, error)
-        }
+        auth::Error::Grant(
+            grant::Error::Revision
+            | grant::Error::NoGrant
+            | grant::Error::NotEnrolled
+            | grant::Error::Expired
+            | grant::Error::Policy
+            | grant::Error::IssuerRetired,
+        ) if request.headers().contains_key(AUTHORIZATION) => Problem::new(REFUSED, error),
         error => error.into(),
     }
 }

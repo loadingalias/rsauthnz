@@ -1,0 +1,31 @@
+// A site before the MCP server {server}. Read the text of each tool, because it goes to the model of each agent. Then change
+// what a person reads. The guide: https://github.com/loadingalias/rsauthnz/blob/main/docs/content/mcp.md
+{{
+  "origin": "https://auth.example.com",
+  "name": "Example",
+  "servers": {{ "{server}": {address} }},
+
+  // A tool that only reads, as the server says, has the action {server}:read. Each other tool has {server}:write, and each of
+  // its calls needs an approval. Change the "action" of a tool below where that is wrong.
+  "rules": [
+    {{ "action": "{server}:read" }},
+    {{ "action": "{server}:write", "approval": true }},
+  ],
+  "permissions": [
+    {{ "action": "{server}:read", "resource": "{server}:all" }},
+    {{ "action": "{server}:write", "resource": "{server}:all" }},
+  ],
+  "words": {{
+    "{server}:all": "",
+    "{server}:read": "Read from {server}",
+    "{server}:write": "Make changes in {server}",
+  }},
+
+  // What a person sees before an approval: the title and each argument.
+  "operations": [
+{operations}  ],
+
+  // A tool whose text or form changes at the server refuses until it has its new digest here.
+  "tools": [
+{lines}  ],
+}}

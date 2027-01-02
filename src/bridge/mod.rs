@@ -126,9 +126,9 @@ pub struct Client {
     pub id: String,
     /// The name that the consent page and the active-access page show, at most [`crate::agent::NAME_BYTES_MAX`] bytes.
     pub name: String,
-    /// The redirect URIs of the client. A request names one of them exactly, except for the port of a loopback IP
-    /// literal. Each is `https://`, or `http://` on a loopback address for a native application (RFC 8252, section
-    /// 7.3). A client with keys can have none: it then uses no authorization code.
+    /// The redirect URIs of the client. A request names one of them exactly, except for the port of a loopback address.
+    /// Each is `https://`, or `http://` on a loopback address for a native application (RFC 8252, section 7.3): the name
+    /// `localhost`, `127.0.0.1`, or `[::1]`. A client with keys can have none: it then uses no authorization code.
     pub redirects: Vec<String>,
     /// The JWK set (RFC 7517) of the keys of the client assertions of a configured client (`private_key_jwt`,
     /// RFC 7523), with a key of [`ASSERTION_ALGORITHMS`]. With it, the client sends an assertion in each token request.
@@ -148,7 +148,8 @@ pub enum Documents {
 /// A protected resource of the bridge, such as an MCP server.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Resource {
-    /// The resource indicator (RFC 8707): an `https://` URI with no fragment. A request names it exactly.
+    /// The resource indicator (RFC 8707): an `https://` URI with no fragment, or an `http://` URI on a loopback address for
+    /// development. A request names it exactly.
     pub uri: String,
     /// The audience of the grants and of the tokens of the resource.
     pub audience: Id<Audience>,
@@ -219,9 +220,10 @@ pub struct Bridge {
 
 impl Bridge {
     /// The bridge of the authority of `grants`, with the issuer URI `issuer` (RFC 8414): an `https://` URI with no query
-    /// and no fragment. `refresh` is the secret key of the tags of the refresh tokens: 32 random bytes from custody,
-    /// the same on each server of the authority. A new key ends each refresh token of the earlier key. With
-    /// [`Documents::On`], the bridge also serves the clients of metadata documents, and needs no configured client.
+    /// and no fragment, or an `http://` URI on a loopback address for development. `refresh` is the secret key of the tags of
+    /// the refresh tokens: 32 random bytes from custody, the same on each server of the authority. A new key ends each
+    /// refresh token of the earlier key. With [`Documents::On`], the bridge also serves the clients of metadata documents,
+    /// and needs no configured client.
     ///
     /// Cost class: [`Parse`](crate::limits::Class::Parse).
     ///
@@ -241,7 +243,7 @@ impl Bridge {
         scopes: Vec<Scope>,
         documents: Documents,
     ) -> Result<Self, Error> {
-        (https(issuer) && !issuer.contains('?')).ok_or(Error::Issuer)?;
+        (private(issuer) && !issuer.contains('?')).ok_or(Error::Issuer)?;
         let name = |name: &str| {
             (1..=crate::agent::NAME_BYTES_MAX).contains(&name.len()) && !name.chars().any(char::is_control)
         };
@@ -250,10 +252,10 @@ impl Bridge {
                 && name(&client.name)
                 && client.redirects.len() <= CONFIGURED_MAX
                 && (!client.redirects.is_empty() || client.jwks.is_some())
-                && client.redirects.iter().all(|redirect| redirect_uri(redirect))
+                && client.redirects.iter().all(|redirect| private(redirect))
         });
         let resources_valid = resources.iter().all(|resource| {
-            https(&resource.uri) && !matches!(resource.format, Format::Jwt(algorithm) if !jose::signs(algorithm))
+            private(&resource.uri) && !matches!(resource.format, Format::Jwt(algorithm) if !jose::signs(algorithm))
         });
         let scopes_valid = scopes.iter().all(|scope| scope_token(&scope.name));
         let counts = [clients.len(), resources.len(), scopes.len()];
@@ -692,20 +694,14 @@ pub(crate) fn https(text: &str) -> bool {
     printable(text) && !text.contains('#') && text.strip_prefix("https://").is_some_and(|rest| !rest.is_empty())
 }
 
-/// Whether `text` is a redirect URI: a printable URI with no fragment, `https://`, or `http://` on a loopback address.
-fn redirect_uri(text: &str) -> bool {
-    let loopback = ["http://127.0.0.1", "http://[::1]", "http://localhost"]
-        .iter()
-        .any(|start| {
-            text.strip_prefix(start)
-                .is_some_and(|rest| rest.is_empty() || rest.starts_with([':', '/', '?']))
-        });
-    https(text) || (printable(text) && !text.contains('#') && loopback)
+/// Whether `text` is a printable URI with no fragment that no other computer reads on its way: `https://`, or `http://` on
+/// a loopback address.
+fn private(text: &str) -> bool {
+    https(text) || (printable(text) && !text.contains('#') && portless(text).is_some())
 }
 
-/// Whether the redirect URI `requested` is one of `registered`: the same text, or for a loopback IP literal,
-/// `http://127.0.0.1` or `http://[::1]`, the same text with any port (RFC 8252, section 7.3). The name `localhost`
-/// matches only as the same text.
+/// Whether the redirect URI `requested` is one of `registered`: the same text, or on a loopback address the same text with
+/// any port, because a native application opens a free one (RFC 8252, section 7.3).
 fn redirect_of(registered: &[String], requested: &str) -> bool {
     let loopback = portless(requested);
     registered
@@ -713,10 +709,10 @@ fn redirect_of(registered: &[String], requested: &str) -> bool {
         .any(|known| known == requested || (loopback.is_some() && portless(known) == loopback))
 }
 
-/// The loopback IP redirect URI `uri` with no port: its scheme and host, and the text after its port. `None` for a URI
-/// of another host, or with a port that is not 1 to 5 digits.
+/// The `http://` URI `uri` of a loopback address with no port: its scheme and host, and the text after its port. `None` for
+/// a URI of another host, or with a port that is not 1 to 5 digits.
 fn portless(uri: &str) -> Option<(&str, &str)> {
-    let (host, rest) = ["http://127.0.0.1", "http://[::1]"]
+    let (host, rest) = ["http://127.0.0.1", "http://[::1]", "http://localhost"]
         .into_iter()
         .find_map(|host| Some((host, uri.strip_prefix(host)?)))?;
     let rest = match rest.strip_prefix(':') {
@@ -791,7 +787,7 @@ fn write_details(place: json::Place<'_>, details: &[(String, Vec<String>)]) -> R
 /// a code, a verifier, a token, or a byte of a request.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
-    /// The issuer URI is not an `https://` URI with no query and no fragment.
+    /// The issuer URI has a query or a fragment, or it is not `https://` and not on a loopback address.
     Issuer,
     /// A client, a resource, or a scope of the configuration is not of its form, or is there twice.
     Config,

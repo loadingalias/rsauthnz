@@ -5,7 +5,9 @@ use core::str::FromStr;
 use core::time::Duration;
 
 use rsauthnz::id::{Id, IdError, Kind};
-use rscodec::json::{self, ErrorKind, Limits, Profile, Slot, Value};
+use rscodec::json::{ErrorKind, Limits};
+
+use crate::json::Node;
 
 /// The limits of one file. A node of the file can hold 6 levels of nodes.
 const LIMITS: Limits = Limits {
@@ -16,9 +18,6 @@ const LIMITS: Limits = Limits {
     elements_max: 1024,
     number_digits_max: 19,
 };
-
-/// The open objects and arrays of a file, and the names of each open object.
-const SLOTS: usize = 2048;
 
 /// What the text of an identifier must be.
 pub(crate) const ID: &str = "an identifier, such as \"shop:order\"";
@@ -39,50 +38,6 @@ impl fmt::Display for Error {
 }
 
 impl core::error::Error for Error {}
-
-/// A value of a file, with the text of each string in place of its escapes.
-#[derive(Debug)]
-enum Node {
-    Null,
-    Bool(bool),
-    Number(u64),
-    Text(String),
-    List(Vec<Node>),
-    Object(Vec<(String, Node)>),
-}
-
-impl Node {
-    /// The value of the reader. The depth of [`LIMITS`] bounds the recursion.
-    fn read(mut value: Value<'_, '_, '_>) -> Result<Self, json::Error> {
-        let text = |text: json::Str<'_>| {
-            let mut decoded = vec![0; text.len()];
-            text.decode(&mut decoded).map(str::to_owned)
-        };
-        Ok(match value.kind()? {
-            json::Kind::Null => {
-                value.null()?;
-                Self::Null
-            }
-            json::Kind::Bool => Self::Bool(value.bool()?),
-            json::Kind::Number => Self::Number(value.number()?.to_u64()?),
-            json::Kind::String => Self::Text(text(value.str()?)?),
-            json::Kind::Array => {
-                let (mut elements, mut list) = (value.elements()?, Vec::new());
-                while let Some(element) = elements.next()? {
-                    list.push(Self::read(element)?);
-                }
-                Self::List(list)
-            }
-            json::Kind::Object => {
-                let (mut members, mut fields) = (value.members()?, Vec::new());
-                while let Some((name, value)) = members.next()? {
-                    fields.push((text(name)?, Self::read(value)?));
-                }
-                Self::Object(fields)
-            }
-        })
-    }
-}
 
 /// A field of a file.
 #[derive(Debug)]
@@ -120,8 +75,10 @@ impl Field {
 
     /// A whole number that `T` can hold.
     pub(crate) fn number<T: TryFrom<u64>>(self) -> Result<T, Error> {
-        match self.node {
-            Node::Number(number) => number.try_into().map_err(|_| self.error("the number is too large")),
+        match &self.node {
+            Node::Number(number) if let Ok(number) = number.parse::<u64>() => {
+                number.try_into().map_err(|_| self.error("the number is too large"))
+            }
             _ => self.wrong("a whole number"),
         }
     }
@@ -221,20 +178,14 @@ pub(crate) struct Object {
 impl Object {
     /// The object of the file `text`.
     pub(crate) fn file(text: &str) -> Result<Self, Error> {
-        let bytes = plain(text);
-        let mut slots = vec![Slot::EMPTY; SLOTS];
-        let node = json::read(&bytes, &LIMITS, Profile::Rfc8259, &mut slots, |reader| {
-            Node::read(reader.value())
-        });
-        let node = node.map_err(|error| {
+        let node = Node::parse(&plain(text), &LIMITS).map_err(|error| {
             let before = text.as_bytes().get(..error.offset()).unwrap_or(text.as_bytes());
             let line = before.split(|byte| *byte == b'\n').count();
             let column = before.rsplit(|byte| *byte == b'\n').next().map_or(0, <[u8]>::len);
             let cause = match error.kind() {
                 ErrorKind::Duplicate => "the name is there two times",
-                ErrorKind::Type | ErrorKind::Range => "a number must be whole and not negative",
                 ErrorKind::End => "the file ends too early",
-                ErrorKind::Limit(_) | ErrorKind::Scratch => "the file is too large or too deep here",
+                ErrorKind::Limit(_) => "the file is too large or too deep here",
                 _ => "this is no JSON",
             };
             Error {
@@ -269,6 +220,16 @@ impl Object {
             path: self.path(name),
             node,
         })
+    }
+
+    /// The object `name`, which is empty when the field is absent.
+    pub(crate) fn object(&mut self, name: &str) -> Result<Self, Error> {
+        let path = self.path(name);
+        let empty = Self {
+            path,
+            fields: Vec::new(),
+        };
+        self.take(name).map_or(Ok(empty), Field::object)
     }
 
     /// Gives the field `name` the text `text`.

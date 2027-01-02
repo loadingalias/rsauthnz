@@ -16,6 +16,7 @@ let builder = builder.identity_providers(&[work], keys, move |request| Box::pin(
 | For the document of an [OAuth client](bearer-bridge.md) | `.documents(move \|url\| fetch.document(url))` |
 | To a [receiver of events](events.md#push-the-events) | `.push_events(move \|push\| fetch.push(push))` |
 | For the key set of a [platform](agent-enrollment.md#trust-a-platform) or a [workload authority](backend.md) | `.platform(…, move \|\| fetch.get(url))` |
+| To a server of your own behind the site | Your route calls `fetch.call(request).await` |
 
 ## Select the addresses
 
@@ -31,7 +32,8 @@ Each address of a name must pass. The connection goes only to an address that pa
 
 - A request ends after 10 seconds. `fetch.timeout` changes this.
 - A request follows no redirect, sends no cookie, and goes only one time. After a lost answer, the server can have it.
-- An answer has at most 5 KiB for the document of a client, 1 MiB for an API, and 128 KiB for each other request.
+- An answer has at most 5 KiB for the document of a client, 1 MiB for an API or your own server, and 128 KiB for each other
+  request.
 - Clones share 256 connections and 256 MiB. When 256 requests wait for a connection, one more fails at once.
 - Make a second `Fetch` for `documents`. A slow host that a stranger selects then takes no place of your providers.
 - Your function gets the host and the cause of each failure. It gets no path, because a path can name a person.

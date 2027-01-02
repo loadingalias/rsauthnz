@@ -9,7 +9,7 @@ use rsauthnz_http::routes::{AGENT_PAGE, CONSENT_PAGE};
 use rscodec::json::{self, Object as Members};
 
 use crate::Offer;
-use crate::config::{Error, Field, Object};
+use crate::config::{Error, Object};
 
 /// The page that makes the account of an invitation.
 pub(crate) const JOIN: &str = "/join";
@@ -94,8 +94,7 @@ impl Pages {
         let color = color
             .map(|color| color.parse("a color such as \"#1f3f9e\"", color_of))
             .transpose()?;
-        let words = file.take("words").map(Field::object).transpose()?;
-        let words = words.into_iter().flat_map(|words| words.rest());
+        let words = file.object("words")?.rest();
         let words: Vec<_> = words
             .map(|(name, word)| Ok((name, word.text()?)))
             .collect::<Result<_, _>>()?;
@@ -205,6 +204,9 @@ fn script(offers: &[Offer], sign_up: SignUp, words: &[(String, String)]) -> Stri
 fn permission(offer: &Offer, item: &mut Members<'_>) -> Result<(), json::Error> {
     item.member("resource").str(&offer.resource.to_string())?;
     item.member("action").str(&offer.action.to_string())?;
+    if offer.approval {
+        item.member("approval").bool(true)?;
+    }
     let Some(budget) = &offer.budget else {
         return Ok(());
     };

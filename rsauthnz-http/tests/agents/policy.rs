@@ -675,7 +675,7 @@ fn go_authzen_gets_the_answer_of_the_check_for_each_case() {
     assert!(decisions.contains(&"true".to_owned()) && decisions.contains(&"false".to_owned()));
     expected.extend(decisions);
 
-    let output = mcp::host(&site, |port| {
+    let output = host::serve(&site, |port| {
         let mut client = Command::new("go")
             .args(["run", "client.go", port, SECRET])
             .current_dir(&dir)

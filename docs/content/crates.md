@@ -37,7 +37,7 @@ rsnetwork = { git = "https://github.com/loadingalias/rsnetwork", branch = "main"
 | Part | Evidence |
 | --- | --- |
 | Passkeys, sessions, and recovery | [Chrome, Safari, and Firefox](web-example.md#support) on macOS |
-| Agents, grants, and approvals | The journeys of the [native agent](native-agent-example.md) and of the [bank](operation-approval-example.md), and the [MCP TypeScript SDK](bearer-bridge.md#tested-clients) |
+| Agents, grants, and approvals | The journeys of the [native agent](native-agent-example.md) and of the [bank](operation-approval-example.md), and the [MCP TypeScript SDK](mcp.md#tested) |
 | Sign-in with a provider | [The OpenID suite and Keycloak](provider-sign-in.md#tested-providers), and no live account of Google, Microsoft, or GitHub |
 | Custody | [Each custody on its platforms](custody.md#tested-platforms) |
 | Storage | [PostgreSQL 15 and 19](postgresql.md#tested-versions) |

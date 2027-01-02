@@ -26,6 +26,7 @@ cargo doc --locked --no-deps --workspace --all-features --open
 - [Grant an agent access](grants.md)
 - [Limit what an agent spends](budgets.md)
 - [Approve the operations of an agent](operation-approval.md)
+- [Put approvals before an MCP server](mcp.md)
 - [Connect an MCP client](bearer-bridge.md)
 - [Sign the requests of an agent](http-signatures.md)
 - [Give a standard client a short secret](short-secret.md)

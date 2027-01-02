@@ -7,6 +7,9 @@
 #[expect(dead_code, reason = "the journeys use a part of the test authenticator of the core")]
 mod authenticator;
 
+#[path = "site/mcp.rs"]
+mod mcp;
+
 use core::future::pending;
 use core::mem::DropGuard;
 use core::net::Ipv4Addr;
@@ -93,22 +96,11 @@ impl Browser {
 
     /// The head and the body of the answer to a request from a page of the site.
     fn send(&self, method: &str, path: &str, cookie: &str, body: &[u8]) -> (String, Vec<u8>) {
-        let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, self.port)).expect("a connection");
-        let (origin, length) = (self.origin(), body.len());
-        let head = format!(
-            "{method} {path} HTTP/1.1\r\nhost: localhost:{}\r\norigin: {origin}\r\nsec-fetch-site: same-origin\r\n\
-             content-type: application/json\r\ncookie: {cookie}\r\ncontent-length: {length}\r\nconnection: close\r\n\r\n",
-            self.port
+        let fields = format!(
+            "origin: {}\r\nsec-fetch-site: same-origin\r\ncontent-type: application/json\r\ncookie: {cookie}\r\n",
+            self.origin()
         );
-        stream.write_all(&[head.as_bytes(), body].concat()).expect("a request");
-        let mut answer = Vec::new();
-        stream.read_to_end(&mut answer).expect("an answer");
-        let end = answer
-            .array_windows()
-            .position(|end| end == b"\r\n\r\n")
-            .expect("a head");
-        let body = answer.split_off(end + 4);
-        (String::from_utf8(answer).expect("a text head"), body)
+        request(self.port, &format!("{method} {path}"), &fields, body)
     }
 
     /// The head and the body of an accepted request.
@@ -145,6 +137,21 @@ impl Browser {
         let (_, cookie) = head.split_once("set-cookie: ").expect("a cookie");
         cookie.split_once(';').expect("its attributes").0.into()
     }
+}
+
+/// The head and the body of the answer on `port` to the request `line`, such as `GET /`, with the lines `fields`.
+fn request(port: u16, line: &str, fields: &str, body: &[u8]) -> (String, Vec<u8>) {
+    let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).expect("a connection");
+    let length = body.len();
+    let head = format!(
+        "{line} HTTP/1.1\r\nhost: localhost:{port}\r\n{fields}content-length: {length}\r\nconnection: close\r\n\r\n"
+    );
+    stream.write_all(&[head.as_bytes(), body].concat()).expect("a request");
+    let mut answer = Vec::new();
+    stream.read_to_end(&mut answer).expect("an answer");
+    let end = answer.array_windows().position(|end| end == b"\r\n\r\n");
+    let body = answer.split_off(end.expect("a head") + 4);
+    (String::from_utf8(answer).expect("a text head"), body)
 }
 
 /// The program in `directory`.
@@ -352,7 +359,7 @@ fn a_wrong_site_file_names_its_field() {
         (
             "\"limit\": 5000",
             "\"limit\": -1",
-            "line 27, column 49: a number must be whole",
+            "permissions[0].budget.limit: it must be a whole number",
         ),
         (
             "\"limit\": 5000",
@@ -429,13 +436,16 @@ fn the_page_offers_an_invitation_only_when_a_rule_permits_it() {
 /// Contract: each file that the guide shows is a file that the program reads.
 #[test]
 fn the_program_reads_each_file_of_the_guide() {
-    let guide = include_str!("../../docs/content/site.md");
-    let mut blocks = guide
-        .split("```jsonc\n")
-        .skip(1)
-        .filter_map(|text| text.split_once("```"))
-        .map(|(block, _)| block);
-    let (site, host) = (blocks.next().expect("a site file"), blocks.next().expect("a host file"));
+    let guides = [
+        include_str!("../../docs/content/site.md"),
+        include_str!("../../docs/content/mcp.md"),
+    ];
+    let blocks = guides.iter().flat_map(|guide| guide.split("```jsonc\n").skip(1));
+    let blocks: Vec<_> = blocks.filter_map(|text| text.split_once("```")).collect();
+    let [(site, _), (host, _), (tool, _)] = *blocks else {
+        panic!("the guides have {} files", blocks.len());
+    };
     Site::read(site).expect("the site file of the guide");
     Host::read(host).expect("the host file of the guide");
+    Site::read(tool).expect("the site file before an MCP server");
 }

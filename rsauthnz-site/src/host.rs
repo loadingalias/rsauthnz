@@ -5,11 +5,11 @@ use core::net::{Ipv4Addr, SocketAddr};
 use core::num::NonZeroUsize;
 use core::time::Duration;
 use std::fs;
-use std::io::{Read as _, Write as _};
+use std::io::{ErrorKind, Read as _, Write as _};
 use std::net::Shutdown;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use http::{Method, Request, Response};
 use rsasync::clock::PhysicalClock;
@@ -18,17 +18,19 @@ use rsauthnz::auth::Auth;
 use rsauthnz::custody::{FileCustody, Isolation};
 use rsauthnz::store::{Capacity, Restore, Retention};
 use rsauthnz_http::Routes;
-use rsauthnz_rsnetwork::fetch::Fetch;
+use rsauthnz_rsnetwork::fetch::{Egress, Fetch};
 use rsauthnz_rsnetwork::host::{self, Limits};
 use rsnetwork::tls::{CertificateDer, Identity, PemObject as _, PrivateKeyDer};
+use rsnetwork_tokio::client::Dialer;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::UnixListener;
 use tokio::time::{sleep, timeout};
 
 use crate::config::{Field, Object};
 use crate::files::{self, Files};
+use crate::mcp::{self, Credential, Endpoint, Servers};
 use crate::pages::JOIN;
-use crate::{Error, Site};
+use crate::{Error, Site, draft};
 
 /// The cause of a server that does not start. It names the part of the host.
 pub type Failure = Box<dyn core::error::Error + Send + Sync>;
@@ -51,6 +53,8 @@ pub struct Host {
     listen: SocketAddr,
     certificate: Option<Certificate>,
     keys: PathBuf,
+    /// The directory with one file for each credential, which has the name of its MCP server.
+    credentials: Option<PathBuf>,
     store: PathBuf,
     restore: Restore,
     audit: Duration,
@@ -96,6 +100,7 @@ impl Host {
             listen,
             certificate: certificate.transpose()?,
             keys: path(file.need("keys")?)?,
+            credentials: file.take("credentials").map(path).transpose()?,
             store: path(file.need("store")?)?,
             restore: journal.transpose()?.unwrap_or(Restore::Unsupported),
             audit: file.need("audit")?.duration()?,
@@ -111,6 +116,7 @@ impl Host {
             listen: (Ipv4Addr::LOCALHOST, port).into(),
             certificate: None,
             keys: directory.join("keys"),
+            credentials: Some(directory.join("credentials")),
             store: directory.join("store"),
             restore: Restore::Unsupported,
             audit: Duration::from_secs(30 * 24 * 60 * 60),
@@ -134,6 +140,46 @@ impl Host {
             Some(("-", error)) => Err(error.into()),
             _ => Err("the server stopped before its answer".into()),
         }
+    }
+
+    /// A site file before the MCP server at `address`, with each tool of its list. `server` is the name of the server, and of
+    /// the file with its credential in the directory of the credentials.
+    ///
+    /// # Errors
+    ///
+    /// A name or an address that is not valid, and a server that gives no list.
+    pub async fn draft(&self, server: &str, address: &str) -> Result<String, Failure> {
+        let site = Site::read(&draft::file(server, address, &[]))?;
+        let problems = Arc::new(Mutex::new(String::new()));
+        let mut fetch = fetch({
+            let problems = Arc::clone(&problems);
+            move |problem| *problems.lock().unwrap_or_else(PoisonError::into_inner) = format!(" ({problem})")
+        })?;
+        fetch.egress = Egress::Any;
+        let servers = Servers {
+            all: site.servers,
+            fetch,
+            credential: self.credential(),
+        };
+        let tools = servers.read(0).await.map_err(|error| {
+            let problem = problems.lock().unwrap_or_else(PoisonError::into_inner);
+            format!("{address} gave {error}{problem}")
+        })?;
+        let file = draft::file(server, address, &tools);
+        Site::read(&file).map_err(in_part("the file for these tools"))?;
+        Ok(file)
+    }
+
+    /// The function that reads the credential of an MCP server.
+    fn credential(&self) -> Box<Credential> {
+        let credentials = self.credentials.clone();
+        Box::new(
+            move |server| match credentials.as_ref().map(|all| fs::read_to_string(all.join(server))) {
+                Some(Ok(credential)) => Ok(Some(credential.trim_end().to_owned())),
+                Some(Err(error)) if error.kind() != ErrorKind::NotFound => Err(error),
+                _ => Ok(None),
+            },
+        )
     }
 
     /// Serves `site` on the Tokio runtime of the caller until `stop` completes, and then completes each request that it
@@ -166,11 +212,7 @@ impl Host {
         files::make(&self.keys).map_err(in_part("the directory of the keys"))?;
         let custody = FileCustody::open(&self.keys, Isolation::User).map_err(in_part("the directory of the keys"))?;
         let custody = Arc::new(custody);
-        let fetch = {
-            let problems = problems.clone();
-            Fetch::tokio(None, move |host, error| problems(format_args!("{host}: {error}")))
-        };
-        let builder = site.builder(&fetch.map_err(in_part("the certificates that this host trusts"))?);
+        let builder = site.builder(&fetch(problems.clone())?);
         let builder = builder.issuer(Arc::clone(&custody)).drivers(DRIVERS);
         let auth = builder.build(store, &*custody, move || clock.read()).await;
         let auth = auth.map_err(in_part("the site"))?;
@@ -188,7 +230,15 @@ impl Host {
                 work.run(&auth, sleep, failed).await;
             })
         });
-        let work: Vec<_> = work.chain([tokio::spawn(operators)]).collect();
+        let mut work: Vec<_> = work.chain([tokio::spawn(operators)]).collect();
+        let mut servers = fetch(problems.clone())?;
+        servers.egress = Egress::Any;
+        let endpoint = site
+            .endpoint(servers, self.credential(), problems.clone())
+            .map(Arc::new);
+        if let Some(endpoint) = endpoint.clone() {
+            work.push(tokio::spawn(async move { endpoint.check().await }));
+        }
 
         let problems = move |method: &Method, path: &str, problem: &rsauthnz_http::Problem| {
             let cause = core::error::Error::source(problem);
@@ -204,7 +254,7 @@ impl Host {
             }
             None => host::Host::plain(Limits::DEFAULT, problems),
         };
-        let app = Arc::new((site, Routes::new(auth).map_err(in_part("the routes"))?));
+        let app = Arc::new((site, endpoint, Routes::new(auth).map_err(in_part("the routes"))?));
         let server = host
             .tokio(self.listen, move |request| answer(Arc::clone(&app), request))
             .await;
@@ -226,13 +276,17 @@ impl Certificate {
     }
 }
 
-/// The answer of a page of the site, or else of its route set.
-async fn answer(app: Arc<(Site, Routes<Files>)>, request: Request<Vec<u8>>) -> Response<Vec<u8>> {
-    let (site, routes) = &*app;
+/// A site, its MCP endpoint, and its route set.
+type App = (Site, Option<Arc<Endpoint>>, Routes<Files>);
+
+/// The answer of a page of the site, of its MCP endpoint, or else of its route set.
+async fn answer(app: Arc<App>, request: Request<Vec<u8>>) -> Response<Vec<u8>> {
+    let (site, endpoint, routes) = &*app;
     let page = matches!(*request.method(), Method::GET | Method::HEAD).then(|| site.page(request.uri().path()));
-    match page.flatten() {
-        Some(page) => page,
-        None => routes.serve(request).await,
+    match (page.flatten(), endpoint) {
+        (Some(page), _) => page,
+        (None, Some(endpoint)) if request.uri().path() == mcp::PATH => endpoint.serve(routes, &request).await,
+        _ => routes.serve(request).await,
     }
 }
 
@@ -259,6 +313,12 @@ async fn invitations(operators: UnixListener, join: String, auth: Auth<Files>) {
         // An operator who stops before the answer asks again.
         drop(timeout(STOP, served).await);
     }
+}
+
+/// The client of a host for the requests to other services. `problems` gets the cause of each failed connection.
+fn fetch(problems: impl Fn(fmt::Arguments<'_>) + Send + Sync + 'static) -> Result<Fetch<Dialer>, Failure> {
+    let fetch = Fetch::tokio(None, move |host, error| problems(format_args!("{host}: {error}")));
+    fetch.map_err(in_part("the certificates that this host trusts"))
 }
 
 /// Puts the name of a part of the host before its error.

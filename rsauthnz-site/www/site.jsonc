@@ -1,4 +1,4 @@
-// The file of a site. The guide gives each field: docs/content/site.md
+// The file of a site. The guide gives each field: https://github.com/loadingalias/rsauthnz/blob/main/docs/content/site.md
 {
   "origin": "https://auth.example.com",
   "name": "Example",
@@ -27,4 +27,13 @@
     "budget": { "unit": "iso4217:EUR", "limit": 5000, "period": "7d", "threshold": 2000 },
   }],
   "words": { "shop:orders": "", "shop:order.place": "Order for you" },
+
+  // What an agent can call with MCP. A tool with no server is the operation itself: the site records it, and does nothing more.
+  "tools": [{
+    "name": "place_order",
+    "description": "Places an order for the person who owns this agent.",
+    "action": "shop:order.place",
+    "resource": "shop:orders",
+    "operation": "shop:order",
+  }],
 }

@@ -430,7 +430,7 @@ const journeys = {
     await press("approval", "Sign in with a passkey");
     await shows("approval", `Your agent ${MARKUP} asks for this:`);
     equal([...root("approval").querySelectorAll("dl > div")].map((row) => [...row.children].map(plain).join("=")).join(),
-      `Article=${MARKUP} The agent wrote this,Price=5.00 EUR`);
+      `Article=${MARKUP},Price=5.00 EUR`);
     await check();
     await press("approval", "Approve with a passkey");
     await shows("approval", "Approved.");
@@ -448,6 +448,11 @@ const journeys = {
   },
 
   async pairing() {
+    await open("/");
+    // A rule asks for each order, so the page offers no order without a question.
+    await configure({ permissions: [{ ...ORDERS, approval: true }] });
+    await shows("pairing", "It can do nothing without asking you.");
+    equal(root("pairing").querySelector("select").textContent, "Do not allowAsk me each time");
     await open("/");
     await press("pairing", "Change its first access");
     // One thousand, or 1 with three places: the form refuses it, and shows it in the part that the person closed.

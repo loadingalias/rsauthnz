@@ -151,9 +151,9 @@ impl Site {
     /// Cost class: [`Parse`](rsauthnz::limits::Class::Parse).
     #[must_use]
     pub fn resource(mut self, uri: &str) -> Self {
-        let (host, path) = split_host(uri);
+        let (origin, path) = split_origin(uri);
         let path = if path == "/" { "" } else { path };
-        self.metadata = Some(format!("https://{host}{}{path}", bridge::RESOURCE_METADATA).into());
+        self.metadata = Some(format!("{origin}{}{path}", bridge::RESOURCE_METADATA).into());
         self
     }
 
@@ -289,10 +289,11 @@ fn json_media(value: &[u8]) -> bool {
         && parameter.is_none_or(|parameter| parameter.trim_ascii().eq_ignore_ascii_case(b"charset=utf-8"))
 }
 
-/// The host of the `https://` URI `uri` with its port, and the rest of `uri` from its path or its query.
-fn split_host(uri: &str) -> (&str, &str) {
-    let rest = uri.strip_prefix("https://").unwrap_or(uri);
-    rest.split_at(rest.find(['/', '?']).unwrap_or(rest.len()))
+/// The origin of `uri`, and the rest of `uri` from its path or its query.
+fn split_origin(uri: &str) -> (&str, &str) {
+    let host = uri.split_once("://").map_or(uri, |(_, host)| host);
+    let path = host.find(['/', '?']).map_or("", |at| host.split_at(at).1);
+    uri.split_at(uri.len() - path.len())
 }
 
 /// The origin `text` in the form that a browser sends: lowercase, with no final `/`, and with no default port. `None`

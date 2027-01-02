@@ -90,6 +90,21 @@ Only `origin` and `name` are necessary. This file has each field:
     "budget": { "unit": "iso4217:EUR", "limit": 5000, "period": "7d", "threshold": 2000 },
   }],
 
+  // An MCP server behind the site, and each of its tools that an agent can call at `/mcp`.
+  "servers": { "shop": "https://shop.example.com/mcp" },
+  "tools": [{
+    "name": "place_order",
+    "server": "shop",
+    "action": "shop:order.place",
+    "resource": "shop:orders",
+    "operation": "shop:order",
+    "fields": { "price": "decimal" },
+    "digest": "47DEQpj8HBSa-_TImW-5JCeuQeRkm5NMpJWZG3hSuFU",
+  }],
+
+  // An OAuth client that has no document at an address of its own.
+  "clients": [{ "id": "editor", "name": "Example Editor", "redirects": ["http://localhost/callback"] }],
+
   // Your words for an identifier or for an English text of a page.
   "words": { "shop:orders": "", "shop:order.place": "Order for you", "Sign out": "Log out" },
 
@@ -134,6 +149,8 @@ Only `origin` and `name` are necessary. This file has each field:
 | `rules` | [Store the policy as data](policy.md) |
 | `operations` | [Approve the operations of an agent](operation-approval.md) |
 | `permissions` | [Limit what an agent spends](budgets.md) |
+| `servers`, `tools` | [Put approvals before an MCP server](mcp.md) |
+| `clients` | [Add a client with no document](bearer-bridge.md#add-a-client-with-no-document) |
 | `words` | [Show a journey with a component](components.md) |
 | `backends` | [Check and execute from a backend in another process](backend.md) |
 | `receivers` | [Send security events to other services](events.md) |
@@ -164,6 +181,9 @@ A second file has the parts of the host:
   // Two private directories. The program makes them.
   "keys": "/var/lib/rsauthnz/keys",
   "store": "/var/lib/rsauthnz/store",
+
+  // A private directory with the secret of each MCP server, in a file with the name of the server.
+  "credentials": "/etc/rsauthnz/credentials",
 
   // The audit log keeps each record for this time.
   "audit": "365d",

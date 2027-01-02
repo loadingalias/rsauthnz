@@ -96,6 +96,7 @@ let scope = routes.agent(&request, &[(&action, &resource)]).await?;
   limit. A route that serves these limits calls `routes.agent_limited` ([Charge the cost](budgets.md#charge-the-cost)).
 - Before each part of a long response, call `auth.agent_enforce(&scope, &action, &resource).await?`. Then a revocation stops
   the response.
+- For a list of what the agent can use, such as the tools of an MCP server, call `routes.agent_permissions`.
 - An agent on a TLS connection of your own protocol proves its key once ([Native sessions](native-sessions.md)).
 - A client that cannot sign, such as `docker push`, sends a [short secret](short-secret.md).
 - A device with no connection to the site checks a [signed snapshot of the grants](trust-snapshots.md#check-the-grant-of-an-agent-offline).
@@ -104,7 +105,7 @@ let scope = routes.agent(&request, &[(&action, &resource)]).await?;
 
 | Answer to the agent | Cause | What the agent does |
 | --- | --- | --- |
-| `401` | The request has no signature, or its token or short secret ended or names an earlier form of the grant | Sign it, or get a new token or secret |
+| `401` | The request has no signature, or its token or short secret ended, or the grant of this one changed or ended | Sign it, or get a new token or secret |
 | `403`, type `#budget-spent` | The cost is over the rest of the budget | Wait for the next window, or ask the owner |
 | Each other `403` | The credential or the grant ended or changed, or the grant does not name the action | Ask for a new credential one time. If that refuses with the type `#grant-ended`, ask the owner for a new grant |
 | `503` | The site is busy, or its store lost its records a moment ago | Sign the request again after `Retry-After` |

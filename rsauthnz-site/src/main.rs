@@ -24,6 +24,7 @@ Use:
   rsauthnz-site invite [HOST] NAME        Invite a person to the site that runs here
   rsauthnz-site secret                    Make a secret for another service, and its digest for the file SITE
   rsauthnz-site example                   Show an example of the file SITE
+  rsauthnz-site tools NAME ADDRESS        Make the file SITE for an MCP server, from the list of its tools
 
 The guide: https://github.com/loadingalias/rsauthnz/blob/main/docs/content/site.md";
 
@@ -50,6 +51,7 @@ fn main() -> ExitCode {
         ["invite", host, name] => read(host, Host::read).and_then(|host| invite(&host, name)),
         ["secret"] => secret(),
         ["example"] => print(EXAMPLE),
+        ["tools", server, address] => tools(server, address),
         ["--version"] => print(concat!(env!("CARGO_PKG_VERSION"), "\n")),
         _ => {
             log(format_args!("{USAGE}"));
@@ -83,6 +85,11 @@ fn invite(host: &Host, name: &str) -> Result<(), Failure> {
         "Send this link to {name}. It works one time, for 24 hours:\n{}\n",
         host.invite(name)?
     ))
+}
+
+fn tools(server: &str, address: &str) -> Result<(), Failure> {
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
+    print(&runtime.block_on(Host::local(0, Path::new(DATA)).draft(server, address))?)
 }
 
 fn secret() -> Result<(), Failure> {
@@ -128,7 +135,11 @@ fn serve(site: Site, host: &Host, note: &str) -> Result<(), Failure> {
         .enable_all()
         .build()?;
     runtime.block_on(async {
-        let started = format!("{} runs at {}{note}", site.name(), site.origin());
+        let agents = site
+            .mcp()
+            .map(|address| format!("\nAn agent connects to {address} with MCP."));
+        let agents = agents.unwrap_or_default();
+        let started = format!("{} runs at {}{agents}{note}", site.name(), site.origin());
         let stop = stop()?;
         host.serve(site, |_| log(format_args!("{started}")), log, stop).await
     })

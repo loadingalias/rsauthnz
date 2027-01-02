@@ -70,7 +70,7 @@ configure({
 
 | Member | Value | Default |
 | --- | --- | --- |
-| `permissions` | The access that a person can give to an agent, with an optional [budget](budgets.md#set-a-budget) | None |
+| `permissions` | The access that a person can give to an agent, with an optional [budget](budgets.md#set-a-budget). `approval: true` says that your policy demands an approval of each operation, so the element offers no less | None |
 | `words` | Your text for an identifier, or for an English text of an element. An empty text leaves an identifier out | The identifier, and the English text |
 | `providers` | The name of each [identity provider](provider-sign-in.md) by its issuer: `{ "https://accounts.google.com": "Google" }` | None |
 | `signUp` | `false` when only an invitation makes an account | `true` |

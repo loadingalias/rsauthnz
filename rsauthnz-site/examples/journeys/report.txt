@@ -28,9 +28,10 @@ card: Payee = DE89 3704 0044 0532 0130 00
 card: Invoice = https://<strong>pay.example.com:8443</strong>/invoices/42?x=1
 card: Account = bank:account-1
 card: Settles = December 2, 2026 at 2:30:05 PM UTC
-card: Reference = <q>Rent for December</q> <small>The agent wrote this</small>
+card: Reference = <q>Rent for December</q>
+card: Not given = Note, Copy to
 card: Payment, Transfer, each labelled by its own title
-card: This request ends at December 2, 2026 at 2:35:00 PM UTC.
+card: This request ends at December 2, 2026 at 2:35:00 PM UTC. The agent wrote each text in quotes.
 card: Approve with a passkey, Deny
 cards: ok
 events of rsauthnz-account: failed, signedout

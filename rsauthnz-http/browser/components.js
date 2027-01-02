@@ -189,8 +189,11 @@ const actions = (...buttons) => el("div", { className: "actions" }, ...buttons);
 const digest = (fingerprint) => fingerprint && el("code", {}, fingerprint);
 const field = (label, properties) => el("label", {}, label, el("input", properties));
 // Each row has a name, a value, and for a value that needs one, its style.
-const facts = (...rows) => el("dl", {}, rows.filter(([, value]) => value)
-  .map(([name, value, className = ""]) => el("div", {}, el("dt", {}, name), el("dd", { className }, value))));
+const facts = (...rows) => {
+  const shown = rows.filter(([, value]) => value);
+  return shown.length > 0 && el("dl", {}, shown
+    .map(([name, value, className = ""]) => el("div", {}, el("dt", {}, name), el("dd", { className }, value))));
+};
 
 // The short texts of `facts` in one line.
 const line = (facts) => el("div", { className: "quiet facts" },
@@ -799,9 +802,11 @@ function access(offered, given, { until, latest = Infinity, needed = true, held 
       title: note(t("Write an amount such as {amount}.", { amount: form(limit) })).textContent,
     });
     const name = named(permission);
+    // The rules of the site can ask for each operation, also when the person does not.
+    const always = site.permissions.find((other) => same(other, permission))?.approval;
     const mode = choice(unit ? t("Access") : name,
-      [["", t("Do not allow")], ["allow", t("Allow")], ["ask", t("Ask me each time")]],
-      start ? asks(start) ? "ask" : "allow" : "");
+      [["", t("Do not allow")], ...always ? [] : [["allow", t("Allow")]], ["ask", t("Ask me each time")]],
+      start ? always || asks(start) ? "ask" : "allow" : "");
     const values = unit && { unit: unitName(unit), time: period && lasting(period) };
     const most = unit && steps(t(period ? "Limit for {time}, in {unit}" : "Limit, in {unit}", values), limit, true);
     const over = unit && steps(t("Ask me for more than this, in {unit}", values), threshold, false);
@@ -1095,10 +1100,12 @@ class Approval extends Component {
     const [review, all] = await Promise.all([approvalReview(this.search), agents()]);
     // Each card is complete before it reaches the page, and the button approves only this review.
     const cards = review.operations.map(({ operation }, at) => card(operation, `card-${at}`));
+    const quoted = cards.some((card) => card.querySelector("q"));
     const ends = t("This request ends at {time}.", { time: when(review.expires, EXACT) });
     const name = nameOf(review.agent, all);
     return Object.assign([
-      note(t("Your agent {name} asks for this:", { name })), ...cards, quiet(ends),
+      note(t("Your agent {name} asks for this:", { name })), ...cards,
+      quiet(ends, quoted && ` ${t("The agent wrote each text in quotes.")}`),
       actions(this.button(t("Approve with a passkey"), async () => {
         // An instance that ended before the approval gets none.
         const [count, total] = [(await approvalApprove(review)).instances.length, cards.length];
@@ -1156,8 +1163,13 @@ function card(operation, id) {
   return node;
 }
 
-const rows = ({ fields }) => fields.map((field) =>
-  [exact(field.label, ANY), value(field), field.kind === "amount" ? "amount" : ""]);
+// A call can leave out an argument, so the empty texts share one row.
+const empty = ({ kind, value }) => kind === "text" && value === "";
+const rows = ({ fields }) => [
+  ...fields.filter((field) => !empty(field)).map((field) =>
+    [exact(field.label, ANY), value(field), field.kind === "amount" ? "amount" : ""]),
+  [t("Not given"), fields.filter(empty).map(({ label }) => exact(label, ANY)).join(", ")],
+];
 
 // The nodes of the value of `field`: the one form of its kind.
 function value(field) {
@@ -1179,7 +1191,7 @@ function value(field) {
     case "time":
       return [when(Number(exact(field.value, DIGITS)), EXACT)];
     case "text":
-      return [el("q", {}, exact(field.value, ANY)), " ", el("small", {}, t("The agent wrote this"))];
+      return [el("q", {}, exact(field.value, ANY))];
     default:
       throw new RangeError(`rsauthnz: no form of the kind ${field.kind}`);
   }

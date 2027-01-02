@@ -14,7 +14,7 @@ use core::time::Duration;
 
 use rscodec::json::{self, Profile::IJson, Slot};
 
-use super::{CONFIGURED_MAX, Client, Error, printable, redirect_uri};
+use super::{CONFIGURED_MAX, Client, Error, printable, private};
 use crate::agent::text;
 use crate::crypto::{self, Algorithm};
 use crate::jose::{self, Jwk, Kind};
@@ -304,7 +304,7 @@ impl Document {
         (members.client_id.as_deref() == Some(url)).ok_or(DocumentError::ClientId)?;
         (!members.secret).ok_or(DocumentError::Secret)?;
         let redirects_valid = (1..=CONFIGURED_MAX).contains(&members.redirects.len())
-            && members.redirects.iter().all(|redirect| redirect_uri(redirect));
+            && members.redirects.iter().all(|redirect| private(redirect));
         redirects_valid.ok_or(DocumentError::Redirect)?;
         let name = match members.name {
             Some(name) => {

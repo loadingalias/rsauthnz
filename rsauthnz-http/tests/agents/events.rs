@@ -1074,7 +1074,7 @@ fn ssfgo(name: &str, push: &str) {
     });
     let deliver = || while ready(site.routes.auth().push_events("https://ssfgo.example")) == Ok(true) {};
     let time = site.now().estimate().as_secs().to_string();
-    mcp::host(&site, |port| {
+    host::serve(&site, |port| {
         let mut client = Command::new("go")
             .args(["run", "client.go", port, "https://ssfgo.example"])
             .args(["secret-of-ssfgo", &time, push])

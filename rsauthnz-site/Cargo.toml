@@ -23,8 +23,8 @@ rsnetwork-tokio.workspace = true
 rsasync = { workspace = true, features = ["std"] }
 # The reader of the two files, and the text of a digest.
 rscodec = { workspace = true, features = ["base64", "json"] }
-# The checksum of each write of the store in a directory.
-rscrypto = { workspace = true, features = ["crc32"] }
+# The checksum of each write of the store in a directory, and the digest of a tool.
+rscrypto = { workspace = true, features = ["crc32", "sha2"] }
 tokio = { version = "1.54.1", default-features = false, features = ["io-util", "net", "rt", "rt-multi-thread", "signal", "sync", "time"] }
 
 [dev-dependencies]

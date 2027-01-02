@@ -298,6 +298,48 @@ fn a_refused_address_in_any_position_stops_the_request_before_a_connection() {
     });
 }
 
+/// Contract: a service on this computer needs no certificate. On the way to another computer, each request has TLS.
+#[test]
+fn a_call_with_no_tls_reaches_this_computer_alone() {
+    run(async {
+        let host = Host::plain(host::Limits::DEFAULT, |_, _, _| {});
+        let echo = |request: Received<Vec<u8>>| {
+            let asked = request.headers().get("mcp-method").cloned();
+            let answer = Response::builder()
+                .status(202)
+                .header("mcp-method", asked.expect("the field"));
+            core::future::ready(answer.body(request.into_body()).expect("an answer"))
+        };
+        let server = host
+            .tokio((Ipv4Addr::LOCALHOST, 0).into(), echo)
+            .await
+            .expect("a server");
+        let request = |host: &str| {
+            let request = Received::post(format!("http://{host}/mcp")).header("mcp-method", "ping");
+            request.body(b"{}".to_vec()).expect("a request")
+        };
+        let (fetch, net) = tokio_client(Egress::Any);
+        let here = server.local_addr();
+        let given = fetch.call(request(&here.to_string())).await.expect("an answer");
+        assert_eq!((given.status().as_u16(), &given.body()[..]), (202, &b"{}"[..]));
+        assert_eq!(
+            given.headers().get("mcp-method"),
+            Some(&"ping".parse().expect("a value"))
+        );
+
+        net.lock().expect("the network").lookups = vec![vec![here, ([10, 1, 2, 3], 80).into()]];
+        assert_eq!(
+            fetch.call(request("server.test")).await.err(),
+            Some(FetchError::Transport)
+        );
+        let (fetch, _net) = tokio_client(Egress::Public);
+        let refused = fetch.call(request(&here.to_string())).await.err();
+        assert_eq!(refused, Some(FetchError::Transport));
+        assert_eq!(net.lock().expect("the network").connects, [here]);
+        server.close(Duration::ZERO).await;
+    });
+}
+
 /// Contract: a name server that changes its answer cannot move the connection to an address that the check did not see.
 #[test]
 fn dns_rebinding_cannot_move_the_connection_to_loopback() {

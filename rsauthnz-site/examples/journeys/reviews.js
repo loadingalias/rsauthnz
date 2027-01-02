@@ -21,6 +21,8 @@ export const reviews = {
     { label: "Account", kind: "resource", value: "bank:account-1" },
     { label: "Settles", kind: "time", value: "1796221805" },
     { label: "Reference", max: 64, kind: "text", value: "Rent for December" },
+    { label: "Note", max: 64, kind: "text", value: "" },
+    { label: "Copy to", max: 64, kind: "text", value: "" },
   ]], ["Transfer", [{ ...speed, value: "0" }]]),
   number: refused({ unit: "iso4217:EUR", decimals: 2, kind: "amount", value: 123456 }),
   choice: refused({ ...speed, value: "2" }),

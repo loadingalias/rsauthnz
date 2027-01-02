@@ -188,11 +188,11 @@ impl Bridge {
     /// Checks the authorization request of the query `query` of the authorization endpoint, with no `?`. In order: the
     /// query is form encoding within [`REQUEST_BYTES_MAX`], the client is a configured client or the client of
     /// `document`, its metadata document ([`Self::document_url`]), and `redirect_uri` is one of its redirect URIs. A
-    /// loopback IP literal matches with any port (RFC 8252, section 7.3). Each later refusal redirects to the client: `response_type` is `code`, the code
-    /// challenge has the method `S256` (RFC 7636), `resource` names one configured resource (RFC 8707), each value of
-    /// `scope` is a configured scope, and `authorization_details` holds objects of [`DETAILS_TYPE`] (RFC 9396). The
-    /// actions that the client asks for are at most [`Limits::permissions`]. Show the [`Authorization`] on the consent
-    /// page to a signed-in human.
+    /// loopback address matches with any port (RFC 8252, section 7.3). Each later refusal redirects to the client:
+    /// `response_type` is `code`, the code challenge has the method `S256` (RFC 7636), `resource` names one configured
+    /// resource (RFC 8707), each value of `scope` is a configured scope, and `authorization_details` holds objects of
+    /// [`DETAILS_TYPE`] (RFC 9396). The actions that the client asks for are at most [`Limits::permissions`]. Show the
+    /// [`Authorization`] on the consent page to a signed-in human.
     ///
     /// Cost class: [`Parse`](crate::limits::Class::Parse).
     ///

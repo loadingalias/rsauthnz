@@ -1,5 +1,5 @@
 //! One HTTPS client for each request that an [`Auth`](rsauthnz::auth::Auth) gives to its host: the calls of identity
-//! providers, the documents of OAuth clients, the pushed events, and the key sets.
+//! providers, the documents of OAuth clients, the pushed events, and the key sets. It also calls a server of your own.
 //! Use the `tokio` feature for Tokio or `rsasync` for the movable pool on Linux and macOS.
 
 mod cache;
@@ -23,7 +23,7 @@ use rsnetwork::client::follow::{Body, Follow, Replay, Rules};
 use rsnetwork::client::pool::Limits;
 use rsnetwork::client::{Operation, Request};
 use rsnetwork::drive::{Error, Kind};
-use rsnetwork::http::Uri;
+use rsnetwork::http::{self, Uri};
 use rsnetwork::message::ResponseHead;
 use rsnetwork::tls::{self, Anchors, ClientConfig, ClientOptions, Trust};
 use rsnetwork::value::{Authority, Field, Method, Scheme, Target};
@@ -199,6 +199,8 @@ struct Call<'a> {
     bytes_max: usize,
     /// Whether an answer with another status than `200` is a failure.
     found: bool,
+    /// Whether an address on this computer can have no TLS.
+    plain: bool,
 }
 
 impl<'a> Call<'a> {
@@ -210,6 +212,7 @@ impl<'a> Call<'a> {
             body: b"",
             bytes_max: ANSWER_BYTES_MAX,
             found: false,
+            plain: false,
         }
     }
 
@@ -372,6 +375,40 @@ impl<D: Dialer> Fetch<D> {
         }
     }
 
+    /// The answer of a server of your own to `request`, such as a service behind the site: its status, its fields, and its
+    /// body of at most 1 MiB. An address in your network needs [`Egress::Any`]. Only an address on this computer can have
+    /// no TLS, such as `http://localhost:3000`.
+    ///
+    /// Cost class: [`External`](rsauthnz::limits::Class::External).
+    ///
+    /// # Errors
+    ///
+    /// The cause of an answer that is not complete. The server can have the request, and the client does not send it again.
+    pub fn call(
+        &self,
+        request: http::Request<Vec<u8>>,
+    ) -> impl Future<Output = Result<http::Response<Vec<u8>>, FetchError>> + use<D> {
+        let fetch = self.clone();
+        async move {
+            let url = request.uri().to_string();
+            let fields = request.headers().iter();
+            let call = Call {
+                method: request.method().as_str(),
+                fields: fields.map(|(name, value)| (name.as_str(), value.as_bytes())).collect(),
+                body: request.body(),
+                bytes_max: API_BYTES_MAX,
+                plain: true,
+                ..Call::get(&url)
+            };
+            let (head, body) = fetch.send(&call).await?;
+            let mut answer = http::Response::builder().status(head.status().code());
+            for field in head.fields() {
+                answer = answer.header(field.name(), field.value());
+            }
+            answer.body(body).map_err(|_| FetchError::Transport)
+        }
+    }
+
     /// The head and the whole body of the answer to `call`.
     async fn send(&self, call: &Call<'_>) -> Result<(ResponseHead, Vec<u8>), FetchError> {
         let url = Uri::try_from(call.url).unwrap_or_default();
@@ -388,8 +425,10 @@ impl<D: Dialer> Fetch<D> {
     }
 
     async fn exchange(&self, call: &Call<'_>, url: &Uri) -> Result<(ResponseHead, Vec<u8>), Error> {
-        let (Some("https"), Some(authority)) = (url.scheme_str(), url.authority()) else {
-            return Err(ADDRESS);
+        let (scheme, authority) = match (url.scheme_str(), url.authority()) {
+            (Some("https"), Some(authority)) => (Scheme::HTTPS, authority),
+            (Some("http"), Some(authority)) if call.plain => (Scheme::HTTP, authority),
+            _ => return Err(ADDRESS),
         };
         let target = url.path_and_query().ok_or(ADDRESS)?.to_string();
         let own = [("accept-encoding", &b"identity"[..]), ("user-agent", b"rsauthnz")];
@@ -404,8 +443,9 @@ impl<D: Dialer> Fetch<D> {
             length: Some(call.body.len() as u64),
         };
         let allowed = self.egress;
-        let egress = |_: Scheme<'_>, _: Authority<'_>, addresses: &[SocketAddr]| {
-            addresses.iter().all(|address| allowed.accepts(address.ip()))
+        let egress = |scheme: Scheme<'_>, _: Authority<'_>, addresses: &[SocketAddr]| {
+            let mut addresses = addresses.iter().map(SocketAddr::ip);
+            addresses.all(|ip| allowed.accepts(ip) && (scheme == Scheme::HTTPS || ip.is_loopback()))
         };
         let rules = Rules {
             redirects_max: 0,
@@ -414,7 +454,7 @@ impl<D: Dialer> Fetch<D> {
         };
         // The body goes again only after an HTTP/2 server states that it did not process the request.
         let marks = (Body::Retained, Replay::Never);
-        let follow = Follow::new(rules, Scheme::HTTPS, &request, marks, &self.budget)?;
+        let follow = Follow::new(rules, scheme, &request, marks, &self.budget)?;
         let mut operation = Operation::new(after(D::Tcp::now(), self.timeout), ATTEMPTS_MAX);
         let mut sent = self.client.send(follow, &mut operation).await?;
         if !call.body.is_empty() {

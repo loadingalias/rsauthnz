@@ -5,7 +5,7 @@ client sends a person to your consent page, the person gives a [grant](grants.md
 The client and its grant then show in the [active access](grants.md#show-the-active-access) of the person, as each agent does.
 
 A bearer token serves each person who holds it. An agent that can hold a key [enrolls](agent-enrollment.md) instead, and signs
-each request.
+each request. [`rsauthnz-site`](mcp.md) has this bridge, and its own MCP endpoint before your server.
 
 ## Add the bridge
 
@@ -66,7 +66,7 @@ let granted = routes.agent(&request, &[(&action, &resource)]).await?;
 
 This is [the check of each agent](grants.md#check-each-request). It reads the current grant, so a revoked client refuses at its
 next request. A request with no token gets `401` with the address of the metadata, which starts the sign-in of the client. After
-the end of a token or a change of its grant, `401` makes the client refresh it.
+the end of a token, or a change or the end of its grant, `401` makes the client refresh it or ask its person again.
 
 When the resource is at another host, such as `https://mcp.example/mcp`, send each `GET` of
 `/.well-known/oauth-protected-resource/mcp` at that host to the route set. The endpoint there checks the token with a
@@ -122,8 +122,8 @@ let editor = Client {
 };
 ```
 
-A redirect address matches exactly. Only a loopback address, such as `127.0.0.1`, accepts each port. With `jwks`, the client must
-sign its token requests (`private_key_jwt`).
+A redirect address matches exactly. Only a loopback address, such as `localhost` or `127.0.0.1`, accepts each port. With `jwks`,
+the client must sign its token requests (`private_key_jwt`).
 
 ## Accept an enterprise identity assertion
 
@@ -154,5 +154,5 @@ The token endpoint answers with the error codes of OAuth. [`bridge::Error`](../.
 
 ## Tested clients
 
-The MCP TypeScript SDK (`@modelcontextprotocol/client` 2.4.0) got a token for its metadata document and called a tool on
-2026-12-10. The ID-JAG path ran only with a test provider.
+The MCP TypeScript SDK (`@modelcontextprotocol/client` 2.6.0) got a token for the public document of Claude Code, and called
+tools of [`rsauthnz-site`](mcp.md) on 2027-01-02. The ID-JAG path ran only with a test provider.

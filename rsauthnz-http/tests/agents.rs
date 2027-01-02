@@ -1501,8 +1501,8 @@ mod backend;
 
 #[path = "agents/client.rs"]
 mod client;
-#[path = "agents/mcp.rs"]
-mod mcp;
+#[path = "agents/host.rs"]
+mod host;
 #[path = "agents/web.rs"]
 mod web;
 

@@ -506,9 +506,9 @@ impl Builder {
     }
 
     /// The bearer bridge for OAuth clients, such as MCP clients: its `clients`, its protected `resources`, and the
-    /// `scopes` that name actions. Its issuer is the origin of the site, which must be `https://`. A route of the site
-    /// checks the bearer token of a client for the resource whose audience is [`audience`] in the native format. It
-    /// needs [`Builder::issuer`] and [`Builder::authorization`].
+    /// `scopes` that name actions. Its issuer is the origin of the site. A route of the site checks the bearer token of a
+    /// client for the resource whose audience is [`audience`] in the native format. It needs [`Builder::issuer`] and
+    /// [`Builder::authorization`].
     ///
     /// Cost class: [`Parse`](crate::limits::Class::Parse).
     #[must_use]
